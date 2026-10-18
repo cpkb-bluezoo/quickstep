@@ -3,16 +3,16 @@
    This file is part of quickstep.
 
    quickstep is free software: you can redistribute it and/or modify it
-   under the terms of the GNU Lesser General Public License as published
+   under the terms of the GNU General Public License as published
    by the Free Software Foundation, either version 3 of the License, or
    (at your option) any later version.
 
    quickstep is distributed in the hope that it will be useful, but
    WITHOUT ANY WARRANTY; without even the implied warranty of
    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
-   Lesser General Public License for more details.
+   General Public License for more details.
 
-   You should have received a copy of the GNU Lesser General Public
+   You should have received a copy of the GNU General Public
    License along with this program.  If not, see
    <https://www.gnu.org/licenses/>.  */
 
@@ -24,6 +24,11 @@
 # include <config.h>
 #endif
 
+#include <stdlib.h>
+#if defined __GLIBC__
+# include <malloc.h>		/* M_PERTURB.  */
+#endif
+
 #include <quickstep/status.h>
 #include <quickstep/conn.h>
 #include <quickstep/listen.h>
@@ -31,6 +36,8 @@
 #include <quickstep/quiclb.h>
 
 #include "tst-util.h"
+#include "tst-qkv.h"
+#include "tst-qlogcheck.h"
 
 #ifndef HAVE_GNUTLS
 
@@ -43,6 +50,7 @@ main (void)
 #else
 
 #include "tst-fix12.h"
+#include "tst-mldsa-cert.h"
 
 #define MAXQ 8192
 #define MAXS 64
@@ -80,6 +88,8 @@ struct app
   int have_sess;
   uint32_t sess_version;
   int pv, pf, mig;		/* Path events.  */
+  int pref_events, pref_take;	/* Preferred address offers; take up.  */
+  gq_preferred_address pref;
   int early_bytes, early_result, early_dg;
   uint8_t params[512];
   size_t params_len;
@@ -97,6 +107,7 @@ struct pkt
   uint8_t d[2048];
   gq_path from;
   int has_from;
+  int ecn;			/* gq_ecn the datagram arrives with.  */
 };
 
 struct net
@@ -105,26 +116,55 @@ struct net
   int nq;
   uint64_t now, latency;
   unsigned loss_pct;
+  unsigned burst;		/* Loss comes in runs of this many (0: alone).  */
+  unsigned burst_left;
   int reorder, corrupt;
   int total;
   uint32_t rng;
   struct app *app[2];
   int dropped;
   int drop_index;		/* Drop this datagram only (or -1).  */
+  int c2s_allow;		/* If not 0: only this many of the client's
+				   datagrams get through, then none.  */
+  int c2s_passed;
   /* Path simulation: the server S, the client's local addresses L[i], and
      the external addresses a NAT presents for them.  The client's outgoing
      datagrams appear from m[out_map[i]].ext; a datagram to the client is
      delivered only if it is addressed to an external address that is alive
      for incoming traffic.  */
   int paths;
-  gq_addr S, L[3];
+  gq_addr S, S2, L[3];	/* Server, and its preferred address.  */
+  int s2_dead;			/* Nothing reaches the server by S2.  */
+  uint64_t s2_to, s2_from, s1_to;	/* Bytes by S2 each way, and to S.  */
   struct
   {
     gq_addr ext;
     int local, alive_in;
     uint64_t to_bytes, from_bytes;	/* Seen at the server side.  */
+    size_t mtu;			/* This path's own limit (0: none).  */
   } m[6];
   int out_map[3];
+  /* Called for every datagram a connection sends, with the path it is for
+     (NULL without path simulation), before the network sees it.  */
+  void (*tap) (struct net *, int from, const gq_path *to, void *user);
+  void *tap_user;
+  /* Called with the bytes of every datagram a connection sends, as an
+     observer on the path would see them.  */
+  void (*snoop) (struct net *, int from, const uint8_t *d, size_t len,
+                 int ecn, void *user);
+  void *snoop_user;
+  /* What the path does to the ECN field of what each app sends: MARK, if
+     not zero, sets it, BLEACH clears it, DROP_ECT drops datagrams that have
+     one, and CE_EVERY turns every that many of the ones marked ECT(0) into
+     CE (a bottleneck that signals congestion).  NO_ECN: the apps use the
+     calls that know nothing of ECN.  */
+  int mark[2], bleach[2], drop_ect[2], no_ecn;
+  /* The path MTU: datagrams longer than MTU are dropped (0: no limit), and
+     from MTU_CHANGE_AT (0: never) on, longer than MTU_THEN.  */
+  size_t mtu, mtu_then;
+  uint64_t mtu_change_at;
+  unsigned mtu_drops;
+  unsigned ce_every[2], ce_count[2];
   int hold;			/* Stash datagrams to EXT-0 instead of sending.  */
   struct pkt *held[8];
   int n_held;
@@ -303,6 +343,24 @@ ev_migrated (void *u, const gq_path *p)
 }
 
 static void
+ev_preferred (void *u, const gq_preferred_address *pa)
+{
+  struct app *a = u;
+
+  a->pref_events++;
+  a->pref = *pa;
+  if (a->pref_take && a->net->S2.len)
+    {
+      gq_path np;
+
+      np.local = a->net->L[0];
+      np.remote = a->net->S2;
+      a->pref_take = gq_conn_migrate_preferred (a->c, a->net->now, &np) == GQ_OK
+                     ? 0 : -1;
+    }
+}
+
+static void
 ev_datagram (void *u, const uint8_t *d, size_t n)
 {
   struct app *a = u;
@@ -439,16 +497,58 @@ addr_same (const gq_addr *a, const gq_addr *b)
   return a->len == b->len && memcmp (a->data, b->data, a->len) == 0;
 }
 
+/* Does the network lose this datagram?  With BURST, losses come in runs of
+   that many, at the same overall rate (the simulator of the interop runner
+   drops 30% of packets in bursts of 3).  */
+static int
+lossy (struct net *n)
+{
+  if (n->loss_pct == 0)
+    return 0;
+  if (n->burst_left)
+    {
+      n->burst_left--;
+      return 1;
+    }
+  if (n->burst > 1)
+    {
+      if (rnd (n) % 100 < n->loss_pct / n->burst)
+        {
+          n->burst_left = n->burst - 1;
+          return 1;
+        }
+      return 0;
+    }
+  return rnd (n) % 100 < n->loss_pct;
+}
+
 static void
 enqueue (struct net *n, int from, const uint8_t *d, size_t len,
-         const gq_path *to)
+         const gq_path *to, int ecn)
 {
   struct pkt *p;
   int index = n->total++;
   gq_path src;
   int has_from = 0;
+  size_t lim = n->mtu;
 
   memset (&src, 0, sizeof src);
+  if (n->tap)
+    n->tap (n, from, n->paths ? to : NULL, n->tap_user);
+  if (n->snoop)
+    n->snoop (n, from, d, len, ecn, n->snoop_user);
+  if (n->mark[from])
+    ecn = n->mark[from];
+  if (n->bleach[from])
+    ecn = GQ_ECN_NOT_ECT;
+  if (ecn != GQ_ECN_NOT_ECT && n->drop_ect[from])
+    {
+      n->dropped++;
+      return;
+    }
+  if (ecn == GQ_ECN_ECT0 && n->ce_every[from]
+      && ++n->ce_count[from] % n->ce_every[from] == 0)
+    ecn = GQ_ECN_CE;
   if (n->paths && to)
     {
       int i, j;
@@ -462,7 +562,21 @@ enqueue (struct net *n, int from, const uint8_t *d, size_t len,
           if (i == 3)
             i = 0;
           j = n->out_map[i];
+          if (n->m[j].mtu && (lim == 0 || n->m[j].mtu < lim))
+            lim = n->m[j].mtu;
           src.local = n->S;
+          if (n->S2.len && addr_same (&n->S2, &to->remote))
+            {
+              if (n->s2_dead)
+                {
+                  n->dropped++;
+                  return;
+                }
+              src.local = n->S2;
+              n->s2_to += len;
+            }
+          else
+            n->s1_to += len;
           src.remote = n->m[j].ext;
           n->m[j].from_bytes += len;
           has_from = 1;
@@ -477,6 +591,8 @@ enqueue (struct net *n, int from, const uint8_t *d, size_t len,
               n->dropped++;
               return;
             }
+          if (n->m[j].mtu && (lim == 0 || n->m[j].mtu < lim))
+            lim = n->m[j].mtu;
           n->m[j].to_bytes += len;
           if (n->hold && j == 0 && n->n_held < 8 && n->m[0].alive_in)
             {
@@ -497,11 +613,30 @@ enqueue (struct net *n, int from, const uint8_t *d, size_t len,
             }
           src.local = n->L[n->m[j].local];
           src.remote = n->S;
+          if (n->S2.len && addr_same (&n->S2, &to->local))
+            {
+              if (n->s2_dead)
+                {
+                  n->dropped++;
+                  return;
+                }
+              src.remote = n->S2;
+              n->s2_from += len;
+            }
           has_from = 1;
         }
     }
 
-  if (index == n->drop_index || (n->loss_pct && rnd (n) % 100 < n->loss_pct))
+  if (n->mtu_change_at && n->now >= n->mtu_change_at)
+    lim = n->mtu_then;
+  if (lim && len > lim)
+    {
+      n->dropped++;
+      n->mtu_drops++;
+      return;
+    }
+  if (index == n->drop_index || lossy (n)
+      || (from == 0 && n->c2s_allow && n->c2s_passed++ >= n->c2s_allow))
     {
       n->dropped++;
       return;
@@ -519,6 +654,7 @@ enqueue (struct net *n, int from, const uint8_t *d, size_t len,
   p->len = len;
   p->from = src;
   p->has_from = has_from;
+  p->ecn = ecn;
   memcpy (p->d, d, len);
   if (n->corrupt && index % n->corrupt == 0)
     p->d[rnd (n) % len] ^= 0x20;
@@ -554,14 +690,19 @@ flush (struct net *n)
       while (guard++ < 200)
         {
           gq_path to;
+          int ecn = GQ_ECN_NOT_ECT;
 
           memset (&to, 0, sizeof to);
-          CHECK_EQ (gq_conn_send_path (a->c, n->now, buf, sizeof buf, &len,
-                                       &to), GQ_OK);
+          if (n->no_ecn)
+            CHECK_EQ (gq_conn_send_path (a->c, n->now, buf, sizeof buf, &len,
+                                         &to), GQ_OK);
+          else
+            CHECK_EQ (gq_conn_send_ecn (a->c, n->now, buf, sizeof buf, &len,
+                                        &to, &ecn), GQ_OK);
           if (len == 0)
             break;
-          CHECK (len <= 1200);
-          enqueue (n, s, buf, len, n->paths ? &to : NULL);
+          CHECK (len <= sizeof buf);
+          enqueue (n, s, buf, len, n->paths ? &to : NULL, ecn);
         }
     }
 }
@@ -624,7 +765,7 @@ run (struct net *n, int (*done) (struct net *), uint64_t budget_us)
               if (act == GQ_ADMIT_REPLY)
                 {
                   n->replies++;
-                  enqueue (n, 1, reply, rl, NULL);
+                  enqueue (n, 1, reply, rl, NULL, GQ_ECN_NOT_ECT);
                 }
               else if (act == GQ_ADMIT_ACCEPT)
                 {
@@ -635,8 +776,9 @@ run (struct net *n, int (*done) (struct net *), uint64_t budget_us)
               continue;
             }
           if (n->app[p.to]->c)
-            gq_conn_recv_path (n->app[p.to]->c, n->now,
-                               p.has_from ? &p.from : NULL, p.d, p.len);
+            gq_conn_recv_ecn (n->app[p.to]->c, n->now,
+                              p.has_from ? &p.from : NULL, p.ecn, p.d,
+                              p.len);
           continue;
         }
       for (s = 0; s < 2; s++)
@@ -656,6 +798,168 @@ run (struct net *n, int (*done) (struct net *), uint64_t budget_us)
 static const uint8_t alpn_hq[2] = { 'h', 'q' };
 static gq_slice alpn_list[1] = { { alpn_hq, 2 } };
 
+/* ---- qlog ---- */
+
+/* Everything one end of a connection logs.  */
+struct qsink
+{
+  struct qev
+  {
+    uint64_t t;
+    char name[64];
+    char *fields;
+  } *e;
+  size_t n, cap;
+  uint64_t last_t;
+  int bad_order, bad_line, bad_event, bad_first;
+  size_t total;
+  int keep;			/* Keep the events, to look at them.  */
+  int dump;
+  const char *who;
+};
+
+/* How many events the test run put through the checks, and of each kind.  */
+static unsigned long g_qlog_events;
+static unsigned long g_qlog_seen[64];
+
+static void
+qlog_note_seen (const char *name)
+{
+  size_t i;
+
+  for (i = 0; qc_events[i]; i++)
+    if (strncmp (name, "quic:", 5) == 0 && !strcmp (name + 5, qc_events[i]))
+      g_qlog_seen[i]++;
+}
+
+static void
+qsink_cb (void *user, const gq_conn *conn, uint64_t t, const char *name,
+          const char *fields, size_t len)
+{
+  struct qsink *k = user;
+  qline q;
+
+  (void) conn;
+  char where[200];
+  const char *err;
+
+  g_qlog_events++;
+  qlog_note_seen (name);
+  if (t < k->last_t)
+    {
+      fprintf (stderr, "qlog time went back: %s %llu after %llu: %s\n", name,
+               (unsigned long long) t, (unsigned long long) k->last_t, fields);
+      k->bad_order++;
+    }
+  k->last_t = t;
+  /* The log of a connection begins with its connection_started.  */
+  if (k->total++ == 0 && strcmp (name, "quic:connection_started") != 0)
+    {
+      fprintf (stderr, "qlog starts with %s\n", name);
+      k->bad_first++;
+    }
+  if (!qline_parse (fields, len, &q))
+    {
+      fprintf (stderr, "malformed qlog line: %s %s\n", name, fields);
+      k->bad_line++;
+    }
+  else
+    qline_free (&q);
+  err = qc_check (name, fields, len, where, sizeof where);
+  if (err)
+    {
+      fprintf (stderr, "qlog event not as the draft says (%s: %s): %s %s\n",
+               err, where, name, fields);
+      k->bad_event++;
+    }
+  if (k->dump)
+    fprintf (stderr, "QLOG %s %llu %s %s\n", k->who, (unsigned long long) t,
+             name, fields);
+  if (!k->keep)
+    return;
+  if (k->n == k->cap)
+    {
+      k->cap = k->cap ? k->cap * 2 : 256;
+      k->e = realloc (k->e, k->cap * sizeof *k->e);
+    }
+  k->e[k->n].t = t;
+  snprintf (k->e[k->n].name, sizeof k->e[k->n].name, "%s", name);
+  k->e[k->n].fields = strdup (fields);
+  k->n++;
+}
+
+static void
+qsink_free (struct qsink *k)
+{
+  size_t i;
+
+  for (i = 0; i < k->n; i++)
+    free (k->e[i].fields);
+  free (k->e);
+  memset (k, 0, sizeof *k);
+}
+
+/* The number of events called NAME.  */
+static size_t
+qsink_count (const struct qsink *k, const char *name)
+{
+  size_t i, c = 0;
+
+  for (i = 0; i < k->n; i++)
+    if (!strcmp (k->e[i].name, name))
+      c++;
+  return c;
+}
+
+/* The I'th event called NAME, parsed into Q; 1, or 0 if there is no such.  */
+static int
+qsink_nth (const struct qsink *k, const char *name, size_t i, qline *q)
+{
+  size_t j;
+
+  for (j = 0; j < k->n; j++)
+    if (!strcmp (k->e[j].name, name) && i-- == 0)
+      return qline_parse (k->e[j].fields, strlen (k->e[j].fields), q);
+  return 0;
+}
+
+/* Add up VALUE-KEY over the frames of FRAME-TYPE in every PACKET event.  */
+static uint64_t
+qsink_frame_sum (const struct qsink *k, const char *packet_event,
+                 const char *frame_type, const char *value_key)
+{
+  size_t i, f;
+  uint64_t sum = 0;
+
+  for (i = 0; i < k->n; i++)
+    {
+      qline q;
+
+      if (strcmp (k->e[i].name, packet_event))
+        continue;
+      if (!qline_parse (k->e[i].fields, strlen (k->e[i].fields), &q))
+        continue;
+      for (f = 0; f < q.n; f++)
+        {
+          char key[96];
+          const char *dot;
+
+          if (strncmp (q.key[f], "frames.", 7) != 0
+              || strcmp (q.val[f], frame_type))
+            continue;
+          dot = strchr (q.key[f] + 7, '.');
+          if (!dot || strcmp (dot, ".frame_type"))
+            continue;
+          snprintf (key, sizeof key, "%.*s.%s", (int) (dot - q.key[f]),
+                    q.key[f], value_key);
+          if (qline_get (&q, key))
+            sum += strtoull (qline_get (&q, key), NULL, 10);
+        }
+      qline_free (&q);
+    }
+  return sum;
+}
+
 struct pair
 {
   struct net net;
@@ -665,6 +969,7 @@ struct pair
   gq_conn_events cev, sev;
   gq_conn_config scfg_conn;
   gq_token_keys keys;
+  struct qsink qlog_sink[2];	/* What each end logged (unless a test did).  */
 };
 
 static void
@@ -690,7 +995,20 @@ fill_events (gq_conn_events *e, struct app *a)
   e->path_validated = ev_path_validated;
   e->path_failed = ev_path_failed;
   e->migrated = ev_migrated;
+  e->preferred_address = ev_preferred;
 }
+
+/* Groups the client offers (NULL: the policy's).  */
+static const uint16_t *g_cgroups;
+static size_t g_n_cgroups;
+static const struct ident *g_server_ident;	/* NULL: fx_ec.  */
+static const gq_slice *g_server_chain;	/* With it: a longer chain.  */
+static size_t g_server_n_chain;
+
+/* The ceiling on datagram size the connections get when the test does not
+   say: 1200, so that the tests that do not concern path MTU discovery see
+   the datagram size they always did.  Those that do, set it.  */
+static size_t g_ceiling = 1200;
 
 static struct pair *
 pair_new (const gq_conn_config *ccfg, const gq_conn_config *scfg,
@@ -712,13 +1030,16 @@ pair_new (const gq_conn_config *ccfg, const gq_conn_config *scfg,
   p->ccfg.trust = fx_trust;
   p->ccfg.alpn = alpn_list;
   p->ccfg.n_alpn = 1;
-  p->scfg.credentials.chain = fx_ec.chain;
-  p->scfg.credentials.n_chain = 1;
-  p->scfg.credentials.key = fx_ec.key;
+  p->scfg.credentials.chain = g_server_chain
+    ? g_server_chain : (g_server_ident ? g_server_ident : &fx_ec)->chain;
+  p->scfg.credentials.n_chain = g_server_chain ? g_server_n_chain : 1;
+  p->scfg.credentials.key = (g_server_ident ? g_server_ident : &fx_ec)->key;
   p->scfg.alpn = alpn_list;
   p->scfg.n_alpn = 1;
   p->scfg.ticket_keys = g_ring;
   p->ccfg.resume = g_resume;
+  p->ccfg.groups = g_cgroups;
+  p->ccfg.n_groups = g_n_cgroups;
   p->ccfg.early_data = g_early_client;
   if (g_early_server)
     {
@@ -733,11 +1054,31 @@ pair_new (const gq_conn_config *ccfg, const gq_conn_config *scfg,
 
     cc.resume_params = g_resume_params;
     cc.resume_params_len = g_resume_params_len;
+    if (cc.max_udp_payload == 0)
+      cc.max_udp_payload = g_ceiling;
+    if (cc.qlog == NULL)
+      {
+        cc.qlog = qsink_cb;
+        cc.qlog_user = &p->qlog_sink[0];
+        p->qlog_sink[0].who = "cli";
+      }
     CHECK_EQ (gq_conn_client_new (&p->cli.c, &cc, &p->ccfg, &p->cev,
                                   p->net.now), GQ_OK);
   }
-  CHECK_EQ (gq_conn_server_new (&p->srv.c, scfg, &p->scfg, &p->sev,
-                                p->net.now), GQ_OK);
+  {
+    gq_conn_config sc = scfg ? *scfg : (gq_conn_config) { 0 };
+
+    if (sc.max_udp_payload == 0)
+      sc.max_udp_payload = g_ceiling;
+    if (sc.qlog == NULL)
+      {
+        sc.qlog = qsink_cb;
+        sc.qlog_user = &p->qlog_sink[1];
+        p->qlog_sink[1].who = "srv";
+      }
+    CHECK_EQ (gq_conn_server_new (&p->srv.c, &sc, &p->scfg, &p->sev,
+                                  p->net.now), GQ_OK);
+  }
   return p;
 }
 
@@ -794,7 +1135,20 @@ pair_new_admit (const gq_conn_config *ccfg, unsigned loss, uint32_t seed,
   memset (&p->scfg_conn, 0, sizeof p->scfg_conn);
   p->scfg_conn.wall_seconds = sim_wall;
   p->scfg_conn.wall_user = &p->net;
+  p->scfg_conn.qlog = qsink_cb;
+  p->scfg_conn.qlog_user = &p->qlog_sink[1];
+  p->qlog_sink[0].who = "cli";
+  p->qlog_sink[1].who = "srv";
   cc = ccfg ? *ccfg : p->scfg_conn;
+  if (cc.max_udp_payload == 0)
+    cc.max_udp_payload = g_ceiling;
+  if (p->scfg_conn.max_udp_payload == 0)
+    p->scfg_conn.max_udp_payload = g_ceiling;
+  if (ccfg == NULL || cc.qlog == NULL)
+    {
+      cc.qlog = qsink_cb;
+      cc.qlog_user = &p->qlog_sink[0];
+    }
   cc.token = token;
   cc.token_len = token_len;
   CHECK_EQ (gq_conn_client_new (&p->cli.c, &cc, &p->ccfg, &p->cev,
@@ -805,8 +1159,22 @@ pair_new_admit (const gq_conn_config *ccfg, unsigned loss, uint32_t seed,
 static void
 pair_free (struct pair *p)
 {
+  int i;
+
   gq_conn_free (p->cli.c);
   gq_conn_free (p->srv.c);
+  /* What each end logged was well-formed, as the draft says, in time order
+     and starting with the connection.  */
+  for (i = 0; i < 2; i++)
+    {
+      struct qsink *k = &p->qlog_sink[i];
+
+      CHECK_EQ (k->bad_line, 0);
+      CHECK_EQ (k->bad_event, 0);
+      CHECK_EQ (k->bad_order, 0);
+      CHECK_EQ (k->bad_first, 0);
+      qsink_free (k);
+    }
   free (p);
 }
 
@@ -842,6 +1210,450 @@ test_handshake (uint32_t version, unsigned loss, uint32_t seed)
   if (!loss)
     CHECK (st.srtt_us < 100000 && st.srtt_us > 10000);
   pair_free (p);
+}
+
+/* glibc can fill every allocation with a fixed pattern before it is handed
+   out, so that memory used before it was written is never the zeros that a
+   fresh heap tends to hold (M_PERTURB; other C libraries have nothing like
+   it, and then this does nothing).  The packets of a datagram are assembled
+   in storage that is allocated for each send, and one field of it was never
+   cleared: whether a packet was taken for a path MTU probe depended on what
+   the heap held, which went unnoticed on a fresh heap.  */
+static void
+perturb_allocations (void)
+{
+#ifdef M_PERTURB
+  mallopt (M_PERTURB, 165);
+#endif
+}
+
+/* A datagram of the server's first flights is lost, whichever it is in
+   turn, and the data in it has to be sent again: the handshake completes.
+   The server's certificate is a big one (RSA), so the flight is several
+   packets.  A lost packet that was taken for a path MTU probe is not sent
+   again (its loss says nothing of congestion or of the data, RFC 9000
+   section 14.4), so a stale probe mark on an ordinary packet stalls the
+   handshake for good.  */
+static void
+test_lost_handshake_datagram (void)
+{
+  unsigned drop;
+
+  for (drop = 2; drop <= 8; drop++)	/* The datagrams of the handshake.  */
+    {
+      struct pair *p;
+      gq_conn_config cfg;
+
+      memset (&cfg, 0, sizeof cfg);
+      g_server_ident = &fx_rsa;
+      p = pair_new (&cfg, &cfg, 0, 1);
+      g_server_ident = NULL;
+      p->net.drop_index = (int) drop;
+      run (&p->net, both_connected, 30000000);
+      if (!both_connected (&p->net))
+        fprintf (stderr, "datagram %u lost: handshake did not complete\n",
+                 drop);
+      CHECK (p->cli.connected && p->srv.connected);
+      CHECK_EQ (p->net.dropped, 1);
+      pair_free (p);
+    }
+}
+
+/* A QUIC handshake with an ML-DSA server certificate: its chain and the
+   CertificateVerify signature (2420 to 4627 bytes) make the server's
+   handshake flight several kilobytes, which has to be split over packets,
+   held back by the amplification limit until the client's address is
+   validated, and recovered if some are lost.  The certificate is made
+   without GnuTLS's help (tst-mldsa-cert.h), so this runs wherever the
+   library does.  */
+static void
+test_mldsa_handshake (void)
+{
+  static const unsigned schemes[] = { GQ_SIG_MLDSA44, GQ_SIG_MLDSA65,
+                                      GQ_SIG_MLDSA87 };
+  static const uint32_t versions[] = { GQ_VERSION_1, GQ_VERSION_2 };
+  size_t i, v;
+  unsigned loss;
+
+  /* The client validates the chain, which a GnuTLS that does not know the
+     key algorithm cannot (and a QUIC connection has no hook to replace it;
+     the TLS engines' own tests do that).  */
+  if (!tst_mldsa_ready (tst_gnutls_validates_mldsa (),
+                        "the QUIC ML-DSA handshake tests"))
+    return;
+  for (i = 0; i < 3; i++)
+    {
+      static struct tst_mlident ml;
+      static struct ident id;
+
+      CHECK_EQ (tst_make_mldsa_cert (&ml, schemes[i], "mldsa", "example.test",
+                                     0, &fx_ca, -3600, 86400), 0);
+      memset (&id, 0, sizeof id);
+      id.key = ml.key;
+      id.chain[0] = ml.chain[0];
+      for (v = 0; v < 2; v++)
+        for (loss = 0; loss <= 10; loss += 10)
+          {
+            struct pair *p;
+            gq_conn_config cfg;
+
+            memset (&cfg, 0, sizeof cfg);
+            cfg.version = versions[v];
+            g_server_ident = &id;
+            p = pair_new (&cfg, &cfg, loss, (uint32_t) (7 + i * 3 + v));
+            g_server_ident = NULL;
+            CHECK (run (&p->net, both_connected, 60000000));
+            CHECK (p->cli.connected && p->srv.connected);
+            CHECK (gq_conn_is_established (p->cli.c));
+            CHECK (gq_conn_is_established (p->srv.c));
+            CHECK_EQ (gq_conn_version (p->cli.c), versions[v]);
+            pair_free (p);
+          }
+      tst_free_mldsa_cert (&ml);
+    }
+}
+
+
+/* ---- Large flights: ML-DSA's sizes ---- */
+
+/* A handshake of the chain CHAIN (N_CHAIN certificates, signed with KEY of
+   ID, or the default server identity) is run until both ends are connected
+   or BUDGET microseconds have passed; the latency is 10 ms each way, so the
+   round trip is 20 ms.  Fills *CLIENT_RTT and *SERVER_RTT with the times at
+   which each end connected, in round trips (0: it never did).  The pair is
+   returned.  */
+static struct pair *
+run_flight (const struct ident *id, const gq_slice *chain, size_t n_chain,
+            const gq_conn_config *cfg, unsigned loss, int reorder,
+            uint32_t seed, uint64_t budget, double *client_rtt,
+            double *server_rtt)
+{
+  struct pair *p;
+  uint64_t t0, tc = 0, ts = 0, end;
+
+  g_server_ident = id;
+  g_server_chain = chain;
+  g_server_n_chain = n_chain;
+  p = pair_new (cfg, cfg, loss, seed);
+  g_server_ident = NULL;
+  g_server_chain = NULL;
+  p->net.reorder = reorder;
+  t0 = p->net.now;
+  end = t0 + budget;
+  while (p->net.now < end && !(p->cli.connected && p->srv.connected))
+    {
+      run (&p->net, NULL, 1000);
+      if (p->cli.connected && !tc)
+        tc = p->net.now;
+      if (p->srv.connected && !ts)
+        ts = p->net.now;
+    }
+  *client_rtt = tc ? (double) (tc - t0) / 20000 : 0;
+  *server_rtt = ts ? (double) (ts - t0) / 20000 : 0;
+  return p;
+}
+
+/* What a big flight costs.  The server may send only three times what it
+   has received until the client's address is validated (RFC 9000 section
+   8.1), and the client's first flight is one or two Initial datagrams, so
+   whatever is beyond 3.6 or 7.2 KB of server flight waits for the client's
+   reply: one round trip more.  The classical flights fit; the ML-DSA ones
+   of a leaf and an intermediate, 8 to 15 KB of chain, do not, and take 2
+   round trips, not 1 (a client sees the server's Finished at 1 round trip
+   when everything fits).  Not more: once the address is validated the
+   window (12000 bytes) takes the rest in one go.  */
+static void
+test_flight_cost (int mode)
+{
+  static const unsigned schemes[] = { GQ_SIG_MLDSA44, GQ_SIG_MLDSA65,
+                                      GQ_SIG_MLDSA87 };
+  static const uint32_t versions[] = { GQ_VERSION_1, GQ_VERSION_2 };
+  static struct tst_mlchain ch;
+  static struct ident id;
+  double c, s;
+  size_t i, v;
+  struct pair *p;
+  gq_conn_config cfg;
+
+  for (v = 0; v < 2; v++)
+    {
+      memset (&cfg, 0, sizeof cfg);
+      cfg.version = versions[v];
+
+      /* The flights that fit, for comparison.  */
+      p = run_flight (&fx_ec, NULL, 1, &cfg, 0, 0, 1, 2000000, &c, &s);
+      CHECK (c > 0.9 && c <= 1.1);
+      CHECK (s > 1.4 && s <= 1.6);
+      pair_free (p);
+      p = run_flight (&fx_rsa, NULL, 1, &cfg, 0, 0, 1, 2000000, &c, &s);
+      CHECK (c > 0.9 && c <= 1.1);
+      pair_free (p);
+
+      for (i = 0; i < 3; i++)
+        {
+          CHECK_EQ (tst_make_mldsa_chain (&ch, schemes[i], &fx_ca,
+                                          "example.test", mode), 0);
+          memset (&id, 0, sizeof id);
+          id.key = ch.key;
+          id.chain[0] = ch.chain[0];
+          /* The bigger the parameter set, the bigger the flight: ML-DSA-44's
+             chain is 7.9 KB, ML-DSA-87's 14.9 KB, and with the
+             CertificateVerify folded into the leaf (a classical leaf has no
+             room for it otherwise) 11 to 21 KB.  */
+          CHECK (ch.total > 7000 && ch.total < 26000);
+          p = run_flight (&id, ch.chain, 2, &cfg, 0, 0, 1, 2000000, &c, &s);
+          CHECK (c >= 1.9 && c <= 2.1);	/* One more than the classical.  */
+          CHECK (s >= 2.4 && s <= 2.6);
+          CHECK (p->cli.connected && p->srv.connected);
+          pair_free (p);
+          tst_free_mldsa_chain (&ch);
+        }
+    }
+}
+
+/* The limit itself.  The client's datagrams stop arriving after the first
+   (ALLOW of them); the server keeps retransmitting its flight on its timer
+   and must never send more than three times what it received.  */
+static void
+test_flight_amplification (int mode)
+{
+  static const unsigned schemes[] = { GQ_SIG_MLDSA44, GQ_SIG_MLDSA65,
+                                      GQ_SIG_MLDSA87 };
+  static struct tst_mlchain ch;
+  static struct ident id;
+  size_t i;
+  int allow;
+
+  for (allow = 1; allow <= 2; allow++)
+    for (i = 0; i < 4; i++)
+      {
+        struct pair *p;
+        gq_conn_config cfg;
+        gq_conn_stats st;
+        const struct ident *use = &fx_ec;
+        const gq_slice *chain = NULL;
+        size_t n = 1;
+
+        memset (&cfg, 0, sizeof cfg);
+        if (i < 3)
+          {
+            CHECK_EQ (tst_make_mldsa_chain (&ch, schemes[i], &fx_ca,
+                                            "example.test", mode), 0);
+            memset (&id, 0, sizeof id);
+            id.key = ch.key;
+            id.chain[0] = ch.chain[0];
+            use = &id;
+            chain = ch.chain;
+            n = 2;
+          }
+        g_server_ident = use;
+        g_server_chain = chain;
+        g_server_n_chain = n;
+        p = pair_new (&cfg, &cfg, 0, 3);
+        g_server_ident = NULL;
+        g_server_chain = NULL;
+        p->net.c2s_allow = allow;
+        run (&p->net, NULL, 5000000);	/* Five seconds: many timeouts.  */
+        gq_conn_get_stats (p->srv.c, &st);
+        CHECK (st.bytes_received > 0 && st.bytes_sent > 0);
+        CHECK (st.bytes_sent <= 3 * st.bytes_received);
+        if (i < 3)
+          {
+            /* The flight is far bigger than the allowance, so the handshake
+               cannot have completed.  */
+            CHECK (!p->cli.connected && !p->srv.connected);
+          }
+        pair_free (p);
+        if (i < 3)
+          tst_free_mldsa_chain (&ch);
+      }
+}
+
+
+/* Each of the first datagrams of a big flight lost in turn.  The server's
+   packets after the lost one are all ones the client cannot read when it is
+   the head of the ServerHello that is gone (it has no Handshake keys), so
+   they fill the server's congestion window without ever being acknowledged;
+   the lost part of the ServerHello still has to be sent again, by a probe,
+   and the handshake complete.  */
+static void
+test_flight_lost_datagram (int mode)
+{
+  static struct tst_mlchain ch;
+  static struct ident id;
+  unsigned drop;
+
+  CHECK_EQ (tst_make_mldsa_chain (&ch, GQ_SIG_MLDSA87, &fx_ca, "example.test",
+                                  mode), 0);
+  memset (&id, 0, sizeof id);
+  id.key = ch.key;
+  id.chain[0] = ch.chain[0];
+  for (drop = 2; drop <= 14; drop++)
+    {
+      struct pair *p;
+      gq_conn_config cfg;
+      double c, s;
+
+      memset (&cfg, 0, sizeof cfg);
+      g_server_ident = &id;
+      g_server_chain = ch.chain;
+      g_server_n_chain = 2;
+      p = pair_new (&cfg, &cfg, 0, 1);
+      g_server_ident = NULL;
+      g_server_chain = NULL;
+      p->net.drop_index = (int) drop;
+      (void) c; (void) s;
+      run (&p->net, both_connected, 30000000);
+      if (!(p->cli.connected && p->srv.connected))
+        fprintf (stderr, "flight: datagram %u lost: handshake did not "
+                 "complete\n", drop);
+      CHECK (p->cli.connected && p->srv.connected);
+      pair_free (p);
+    }
+  tst_free_mldsa_chain (&ch);
+}
+
+/* Whole handshakes with such flights, with the loss, burst loss and
+   reordering a path may have, on both QUIC versions: all complete.  */
+static void
+test_flight_loss (int mode)
+{
+  static const unsigned schemes[] = { GQ_SIG_MLDSA44, GQ_SIG_MLDSA65,
+                                      GQ_SIG_MLDSA87 };
+  static const uint32_t versions[] = { GQ_VERSION_1, GQ_VERSION_2 };
+  static const unsigned losses[] = { 0, 3, 8 };
+  static struct tst_mlchain ch;
+  static struct ident id;
+  size_t i, v, l;
+  uint32_t seed;
+
+  for (i = 0; i < 3; i++)
+    {
+      CHECK_EQ (tst_make_mldsa_chain (&ch, schemes[i], &fx_ca, "example.test",
+                                      mode), 0);
+      memset (&id, 0, sizeof id);
+      id.key = ch.key;
+      id.chain[0] = ch.chain[0];
+      for (v = 0; v < 2; v++)
+        for (l = 0; l < 3; l++)
+          for (seed = 1; seed <= 4; seed++)
+            {
+              struct pair *p;
+              gq_conn_config cfg;
+              double c, s;
+
+              memset (&cfg, 0, sizeof cfg);
+              cfg.version = versions[v];
+              p = run_flight (&id, ch.chain, 2, &cfg, losses[l], seed & 1,
+                              seed * 7 + (uint32_t) (i * 3 + v), 60000000, &c,
+                              &s);
+              if (!(p->cli.connected && p->srv.connected))
+                fprintf (stderr, "flight: set %zu v%zu loss %u%% seed %u did "
+                         "not complete\n", i, v + 1, losses[l], seed);
+              CHECK (p->cli.connected && p->srv.connected);
+              CHECK (gq_conn_is_established (p->cli.c));
+              CHECK (gq_conn_is_established (p->srv.c));
+              pair_free (p);
+            }
+      tst_free_mldsa_chain (&ch);
+    }
+}
+
+
+
+
+/* A ClientHello that takes more than one Initial datagram: three post-quantum
+   groups, the first with a 1665 byte share, and X25519's share as well.
+   The server reads it from CRYPTO frames in two Initial packets, whichever
+   of the datagrams is lost, and answers with a big flight.  */
+struct hello_obs
+{
+  int client_big;		/* Datagrams of 1200 bytes or more from the
+				   client before the server's first.  */
+  int server_seen;
+};
+
+static void
+hello_snoop (struct net *n, int from, const uint8_t *d, size_t len, int ecn,
+             void *user)
+{
+  struct hello_obs *o = user;
+
+  (void) n; (void) d; (void) ecn;
+  if (from == 1)
+    o->server_seen = 1;
+  else if (!o->server_seen && len >= 1200)
+    o->client_big++;
+}
+
+static void
+test_big_client_hello (int mode)
+{
+  static const uint16_t groups[] = { GQ_GROUP_SECP384R1_MLKEM1024,
+                                     GQ_GROUP_X25519_MLKEM768,
+                                     GQ_GROUP_X25519 };
+  static struct tst_mlchain ch;
+  static struct ident id;
+  int drop;
+  uint32_t seed;
+
+  CHECK_EQ (tst_make_mldsa_chain (&ch, GQ_SIG_MLDSA65, &fx_ca, "example.test",
+                                  mode), 0);
+  memset (&id, 0, sizeof id);
+  id.key = ch.key;
+  id.chain[0] = ch.chain[0];
+  g_cgroups = groups;
+  g_n_cgroups = 3;
+  for (drop = -1; drop <= 7; drop++)
+    for (seed = 1; seed <= (drop < 0 ? 6u : 1u); seed++)
+      {
+        struct pair *p;
+        gq_conn_config cfg;
+        struct hello_obs obs = { 0, 0 };
+
+        memset (&cfg, 0, sizeof cfg);
+        g_server_ident = &id;
+        g_server_chain = ch.chain;
+        g_server_n_chain = 2;
+        p = pair_new (&cfg, &cfg, drop < 0 ? 5 : 0, seed);
+        g_server_ident = NULL;
+        g_server_chain = NULL;
+        p->net.snoop = hello_snoop;
+        p->net.snoop_user = &obs;
+        p->net.drop_index = drop;
+        run (&p->net, both_connected, 60000000);
+        if (!(p->cli.connected && p->srv.connected))
+          fprintf (stderr, "hello: datagram %d lost, seed %u: handshake did "
+                   "not complete\n", drop, seed);
+        CHECK (p->cli.connected && p->srv.connected);
+        CHECK (obs.client_big >= 2);	/* It did not fit one.  */
+        pair_free (p);
+      }
+  g_cgroups = NULL;
+  g_n_cgroups = 0;
+  tst_free_mldsa_chain (&ch);
+}
+
+/* All of the above for both kinds of chain: the one with a classical leaf
+   padded to the ML-DSA sizes, which any GnuTLS validates, and, where this
+   one validates ML-DSA keys, the one with a real ML-DSA key in the leaf.  */
+static void
+test_flights (void)
+{
+  int real = tst_mldsa_ready (tst_gnutls_validates_mldsa (),
+                              "the large flights with real ML-DSA keys");
+  int mode;
+
+  for (mode = TST_CHAIN_ML; mode <= TST_CHAIN_CLASSIC; mode++)
+    {
+      if (mode == TST_CHAIN_ML && !real)
+        continue;
+      test_flight_cost (mode);
+      test_flight_amplification (mode);
+      test_flight_lost_datagram (mode);
+      test_flight_loss (mode);
+      test_big_client_hello (mode);
+    }
 }
 
 /* NREQ requests of REQ bytes, each answered with RESP bytes.  */
@@ -907,9 +1719,10 @@ test_requests (unsigned loss, uint32_t seed, int nreq, size_t req,
 }
 
 /* The server sends SIZE bytes; LOSS_PCT random loss, and optionally a
-   blackout of BLACKOUT_US starting once BLACKOUT_AT bytes have arrived.  */
+   blackout of BLACKOUT_US starting once BLACKOUT_AT bytes have arrived.  ALGO
+   is the server's congestion controller.  */
 static void
-test_congestion (size_t size, unsigned loss, uint64_t blackout_at,
+test_congestion (int algo, size_t size, unsigned loss, uint64_t blackout_at,
                  uint64_t blackout_us, int expect_events, int expect_min)
 {
   gq_conn_config cfg;
@@ -919,10 +1732,12 @@ test_congestion (size_t size, unsigned loss, uint64_t blackout_at,
   int done = 0;
 
   if (getenv ("QDBG"))
-    fprintf (stderr, "--- congestion size=%zu loss=%u\n", size, loss);
+    fprintf (stderr, "--- congestion algo=%d size=%zu loss=%u\n", algo, size,
+             loss);
   memset (&cfg, 0, sizeof cfg);
   cfg.initial_max_data = 100u << 20;
   cfg.initial_max_stream_data = 100u << 20;
+  cfg.congestion_control = algo;
   p = pair_new (&cfg, &cfg, 0, 21);
   p->srv.respond = size;
   CHECK (run (&p->net, both_connected, 30000000));
@@ -954,9 +1769,11 @@ test_congestion (size_t size, unsigned loss, uint64_t blackout_at,
   CHECK (done);
   CHECK_EQ (p->cli.bad, 0);
   /* The window starts at ten datagrams, grows, and never lets more than one
-     datagram beyond it into flight.  */
+     datagram beyond it into flight.  After a congestion event the window
+     can sit below what is already in flight (a reduction does not recall
+     packets), so that holds only while there has been none.  */
   CHECK (p->net.max_cwnd > 12000);
-  if (!loss && !blackout_us)
+  if (!expect_events)
     CHECK (p->net.max_over < 1200);
   if (expect_events)
     CHECK (p->net.events > 0);
@@ -966,6 +1783,400 @@ test_congestion (size_t size, unsigned loss, uint64_t blackout_at,
     CHECK_EQ (p->net.min_cwnd, 2400);
   else
     CHECK (p->net.min_cwnd > 2400);
+  pair_free (p);
+}
+
+/* What the server's datagrams look like to the network: how many leave at
+   the same instant.  */
+struct pace_obs
+{
+  int armed;
+  uint64_t at;
+  unsigned run, max_run, over;
+  uint64_t max_allowed_rate;
+};
+
+static void
+pace_tap (struct net *n, int from, const gq_path *to, void *user)
+{
+  struct pace_obs *o = user;
+  gq_conn_stats st;
+  unsigned allowed;
+
+  (void) to;
+  if (!o->armed || from != 1)
+    return;
+  if (n->now == o->at)
+    o->run++;
+  else
+    {
+      o->at = n->now;
+      o->run = 1;
+    }
+  if (o->run > o->max_run)
+    o->max_run = o->run;
+  /* The initial window may leave at once from idle, and a millisecond's
+     worth of credit at the pacing rate (a timer is no finer): a few more
+     datagrams for the one that arrives with an acknowledgement.  */
+  gq_conn_get_stats (n->app[1]->c, &st);
+  allowed = (unsigned) (st.pacing_rate_bps / 8000 / 1200) + 1;
+  if (allowed < 10)
+    allowed = 10;
+  allowed += 2;
+  if (o->run > allowed)
+    o->over++;
+}
+
+/* Run until stream S has delivered SIZE bytes and its end, or BUDGET_US
+   passes.  */
+static int
+wait_for_stream (struct pair *p, struct sbuf *s, size_t size,
+                 uint64_t budget_us)
+{
+  uint64_t deadline = p->net.now + budget_us;
+  int guard = 0;
+
+  while (!(s->fin && s->n == size) && p->net.now < deadline
+         && guard++ < 100000)
+    run (&p->net, NULL, 20000);
+  return s->fin && s->n == size;
+}
+
+/* The log of a plain handshake and transfer: every line is well-formed, the
+   events are what the draft names and come in time order, and what the log
+   says adds up to what the connection counted itself.  */
+static void
+test_qlog_handshake (void)
+{
+  gq_conn_config cfg;
+  struct qsink ck, sk;
+  struct pair *p;
+  gq_conn_stats cst, sst;
+  struct sbuf *b;
+  const size_t size = 300000;
+  uint64_t id;
+  qline q;
+  size_t i;
+
+  memset (&ck, 0, sizeof ck);
+  memset (&sk, 0, sizeof sk);
+  ck.who = "cli";
+  sk.who = "srv";
+  ck.keep = sk.keep = 1;
+  ck.dump = sk.dump = getenv ("QLOG_DUMP") != NULL;
+  memset (&cfg, 0, sizeof cfg);
+  cfg.initial_max_data = 100u << 20;
+  cfg.initial_max_stream_data = 100u << 20;
+  cfg.qlog = qsink_cb;
+  cfg.qlog_user = &ck;
+  {
+    gq_conn_config scfg = cfg;
+
+    scfg.qlog_user = &sk;
+    p = pair_new (&cfg, &scfg, 0, 41);
+  }
+  p->srv.respond = size;
+  CHECK (run (&p->net, both_connected, 30000000));
+  run (&p->net, NULL, 500000);
+  CHECK_EQ (gq_conn_stream_open (p->cli.c, 1, &id), GQ_OK);
+  b = sb_get (&p->cli, id);
+  b->out_total = 10;
+  b->out_fin = 1;
+  CHECK (wait_for_stream (p, b, size, 60000000));
+  run (&p->net, NULL, 1000000);
+  gq_conn_get_stats (p->cli.c, &cst);
+  gq_conn_get_stats (p->srv.c, &sst);
+
+  CHECK_EQ (ck.bad_order, 0);
+  CHECK_EQ (sk.bad_order, 0);
+  CHECK_EQ (ck.bad_line, 0);
+  CHECK_EQ (sk.bad_line, 0);
+  CHECK (ck.n > 20 && sk.n > 20);
+
+  /* Every event is one the draft defines, in its namespace.  */
+  for (i = 0; i < ck.n; i++)
+    CHECK (strncmp (ck.e[i].name, "quic:", 5) == 0);
+
+  /* The connection starts the log.  */
+  CHECK_EQ (strcmp (ck.e[0].name, "quic:connection_started"), 0);
+  CHECK_EQ (strcmp (sk.e[0].name, "quic:connection_started"), 0);
+  CHECK_EQ (qsink_count (&ck, "quic:connection_started"), 1);
+  CHECK_EQ (qsink_count (&sk, "quic:connection_started"), 1);
+
+  /* States go attempted, handshake_started, handshake_complete in turn, each
+     naming the one before.  */
+  CHECK (qsink_nth (&ck, "quic:connection_state_updated", 0, &q));
+  CHECK (qline_is (&q, "new", "attempted"));
+  CHECK (qline_get (&q, "old") == NULL);
+  qline_free (&q);
+  CHECK (qsink_nth (&ck, "quic:connection_state_updated", 1, &q));
+  CHECK (qline_is (&q, "old", "attempted"));
+  CHECK (qline_is (&q, "new", "handshake_started"));
+  qline_free (&q);
+  CHECK (qsink_nth (&ck, "quic:connection_state_updated", 2, &q));
+  CHECK (qline_is (&q, "old", "handshake_started"));
+  CHECK (qline_is (&q, "new", "handshake_complete"));
+  qline_free (&q);
+
+  /* Versions and ALPN: what was offered, and what was chosen.  */
+  CHECK (qsink_nth (&ck, "quic:version_information", 0, &q));
+  CHECK (qline_get (&q, "client_versions") != NULL);
+  CHECK (qline_get (&q, "chosen_version") != NULL);
+  qline_free (&q);
+  CHECK (qsink_nth (&sk, "quic:version_information", 0, &q));
+  CHECK (qline_get (&q, "server_versions") != NULL);
+  qline_free (&q);
+  CHECK (qsink_count (&ck, "quic:alpn_information") >= 2);
+  CHECK (qsink_nth (&ck, "quic:alpn_information", 1, &q));
+  CHECK (qline_get (&q, "chosen_alpn.string_value") != NULL);
+  qline_free (&q);
+
+  /* Both ends' parameters, as each side sees them.  */
+  CHECK (qsink_nth (&ck, "quic:parameters_set", 0, &q));
+  CHECK (qline_is (&q, "initiator", "local"));
+  CHECK (qline_is_u (&q, "initial_max_data", 100u << 20));
+  qline_free (&q);
+  CHECK (qsink_nth (&ck, "quic:parameters_set", 1, &q));
+  CHECK (qline_is (&q, "initiator", "remote"));
+  CHECK (qline_get (&q, "original_destination_connection_id") != NULL);
+  qline_free (&q);
+  CHECK_EQ (qsink_count (&ck, "quic:recovery_parameters_set"), 1);
+
+  /* Packets and datagrams add up to what the connection counted.  */
+  CHECK_EQ (qsink_count (&ck, "quic:packet_sent"), cst.packets_sent);
+  CHECK_EQ (qsink_count (&sk, "quic:packet_sent"), sst.packets_sent);
+  CHECK_EQ (qsink_count (&ck, "quic:packet_received"), cst.packets_received);
+  CHECK_EQ (qsink_count (&sk, "quic:packet_received"), sst.packets_received);
+  CHECK_EQ (qsink_count (&sk, "quic:packet_dropped"), 0);
+  CHECK_EQ (qsink_count (&ck, "quic:packet_dropped"), 0);
+  CHECK (qsink_count (&sk, "quic:udp_datagrams_sent") > 0);
+  CHECK (qsink_count (&sk, "quic:udp_datagrams_sent")
+         <= qsink_count (&sk, "quic:packet_sent"));
+  CHECK_EQ (qsink_count (&ck, "quic:udp_datagrams_received"),
+            qsink_count (&sk, "quic:udp_datagrams_sent"));
+
+  /* The response, as the frames of the packets say it.  */
+  CHECK_EQ (qsink_frame_sum (&sk, "quic:packet_sent", "stream", "raw.length"),
+            size);
+  CHECK_EQ (qsink_frame_sum (&ck, "quic:packet_received", "stream",
+                             "raw.length"), size);
+
+  /* A packet event has its header and sizes.  */
+  CHECK (qsink_nth (&sk, "quic:packet_sent", 0, &q));
+  CHECK (qline_is (&q, "header.packet_type", "initial"));
+  CHECK (qline_is_u (&q, "header.packet_number", 0));
+  CHECK (qline_get (&q, "header.dcid") != NULL);
+  CHECK (qline_get (&q, "header.scid") != NULL);
+  CHECK (qline_get (&q, "raw.length") != NULL);
+  CHECK (qline_get (&q, "datagram_id") != NULL);
+  qline_free (&q);
+
+  /* The keys are reported by name, never by value.  */
+  CHECK (qsink_count (&ck, "quic:key_updated") >= 6);
+  for (i = 0; i < ck.n; i++)
+    if (!strcmp (ck.e[i].name, "quic:key_updated"))
+      {
+        CHECK (strstr (ck.e[i].fields, "key_type=") != NULL);
+        CHECK (strstr (ck.e[i].fields, "old=") == NULL);
+        CHECK (strstr (ck.e[i].fields, "new=") == NULL);
+      }
+  CHECK (qsink_count (&ck, "quic:key_discarded") >= 1);
+
+  qsink_free (&ck);
+  qsink_free (&sk);
+  pair_free (p);
+}
+
+/* The latest value of KEY in the events called NAME (and whether there was
+   one), as a number.  */
+static int
+qsink_last (const struct qsink *k, const char *name, const char *key,
+            uint64_t *out)
+{
+  size_t i;
+  int found = 0;
+
+  for (i = 0; i < k->n; i++)
+    {
+      qline q;
+
+      if (strcmp (k->e[i].name, name))
+        continue;
+      if (qline_parse (k->e[i].fields, strlen (k->e[i].fields), &q))
+        {
+          const char *v = qline_get (&q, key);
+
+          if (v)
+            {
+              *out = strtoull (v, NULL, 10);
+              found = 1;
+            }
+          qline_free (&q);
+        }
+    }
+  return found;
+}
+
+/* What loss looks like in the log: each packet the connection counted lost
+   is an event, its data is marked to be sent again, the congestion state
+   goes into recovery, and the last metrics reported are the ones the
+   connection has.  */
+static void
+test_qlog_loss (void)
+{
+  gq_conn_config cfg;
+  struct qsink ck, sk;
+  struct pair *p;
+  gq_conn_stats sst;
+  struct sbuf *b;
+  const size_t size = 1000000;
+  uint64_t id, v;
+  qline q;
+  size_t i, recovery = 0;
+
+  memset (&ck, 0, sizeof ck);
+  memset (&sk, 0, sizeof sk);
+  ck.who = "cli";
+  sk.who = "srv";
+  ck.keep = sk.keep = 1;
+  ck.dump = sk.dump = getenv ("QLOG_DUMP_LOSS") != NULL;
+  memset (&cfg, 0, sizeof cfg);
+  cfg.initial_max_data = 100u << 20;
+  cfg.initial_max_stream_data = 100u << 20;
+  cfg.qlog = qsink_cb;
+  cfg.qlog_user = &ck;
+  {
+    gq_conn_config scfg = cfg;
+
+    scfg.qlog_user = &sk;
+    p = pair_new (&cfg, &scfg, 0, 43);
+  }
+  p->srv.respond = size;
+  CHECK (run (&p->net, both_connected, 30000000));
+  run (&p->net, NULL, 500000);
+  p->net.loss_pct = 4;
+  CHECK_EQ (gq_conn_stream_open (p->cli.c, 1, &id), GQ_OK);
+  b = sb_get (&p->cli, id);
+  b->out_total = 10;
+  b->out_fin = 1;
+  CHECK (wait_for_stream (p, b, size, 120000000));
+  p->net.loss_pct = 0;
+  run (&p->net, NULL, 3000000);
+  gq_conn_get_stats (p->srv.c, &sst);
+  CHECK (sst.packets_lost > 0);
+
+  CHECK_EQ (sk.bad_order, 0);
+  CHECK_EQ (sk.bad_line, 0);
+  CHECK_EQ (ck.bad_line, 0);
+  CHECK_EQ (qsink_count (&sk, "quic:packet_lost"), sst.packets_lost);
+  CHECK (qsink_count (&sk, "quic:marked_for_retransmit") > 0);
+  CHECK (qsink_count (&sk, "quic:packets_acked") > 0);
+  CHECK (qsink_count (&sk, "quic:timer_updated") > 0);
+
+  /* A lost packet says which it was and why.  */
+  CHECK (qsink_nth (&sk, "quic:packet_lost", 0, &q));
+  CHECK (qline_is (&q, "header.packet_type", "1RTT"));
+  CHECK (qline_get (&q, "header.packet_number") != NULL);
+  CHECK (qline_is (&q, "trigger", "reordering_threshold")
+         || qline_is (&q, "trigger", "time_threshold"));
+  qline_free (&q);
+
+  /* The window went into recovery on a loss, and came out of it.  */
+  for (i = 0; i < sk.n; i++)
+    if (!strcmp (sk.e[i].name, "quic:congestion_state_updated")
+        && strstr (sk.e[i].fields, "new=recovery"))
+      {
+        recovery++;
+        CHECK (strstr (sk.e[i].fields, "trigger=packet_loss") != NULL);
+      }
+  CHECK (recovery > 0);
+  {
+    int exited = 0;
+
+    for (i = 0; i < sk.n; i++)
+      if (!strcmp (sk.e[i].name, "quic:congestion_state_updated")
+          && strstr (sk.e[i].fields, "old=recovery"))
+        {
+          exited++;
+          CHECK (strstr (sk.e[i].fields, "trigger=recovery_exit") != NULL);
+        }
+    CHECK (exited > 0);
+  }
+
+  /* The last metrics reported are the connection's own.  */
+  CHECK (qsink_last (&sk, "quic:recovery_metrics_updated", "congestion_window",
+                     &v));
+  CHECK_EQ (v, sst.cwnd);
+  CHECK (qsink_last (&sk, "quic:recovery_metrics_updated", "bytes_in_flight",
+                     &v));
+  CHECK_EQ (v, sst.bytes_in_flight);
+  CHECK (qsink_last (&sk, "quic:recovery_metrics_updated", "ssthresh", &v));
+  CHECK_EQ (v, sst.ssthresh);
+  CHECK (qsink_last (&sk, "quic:recovery_metrics_updated", "pto_count", &v));
+  CHECK_EQ (v, sst.pto_count);
+  CHECK (qsink_last (&sk, "quic:recovery_metrics_updated", "smoothed_rtt", &v));
+  CHECK_EQ (v, sst.srtt_us / 1000);
+  /* Not every update repeats what did not change.  */
+  CHECK (qsink_nth (&sk, "quic:recovery_metrics_updated", 5, &q));
+  CHECK (q.n < 9);
+  qline_free (&q);
+
+  qsink_free (&ck);
+  qsink_free (&sk);
+  pair_free (p);
+}
+
+/* RFC 9002 section 7.7: after a transfer has grown the window, a second one
+   from idle does not put the whole window on the wire at once, but spreads
+   it over the round trip, with the timer the pacer asks for waking the
+   connection.  Without pacing the second response, up to the send buffer
+   (256 KiB), would leave in a single burst.  */
+static void
+test_pacing (int algo)
+{
+  gq_conn_config cfg;
+  struct pair *p;
+  struct pace_obs obs;
+  gq_conn_stats st;
+  uint64_t id;
+  struct sbuf *s;
+  const size_t size = 1000000;
+
+  memset (&cfg, 0, sizeof cfg);
+  cfg.initial_max_data = 100u << 20;
+  cfg.initial_max_stream_data = 100u << 20;
+  cfg.congestion_control = algo;
+  p = pair_new (&cfg, &cfg, 0, 31);
+  p->net.latency = 50000;		/* A 100 ms round trip.  */
+  p->srv.respond = size;
+  CHECK (run (&p->net, both_connected, 30000000));
+  run (&p->net, NULL, 500000);
+  CHECK_EQ (gq_conn_stream_open (p->cli.c, 1, &id), GQ_OK);
+  s = sb_get (&p->cli, id);
+  s->out_total = 10;
+  s->out_fin = 1;
+  CHECK (wait_for_stream (p, s, size, 120000000));
+  gq_conn_get_stats (p->srv.c, &st);
+  CHECK (st.pacing_rate_bps > 0);
+  /* The first transfer opened the window well beyond a burst's worth.  */
+  CHECK (st.cwnd > 100000);
+
+  /* Idle for a while, then ask again.  */
+  run (&p->net, NULL, 2000000);
+  gq_conn_get_stats (p->srv.c, &st);
+  CHECK_EQ (st.bytes_in_flight, 0);
+  memset (&obs, 0, sizeof obs);
+  obs.armed = 1;
+  p->net.tap = pace_tap;
+  p->net.tap_user = &obs;
+  CHECK_EQ (gq_conn_stream_open (p->cli.c, 1, &id), GQ_OK);
+  s = sb_get (&p->cli, id);
+  s->out_total = 10;
+  s->out_fin = 1;
+  CHECK (wait_for_stream (p, s, size, 120000000));
+  CHECK_EQ (p->cli.bad + p->srv.bad, 0);
+  CHECK_EQ (obs.over, 0);
+  CHECK (obs.max_run >= 2);
   pair_free (p);
 }
 
@@ -1072,6 +2283,165 @@ test_tokens (void)
   exchange (q);
   CHECK (q->net.replies >= 1);
   pair_free (q);
+}
+
+/* Tokens from other implementations are longer than ours: quic-go's Retry
+   token is about 110 bytes, and a client must put whatever it is given (up
+   to 512 bytes) in its Initial packets.  The server takes an unknown token
+   for none and asks for a Retry, and the handshake then completes.  */
+static void
+test_long_token (void)
+{
+  static const size_t lens[] = { 100, 101, 117, 200, 400, 512 };
+  gq_conn_config cfg;
+  size_t i;
+
+  memset (&cfg, 0, sizeof cfg);
+  cfg.wall_seconds = sim_wall;
+  for (i = 0; i < sizeof lens / sizeof lens[0]; i++)
+    {
+      uint8_t junk[512];
+      struct pair *q;
+
+      memset (junk, 0x5a, sizeof junk);
+      q = pair_new_admit (&cfg, 0, 60 + (uint32_t) i, 1, junk, lens[i]);
+      CHECK (gq_conn_state (q->cli.c) == GQ_CONN_HANDSHAKE);
+      exchange (q);
+      CHECK (q->net.replies >= 1);
+      pair_free (q);
+    }
+}
+
+/* How long after its first flight a client waits before probing: the
+   probe timeout of RFC 9002 section 6.2.1 from the round trip time assumed
+   before a sample (333 ms unless configured), srtt + 4 * rttvar, so a
+   second less a millisecond with the default.  */
+static uint64_t
+first_probe_delay (uint64_t initial_rtt_us)
+{
+  gq_conn_config cc, sc;
+  struct pair *p;
+  uint8_t buf[2048];
+  size_t len = 1;
+  uint64_t t, now;
+  int guard = 0;
+
+  memset (&cc, 0, sizeof cc);
+  memset (&sc, 0, sizeof sc);
+  cc.initial_rtt_us = initial_rtt_us;
+  p = pair_new (&cc, &sc, 0, 5);
+  now = p->net.now;
+  while (len && guard++ < 10)
+    CHECK_EQ (gq_conn_send (p->cli.c, now, buf, sizeof buf, &len), GQ_OK);
+  t = gq_conn_timeout (p->cli.c);
+  pair_free (p);
+  CHECK (t > now);
+  return t - now;
+}
+
+static void
+test_initial_rtt (void)
+{
+  /* The default is the RFC's 333 ms, so a probe after 999 ms; a client that
+     knows better, or must finish a handshake in a peer's few seconds under
+     heavy loss, can have it sooner and the backoff starts from there.  */
+  CHECK_EQ (first_probe_delay (0), 999000);
+  CHECK_EQ (first_probe_delay (333000), 999000);
+  CHECK_EQ (first_probe_delay (100000), 300000);
+  CHECK_EQ (first_probe_delay (50000), 150000);
+}
+
+/* Handshakes under the interop runner's handshake loss: 30% of datagrams,
+   in runs of 3, with 15 ms each way.  Both ends assume 100 ms until they
+   measure a round trip, and the client's ClientHello fits in one datagram
+   (X25519 only), as the runner's endpoint does.  Nearly all of them must be
+   done within 5 seconds, which is how long some servers keep a half-open
+   handshake before a late retransmission starts another.  The seeds are
+   fixed, so the counts are the same on every run.  */
+static void
+test_handshake_under_bursty_loss (void)
+{
+  static const uint16_t x25519_only[] = { GQ_GROUP_X25519 };
+  int i, done = 0, quick = 0;
+
+  g_cgroups = x25519_only;
+  g_n_cgroups = 1;
+  for (i = 0; i < 100; i++)
+    {
+      gq_conn_config cc, sc;
+      struct pair *p;
+      uint64_t start;
+
+      memset (&cc, 0, sizeof cc);
+      memset (&sc, 0, sizeof sc);
+      cc.initial_rtt_us = sc.initial_rtt_us = 100000;
+      p = pair_new (&cc, &sc, 0, 2000 + (uint32_t) i);
+      p->net.latency = 15000;
+      p->net.loss_pct = 30;
+      p->net.burst = 3;
+      p->net.rng = 104729u * ((uint32_t) i + 1);
+      start = p->net.now;
+      if (run (&p->net, both_connected, 60000000))
+        {
+          done++;
+          if (p->net.now - start <= 5000000)
+            quick++;
+        }
+      pair_free (p);
+    }
+  g_cgroups = NULL;
+  g_n_cgroups = 0;
+  CHECK (done >= 99);
+  CHECK (quick >= 96);
+}
+
+/* A client that advertises no stateless reset token (ours and most others
+   do not) has none recorded, and a datagram that ends in zeros is not a
+   stateless reset from it.  Some clients (neqo, quic-go, ngtcp2) pad their
+   Initial datagrams with raw zero bytes after the packet; when such a
+   datagram is retransmitted to a connection that is already established,
+   the padding reads as a short header packet that cannot be decrypted, and
+   its all-zero tail used to match the all-zero token of a peer that sent
+   none, ending the connection.  */
+static void
+test_zero_tail_is_not_a_reset (void)
+{
+  gq_conn_config cfg;
+  struct pair *p;
+  gq_cid ids[8];
+  uint8_t dg[200];
+  size_t n, len;
+
+  memset (&cfg, 0, sizeof cfg);
+  p = pair_new (&cfg, &cfg, 0, 90);
+  exchange (p);
+  n = gq_conn_local_cids (p->srv.c, ids, 8);
+  CHECK (n >= 1);
+  /* A short header packet for the server's connection, nothing it can
+     decrypt, and a tail of zeros as long as any padding.  */
+  memset (dg, 0, sizeof dg);
+  dg[0] = 0x40;
+  memcpy (dg + 1, ids[0].data, ids[0].len);
+  len = 1 + ids[0].len + 60;
+  CHECK_EQ (gq_conn_recv (p->srv.c, p->net.now, dg, len), GQ_OK);
+  CHECK (gq_conn_state (p->srv.c) == GQ_CONN_ESTABLISHED);
+  CHECK_EQ (p->srv.closed, 0);
+  /* And it carries on: another request is answered.  */
+  {
+    uint64_t id;
+    struct sbuf *s;
+
+    CHECK_EQ (gq_conn_stream_open (p->cli.c, 1, &id), GQ_OK);
+    s = sb_get (&p->cli, id);
+    s->out_total = 20;
+    s->out_fin = 1;
+    p->srv.respond = 3000;
+    run (&p->net, NULL, 2000000);
+    CHECK_EQ (s->n, 3000);
+  }
+  CHECK_EQ (p->cli.bad + p->srv.bad, 0);
+  CHECK_EQ (p->cli.closed + p->srv.closed, 0);
+  pair_free (p);
 }
 
 /* Anything that is not a first Initial is dropped without an answer, and
@@ -1547,6 +2917,7 @@ pair_new_paths (gq_conn_config *ccfg, const gq_conn_config *scfg, uint32_t seed)
       p->net.m[i].alive_in = 1;
       p->net.out_map[i] = i;
     }
+  p->net.S2 = mkaddr ("SRV2:443");
   p->net.m[3].ext = mkaddr ("EXT-0b");	/* Local 0 after a NAT rebinding.  */
   p->net.m[3].local = 0;
   return p;
@@ -2295,12 +3666,16 @@ test_garbage (void)
 int
 main (void)
 {
+  perturb_allocations ();
   gq_crypto_init ();
   fx_setup ();
   test_handshake (0, 0, 1);		/* Both speak v2 by default.  */
   test_handshake (GQ_VERSION_1, 0, 4);
   test_handshake (GQ_VERSION_2, 0, 2);
   test_handshake (0, 20, 3);
+  test_flights ();
+  test_lost_handshake_datagram ();
+  test_mldsa_handshake ();
   test_requests (0, 11, 1, 20, 100, NULL, NULL, 0);
   test_requests (0, 12, 10, 50, 300000, NULL, NULL, 0);
   test_requests (5, 13, 8, 5000, 100000, NULL, NULL, 0);
@@ -2315,13 +3690,29 @@ main (void)
     small.send_buffer = 4000;
     test_requests (10, 15, 12, 30, 90000, &small, &small, 0);
   }
-  test_congestion (2000000, 0, 0, 0, 0, 0);
-  test_congestion (2000000, 3, 0, 0, 1, 0);
-  test_congestion (4000000, 0, 1000000, 3000000, 1, 1);
+  {
+    int algo;
+
+    for (algo = GQ_CC_CUBIC; algo <= GQ_CC_NEWRENO; algo++)
+      {
+        test_congestion (algo, 2000000, 0, 0, 0, 0, 0);
+        test_congestion (algo, 2000000, 3, 0, 0, 1, 0);
+        test_congestion (algo, 4000000, 0, 1000000, 3000000, 1, 1);
+      }
+    test_congestion (GQ_CC_DEFAULT, 2000000, 0, 0, 0, 0, 0);
+    test_pacing (GQ_CC_CUBIC);
+    test_qlog_handshake ();
+    test_qlog_loss ();
+    test_pacing (GQ_CC_NEWRENO);
+  }
   test_retry (0, 0, 40);
   test_retry (GQ_VERSION_2, 0, 41);
   test_retry (0, 20, 42);
   test_tokens ();
+  test_long_token ();
+  test_zero_tail_is_not_a_reset ();
+  test_initial_rtt ();
+  test_handshake_under_bursty_loss ();
   test_retry_tamper ();
   test_admit_input ();
   test_compat ();
@@ -2357,6 +3748,15 @@ main (void)
     test_requests (0, 81, 4, 50, 300000, &v2, &v2, 0);
   }
   test_garbage ();
+  if (getenv ("QLOG_STATS"))
+    {
+      size_t i;
+
+      fprintf (stderr, "%lu qlog events checked\n", g_qlog_events);
+      for (i = 0; qc_events[i]; i++)
+        fprintf (stderr, "  %-36s %lu\n", qc_events[i], g_qlog_seen[i]);
+    }
+  CHECK (g_qlog_events > 100000);
   TST_DONE ();
 }
 

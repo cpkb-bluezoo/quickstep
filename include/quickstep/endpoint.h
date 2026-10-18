@@ -3,16 +3,16 @@
    This file is part of quickstep.
 
    quickstep is free software: you can redistribute it and/or modify it
-   under the terms of the GNU Lesser General Public License as published
+   under the terms of the GNU General Public License as published
    by the Free Software Foundation, either version 3 of the License, or
    (at your option) any later version.
 
    quickstep is distributed in the hope that it will be useful, but
    WITHOUT ANY WARRANTY; without even the implied warranty of
    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
-   Lesser General Public License for more details.
+   General Public License for more details.
 
-   You should have received a copy of the GNU Lesser General Public
+   You should have received a copy of the GNU General Public
    License along with this program.  If not, see
    <https://www.gnu.org/licenses/>.  */
 
@@ -123,12 +123,22 @@ int gq_endpoint_connect (gq_endpoint *ep, uint64_t now_us,
 int gq_endpoint_recv (gq_endpoint *ep, uint64_t now_us, const gq_path *from,
                       uint8_t *data, size_t len);
 
+/* As gq_endpoint_recv, with the ECN field of the datagram (a gq_ecn; see
+   gq_conn_recv_ecn).  GQ_ERR_INVAL if it is not one.  */
+int gq_endpoint_recv_ecn (gq_endpoint *ep, uint64_t now_us, const gq_path *from,
+                          int ecn, uint8_t *data, size_t len);
+
 /* The next datagram to transmit into OUT (CAP at least 2048) for path *TO;
    *LEN is 0 when there is none.  Datagrams the endpoint itself answers with
    (Version Negotiation, Retry, stateless reset) come first, then those of
    connections in turn.  */
 int gq_endpoint_send (gq_endpoint *ep, uint64_t now_us, uint8_t *out,
                       size_t cap, size_t *len, gq_path *to);
+
+/* As gq_endpoint_send, and *ECN is the ECN field to give the datagram (see
+   gq_conn_send_ecn): what the endpoint answers by itself is never marked.  */
+int gq_endpoint_send_ecn (gq_endpoint *ep, uint64_t now_us, uint8_t *out,
+                          size_t cap, size_t *len, gq_path *to, int *ecn);
 
 /* When to call gq_endpoint_on_timeout next; 0 if no timer is armed.  */
 uint64_t gq_endpoint_timeout (gq_endpoint *ep);

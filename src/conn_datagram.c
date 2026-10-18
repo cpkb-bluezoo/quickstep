@@ -3,16 +3,16 @@
    This file is part of quickstep.
 
    quickstep is free software: you can redistribute it and/or modify it
-   under the terms of the GNU Lesser General Public License as published
+   under the terms of the GNU General Public License as published
    by the Free Software Foundation, either version 3 of the License, or
    (at your option) any later version.
 
    quickstep is distributed in the hope that it will be useful, but
    WITHOUT ANY WARRANTY; without even the implied warranty of
    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
-   Lesser General Public License for more details.
+   General Public License for more details.
 
-   You should have received a copy of the GNU Lesser General Public
+   You should have received a copy of the GNU General Public
    License along with this program.  If not, see
    <https://www.gnu.org/licenses/>.  */
 
@@ -65,7 +65,7 @@ datagrams_free (gq_conn *c)
 size_t
 gq_conn_datagram_max (const gq_conn *c)
 {
-  uint64_t peer, room;
+  uint64_t peer, room, overhead;
 
   if (!c->have_peer_tp)
     return 0;
@@ -74,8 +74,9 @@ gq_conn_datagram_max (const gq_conn *c)
     return 0;
   /* One packet: a short header, the frame type and a two byte length.  */
   room = conn_max_datagram (c);
-  room = room > 1 + c->dcid.len + 4 + GQ_AEAD_TAG_LEN + 1 + 2
-         ? room - (1 + c->dcid.len + 4 + GQ_AEAD_TAG_LEN + 1 + 2) : 0;
+  overhead = (uint64_t) 1 + (uint64_t) c->dcid.len + 4 + GQ_AEAD_TAG_LEN
+             + 1 + 2;
+  room = room > overhead ? room - overhead : 0;
   /* The peer's limit counts the whole frame.  */
   peer = peer > 3 ? peer - 3 : 0;
   return (size_t) (peer < room ? peer : room);
@@ -130,6 +131,7 @@ gq_conn_datagram_send (gq_conn *c, const uint8_t *data, size_t len,
   c->dq_bytes += len;
   if (id)
     *id = d->id;
+  ql_datagram_moved (c, "application", "transport", len);
   conn_wake (c);
   return GQ_OK;
 }

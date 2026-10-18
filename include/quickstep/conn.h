@@ -3,16 +3,16 @@
    This file is part of quickstep.
 
    quickstep is free software: you can redistribute it and/or modify it
-   under the terms of the GNU Lesser General Public License as published
+   under the terms of the GNU General Public License as published
    by the Free Software Foundation, either version 3 of the License, or
    (at your option) any later version.
 
    quickstep is distributed in the hope that it will be useful, but
    WITHOUT ANY WARRANTY; without even the implied warranty of
    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
-   Lesser General Public License for more details.
+   General Public License for more details.
 
-   You should have received a copy of the GNU Lesser General Public
+   You should have received a copy of the GNU General Public
    License along with this program.  If not, see
    <https://www.gnu.org/licenses/>.  */
 
@@ -41,8 +41,18 @@
    synchronously inside the call that caused them and must not call
    gq_conn_free; they may call the stream functions.
 
-   Congestion control is NewReno as in RFC 9002 section 7, without
-   pacing or ECN.
+   Congestion control is CUBIC (RFC 9438) or NewReno (RFC 9002 section 7),
+   chosen with gq_conn_config.congestion_control, with HyStart++ (RFC 9406)
+   in slow start, and bulk stream data is paced over the round trip (RFC
+   9002 section 7.7), which makes gq_conn_timeout return the time the pacer
+   next has credit while data is being held back.
+
+   ECN (RFC 9000 section 13.4, RFC 9002 section 7.1) is supported for an
+   application that passes on the ECN field of the IP header of each datagram
+   (gq_conn_recv_ecn) and sets it on those it sends (gq_conn_send_ecn): the
+   connection marks 1-RTT packets ECT(0) when the path is found to keep the
+   marks, counts the peer's, and takes an increase in its CE count as
+   congestion.
 
    Version negotiation is both RFC 9000 section 6 (a client restarts after
    a Version Negotiation packet) and RFC 9368 (compatible negotiation
@@ -51,8 +61,10 @@
    Path validation and migration (RFC 9000 sections 8.2 and 9) work on
    opaque addresses the caller supplies (gq_conn_recv_path,
    gq_conn_send_path): a peer that moves is followed and validated, and a
-   client can migrate or probe paths itself.  The server's
-   preferred_address is not used.
+   client can migrate or probe paths itself.  A server can offer a
+   preferred address (gq_conn_config.preferred_address), which a client is
+   told of (the preferred_address event) and takes up with
+   gq_conn_migrate_preferred.
 
    Unreliable DATAGRAM frames (RFC 9221) are supported when enabled.
 
@@ -61,7 +73,7 @@
 
    0-RTT (RFC 9001 section 4.6) is supported for QUIC v1 and v2 sessions.
 
-   Not done here (later steps): pacing and ECN.  */
+   There is no multipath.  */
 
 #ifndef QUICKSTEP_CONN_H
 #define QUICKSTEP_CONN_H
@@ -71,6 +83,7 @@
 
 #include <quickstep/packet.h>
 #include <quickstep/tls.h>
+#include <quickstep/qlog.h>
 #include <quickstep/tparams.h>
 #include <quickstep/token.h>
 
@@ -180,6 +193,14 @@ typedef struct gq_conn_events
   void (*path_validated) (void *user, const gq_path *path);
   void (*path_failed) (void *user, const gq_path *path);
   void (*migrated) (void *user, const gq_path *path);
+  /* Client: the server offers an address to move to (RFC 9000 section
+     9.6), told once, when the handshake is confirmed.  PA has the server's
+     addresses; the library cannot turn them into the application's own
+     kind of address.  To take it up, build the gq_path (the server's
+     address of a family the local socket can reach, and the local address
+     to send from) and call gq_conn_migrate_preferred; to decline, do
+     nothing.  */
+  void (*preferred_address) (void *user, const gq_preferred_address *pa);
   /* Client: the server accepted (1) or rejected (0) the early data.  On
      rejection everything sent early is sent again in 1-RTT packets by
      the library; an application whose early data depended on the server's
@@ -194,6 +215,16 @@ typedef struct gq_conn_events
      otherwise and the handshake runs in full.  */
   void (*ticket) (void *user, const gq_tls_ticket *ticket, uint32_t version);
 } gq_conn_events;
+
+/* The congestion controller (gq_conn_config.congestion_control).  Both run
+   slow start with HyStart++ (RFC 9406) and pace what they send (RFC 9002
+   section 7.7).  */
+enum gq_cc_algorithm
+{
+  GQ_CC_DEFAULT = 0,		/* GQ_CC_CUBIC.  */
+  GQ_CC_CUBIC,			/* RFC 9438: 0.7 on loss, a cubic recovery.  */
+  GQ_CC_NEWRENO			/* RFC 9002 section 7: halve on loss.  */
+};
 
 /* Zero means the default in every field.  */
 typedef struct gq_conn_config
@@ -214,15 +245,56 @@ typedef struct gq_conn_config
   uint32_t versions[GQ_TP_MAX_VERSIONS];
   size_t n_versions;
   uint64_t idle_timeout_ms;		/* 0: 30000.  */
+  /* The round trip time assumed until one is measured, in microseconds
+     (RFC 9002 section 6.2.2: 333 ms unless the endpoint knows better).  It
+     sets how soon the first probes go out and how fast they back off, so a
+     client that knows its path is short, or that must finish a handshake
+     within a peer's own short timeout under heavy loss, can use less.  0:
+     333000.  */
+  uint64_t initial_rtt_us;
+  /* Congestion control: a gq_cc_algorithm.  Any other value is taken as the
+     default.  */
+  int congestion_control;
   uint64_t initial_max_data;		/* 0: 1 MiB.  */
   uint64_t initial_max_stream_data;	/* Each stream type; 0: 256 KiB.  */
   uint64_t initial_max_streams_bidi;	/* 0: 100.  */
   uint64_t initial_max_streams_uni;	/* 0: 100.  */
   size_t send_buffer;			/* Per stream; 0: 256 KiB.  */
-  size_t max_udp_payload;		/* Largest datagram sent; 0: 1200.  */
+  /* The largest datagram to send, which path MTU discovery tries to reach:
+     datagrams start at 1200 bytes and, once the handshake is confirmed,
+     probes find how much more the path takes, up to this and what the peer
+     accepts.  0: 1452.  Within 1200 and 2048.  Receive buffers must hold it.  */
+  size_t max_udp_payload;
   size_t cid_len;			/* Our connection IDs; 0: 8.  */
   unsigned active_cid_limit;		/* 0: 4 (2 to 8).  */
   int disable_active_migration;
+  /* The latency spin bit (RFC 9000 section 17.4).  Zero, the default, is
+     the RFC's behaviour: it is on for most connections and, as the RFC
+     requires, off for a random one in every eight, and again drawn afresh
+     when the connection moves to another path.  Nonzero turns it off for
+     every connection; the bit is then sent as a random value in each
+     packet, which reveals nothing, and what the peer sends is ignored.  */
+  int disable_spin_bit;
+  /* Packets that arrive before the keys to read them (RFC 9001 section
+     5.7): a Handshake or 1-RTT packet ahead of the handshake data that
+     brings its keys, a 0-RTT packet ahead of the Initial.  At most this many
+     are held, per connection, and tried again when the keys come, instead of
+     being dropped for the peer to send again.  0: 16.  Negative: none are
+     held.  Each takes up to a datagram's worth of memory.  */
+  int max_buffered_packets;
+  /* Server (RFC 9000 section 9.6): an address clients may move to, named
+     for each connection as it starts.  Called once, with CLIENT the path of
+     the first Initial (its fields empty if the caller gave no path), to
+     fill in OUT: in ipv4/ipv4_port and ipv6/ipv6_port the addresses and
+     ports of the server, for either family or both; a family with no port
+     or an address of zeros is not offered.  Return nonzero to offer them,
+     0 to offer none; the connection chooses the connection ID and
+     stateless reset token that go with them (sequence number 1).  NULL:
+     none are offered.  The server must receive on, and send from, the
+     addresses it names.  */
+  int (*preferred_address) (void *user, const gq_path *client,
+                            gq_preferred_address *out);
+  void *preferred_address_user;
   /* Unreliable DATAGRAM frames (RFC 9221).  MAX_DATAGRAM_FRAME_SIZE is the
      largest frame we accept, advertised to the peer; 0 (the default)
      switches DATAGRAM off.  DATAGRAM_QUEUE bounds the bytes waiting to be
@@ -265,6 +337,27 @@ typedef struct gq_conn_config
   /* Wall clock in seconds, for token ages.  NULL uses time().  */
   uint64_t (*wall_seconds) (void *user);
   void *wall_user;
+  /* qlog (qlog.h): if set, called with each event of
+     draft-ietf-quic-qlog-quic-events the connection produces, of the
+     importance QLOG_IMPORTANCE (a gq_qlog_importance) and the ones before it:
+     0, the default, is all of them.  The callback must not call the
+     connection (but for what its CONN argument allows to read).  QLOG_RAW
+     is how many bytes of the data of each CRYPTO, STREAM, DATAGRAM and
+     NEW_TOKEN frame to include, as hex, in the events that carry frames; 0,
+     the default, logs their lengths and none of the bytes, which can be
+     secret or personal.  */
+  gq_qlog_fn qlog;
+  void *qlog_user;
+  int qlog_importance;
+  size_t qlog_raw;
+  /* How to write a path's addresses in qlog events: the library does not
+     know what the bytes of a gq_addr mean.  Writes the address as text in
+     IP (at most IPCAP bytes with the NUL) and its port, and returns 4 or 6
+     for the family, or 0 if it cannot tell.  Without it events carry no
+     addresses (the draft lets a stack that does not handle sockets leave
+     them out).  */
+  int (*qlog_addr) (void *user, const gq_addr *addr, char *ip, size_t ipcap,
+                    uint16_t *port);
 } gq_conn_config;
 
 /* What the admission step (listen.h) learned about a client's first
@@ -332,8 +425,55 @@ int gq_conn_recv (gq_conn *c, uint64_t now_us, uint8_t *data, size_t len);
    path) go elsewhere and must be sent there exactly.  */
 int gq_conn_recv_path (gq_conn *c, uint64_t now_us, const gq_path *from,
                        uint8_t *data, size_t len);
+
+/* Explicit Congestion Notification (RFC 9000 section 13.4).  The library
+   does not touch sockets, so the application passes on the ECN field of the
+   IP header of each datagram it receives: one of gq_ecn.  */
+enum gq_ecn
+{
+  GQ_ECN_NOT_ECT = 0,		/* Not ECN-capable transport.  */
+  GQ_ECN_ECT1 = 1,		/* ECN-capable transport (1).  */
+  GQ_ECN_ECT0 = 2,		/* ECN-capable transport (0).  */
+  GQ_ECN_CE = 3			/* Congestion experienced.  */
+};
+
+/* As gq_conn_recv_path, with the ECN field of the datagram.  The packets in
+   it are counted by codepoint for the ACK frames that go back to the peer
+   (section 13.4.1), and one marked CE is acknowledged at once.  Returns
+   GQ_ERR_INVAL if ECN is not one of gq_ecn.  gq_conn_recv and
+   gq_conn_recv_path are this with GQ_ECN_NOT_ECT.  */
+int gq_conn_recv_ecn (gq_conn *c, uint64_t now_us, const gq_path *from,
+                      int ecn, uint8_t *data, size_t len);
+
+/* Where ECN validation (RFC 9000 section 13.4.2) has got to on the path the
+   connection sends on.  */
+enum gq_ecn_state
+{
+  GQ_ECN_OFF = 0,		/* Not begun: the application has not used
+				   gq_conn_send_ecn, or no 1-RTT packet has
+				   been sent in a call to it.  */
+  GQ_ECN_TESTING,		/* The first packets are marked ECT(0).  */
+  GQ_ECN_UNKNOWN,		/* Those are out; none marked until the peer's
+				   counts say whether the path keeps the marks.  */
+  GQ_ECN_CAPABLE,		/* Validated: packets are marked, and an
+				   increase in the peer's CE count is
+				   congestion.  */
+  GQ_ECN_FAILED			/* The path loses, clears or misreports the
+				   marks: not marked any more.  */
+};
 int gq_conn_send_path (gq_conn *c, uint64_t now_us, uint8_t *out, size_t cap,
                        size_t *len, gq_path *to);
+
+/* As gq_conn_send_path, and *ECN (a gq_ecn) is the ECN field to give the IP
+   header of the datagram, which the application must set (IP_TOS or an
+   ancillary message; the library does not touch sockets).  Calling this
+   instead of gq_conn_send_path is what lets the connection mark packets
+   ECT(0) and test whether the path allows it; the datagrams of
+   gq_conn_send_path are never marked.  Only 1-RTT packets on the current
+   path are, so a path that drops marked packets cannot break the
+   handshake.  TO may be NULL.  */
+int gq_conn_send_ecn (gq_conn *c, uint64_t now_us, uint8_t *out, size_t cap,
+                      size_t *len, gq_path *to, int *ecn);
 
 /* The path the connection currently sends on; GQ_ERR_UNAVAILABLE if it is
    not known yet.  */
@@ -354,14 +494,30 @@ int gq_conn_probe_path (gq_conn *c, uint64_t now_us, const gq_path *path);
    server; other errors as gq_conn_probe_path.  */
 int gq_conn_migrate (gq_conn *c, uint64_t now_us, const gq_path *path);
 
+/* Client: migrate to the preferred address the server offered (see the
+   preferred_address event), PATH being that address as the application
+   writes it.  As gq_conn_migrate: the path is validated, then used, and
+   the old connection ID retired; the packets to it carry the connection ID
+   the server offered with the address.  Unlike gq_conn_migrate it is
+   allowed when the server set disable_active_migration (RFC 9000 section
+   18.2).  GQ_ERR_UNAVAILABLE if this is a server or the server offered
+   nothing usable (or it was used already); other errors as
+   gq_conn_migrate.  */
+int gq_conn_migrate_preferred (gq_conn *c, uint64_t now_us,
+                               const gq_path *path);
+
 /* Produce the next datagram into OUT (capacity CAP, which must be at
-   least the configured max_udp_payload).  *LEN is 0 when there is
-   nothing to send now.  */
+   least 1200 bytes and the size of the datagrams in use now, which
+   gq_conn_stats reports as max_datagram_size).  *LEN is 0 when there is
+   nothing to send now.  Path MTU discovery sends a probe only when CAP holds
+   it, so give the configured max_udp_payload.  */
 int gq_conn_send (gq_conn *c, uint64_t now_us, uint8_t *out, size_t cap,
                   size_t *len);
 
 /* The time at which gq_conn_on_timeout must be called, or 0 if no timer
-   is armed.  */
+   is armed.  Besides the loss, ACK, path and idle timers this includes the
+   pacer's: when stream data is waiting for pacing credit, send again at or
+   after that time (the call to gq_conn_on_timeout is harmless).  */
 uint64_t gq_conn_timeout (const gq_conn *c);
 void gq_conn_on_timeout (gq_conn *c, uint64_t now_us);
 
@@ -381,6 +537,12 @@ uint32_t gq_conn_version (const gq_conn *c);
    Also: the Destination Connection ID of the first Initial (a server
    endpoint routes by it until the client switches).  */
 const uint8_t *gq_conn_initial_dcid (const gq_conn *c, size_t *len);
+
+/* The Destination Connection ID of the first Initial the client sent, which
+   does not change over the connection (after a Retry gq_conn_initial_dcid
+   names the server's choice instead).  This is what to name a qlog by.  A
+   server only knows it once the first Initial has arrived.  */
+const uint8_t *gq_conn_original_dcid (const gq_conn *c, size_t *len);
 
 /* ---- 0-RTT ---- */
 
@@ -488,10 +650,21 @@ typedef struct gq_conn_stats
   uint64_t bytes_in_flight;
   uint64_t cwnd, ssthresh;		/* Congestion controller state.  */
   uint64_t congestion_events;
+  uint64_t pacing_rate_bps;		/* Bits per second; 0: not paced yet.  */
   uint64_t key_updates;
   unsigned pto_count;
   uint64_t path_validations, path_failures, migrations;
   uint64_t datagrams_sent, datagrams_received, datagrams_dropped;
+  /* Packets received with each ECN codepoint, in all packet number spaces.  */
+  uint64_t ecn_ect0_received, ecn_ect1_received, ecn_ce_received;
+  int ecn_state;			/* A gq_ecn_state.  */
+  uint64_t ecn_marked_sent;		/* Packets sent marked ECT(0).  */
+  /* Path MTU discovery: the size of the datagrams being sent, and whether
+     the search for a larger one has ended.  */
+  uint64_t max_datagram_size;
+  int pmtu_done;
+  /* Packets held for want of the keys to read them, in all.  */
+  uint64_t packets_buffered;
 } gq_conn_stats;
 
 void gq_conn_get_stats (const gq_conn *c, gq_conn_stats *st);

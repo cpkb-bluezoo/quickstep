@@ -3,16 +3,16 @@
    This file is part of quickstep.
 
    quickstep is free software: you can redistribute it and/or modify it
-   under the terms of the GNU Lesser General Public License as published
+   under the terms of the GNU General Public License as published
    by the Free Software Foundation, either version 3 of the License, or
    (at your option) any later version.
 
    quickstep is distributed in the hope that it will be useful, but
    WITHOUT ANY WARRANTY; without even the implied warranty of
    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
-   Lesser General Public License for more details.
+   General Public License for more details.
 
-   You should have received a copy of the GNU Lesser General Public
+   You should have received a copy of the GNU General Public
    License along with this program.  If not, see
    <https://www.gnu.org/licenses/>.  */
 
@@ -21,6 +21,8 @@
 #endif
 
 #include <quickstep/status.h>
+#include <quickstep/policy.h>
+#include <quickstep/sign.h>
 #include <quickstep/tls.h>
 #include <quickstep/tlsmsg.h>
 
@@ -37,6 +39,7 @@ main (void)
 #else
 
 #include "tst-x509.h"
+#include "tst-mldsa-cert.h"
 
 /* ------------------------------------------------------------------ */
 /* Fixtures                                                           */
@@ -155,6 +158,8 @@ struct end
   int n_tickets;
   unsigned hs_seq[8];		/* Handshake-level message types sent.  */
   int n_hs;
+  unsigned ini_seq[8], app_seq[8];	/* ...and at the Initial and 1-RTT levels.  */
+  int n_ini, n_app;
 };
 
 static int
@@ -164,6 +169,10 @@ e_send (void *u, enum gq_level l, const uint8_t *d, size_t n)
 
   if (l == GQ_LEVEL_HANDSHAKE && n > 0 && e->n_hs < 8)
     e->hs_seq[e->n_hs++] = d[0];
+  if (l == GQ_LEVEL_INITIAL && n > 0 && e->n_ini < 8)
+    e->ini_seq[e->n_ini++] = d[0];
+  if (l == GQ_LEVEL_APPLICATION && n > 0 && e->n_app < 8)
+    e->app_seq[e->n_app++] = d[0];
   memcpy (e->sent[l] + e->sent_len[l], d, n);
   e->sent_len[l] += n;
   return 0;
@@ -421,11 +430,118 @@ test_basic (size_t chunk)
   /* Server preference is the policy order; the hybrid group leads.  */
   CHECK_EQ (p->s.info.group, GQ_GROUP_X25519_MLKEM768);
   CHECK_EQ (p->s.info.cipher_suite, GQ_TLS_AES_256_GCM_SHA384);
+  /* What signed the handshake is reported by both ends; no client did.  */
+  CHECK_EQ (p->s.info.sig_scheme, GQ_SIG_ECDSA_SECP256R1_SHA256);
+  CHECK_EQ (p->c.info.sig_scheme, GQ_SIG_ECDSA_SECP256R1_SHA256);
+  CHECK_EQ (p->s.info.client_sig_scheme, 0);
+  CHECK_EQ (p->c.info.client_sig_scheme, 0);
   CHECK (p->s.info.server_name_len == 12
          && strcmp (p->s.info.server_name, "example.test") == 0);
   CHECK_EQ (p->c.info.client_auth_requested, 0);
   /* Servers do not start; clients cannot be fed before starting.  */
   CHECK_EQ (gq_tls_start (p->s.tls), GQ_ERR_INVAL);
+  pair_free (p);
+}
+
+/* ---- Key log ---- */
+
+struct keylog
+{
+  char line[8][512];
+  int n;
+};
+
+static void
+keylog_line (void *u, const char *line)
+{
+  struct keylog *k = u;
+
+  if (k->n < 8)
+    snprintf (k->line[k->n], sizeof k->line[0], "%s", line);
+  k->n++;
+}
+
+/* The secret of the line with this label, checked against what the engine
+   handed its sink; the ClientHello random is returned for comparison.  */
+static int
+keylog_has (const struct keylog *k, const char *label, const gq_tls_secret *s,
+            char random[65])
+{
+  int i;
+  size_t l = strlen (label);
+
+  for (i = 0; i < k->n && i < 8; i++)
+    if (strncmp (k->line[i], label, l) == 0 && k->line[i][l] == ' ')
+      {
+        const char *r = k->line[i] + l + 1, *sec = strchr (r, ' ');
+
+        if (sec == NULL || sec - r != 64)
+          return 0;
+        memcpy (random, r, 64);
+        random[64] = 0;
+        return tst_eq_hex (s->secret, s->len, sec + 1);
+      }
+  return 0;
+}
+
+static void
+test_keylog (int hrr)
+{
+  struct pair *p = pair_new ();
+  struct keylog ck, sk;
+  static const uint16_t only_p384[] = { GQ_GROUP_SECP384R1 };
+  char cr[65], sr[65];
+  int i, n;
+
+  memset (&ck, 0, sizeof ck);
+  memset (&sk, 0, sizeof sk);
+  p->cc.keylog = keylog_line;
+  p->cc.keylog_user = &ck;
+  p->sc.keylog = keylog_line;
+  p->sc.keylog_user = &sk;
+  if (hrr)
+    {
+      p->sc.groups = only_p384;
+      p->sc.n_groups = 1;
+    }
+  pair_create (p);
+  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (pump (p, 0), GQ_OK);
+  check_success (p);
+
+  /* Four secrets each, the same four lines at both ends.  */
+  CHECK_EQ (ck.n, 4);
+  CHECK_EQ (sk.n, 4);
+  for (i = 0; i < ck.n; i++)
+    {
+      int j, found = 0;
+
+      for (j = 0; j < sk.n; j++)
+        found |= strcmp (ck.line[i], sk.line[j]) == 0;
+      CHECK (found);
+    }
+  CHECK (keylog_has (&ck, "CLIENT_HANDSHAKE_TRAFFIC_SECRET",
+                     find (&p->c, GQ_LEVEL_HANDSHAKE, GQ_DIR_WRITE), cr));
+  CHECK (keylog_has (&ck, "SERVER_HANDSHAKE_TRAFFIC_SECRET",
+                     find (&p->c, GQ_LEVEL_HANDSHAKE, GQ_DIR_READ), cr));
+  CHECK (keylog_has (&ck, "CLIENT_TRAFFIC_SECRET_0",
+                     find (&p->c, GQ_LEVEL_APPLICATION, GQ_DIR_WRITE), cr));
+  CHECK (keylog_has (&ck, "SERVER_TRAFFIC_SECRET_0",
+                     find (&p->c, GQ_LEVEL_APPLICATION, GQ_DIR_READ), cr));
+  CHECK (keylog_has (&sk, "CLIENT_TRAFFIC_SECRET_0",
+                     find (&p->s, GQ_LEVEL_APPLICATION, GQ_DIR_READ), sr));
+  CHECK (strcmp (cr, sr) == 0);
+
+  /* The random is the one in the ClientHello, which the server saw: it
+     is not the server's own.  */
+  CHECK (memcmp (cr, "0000000000000000", 16) != 0);
+
+  /* A key update changes the secrets but adds no lines.  */
+  n = ck.n;
+  CHECK_EQ (gq_tls_key_update (p->c.tls, 1), GQ_OK);
+  CHECK_EQ (pump (p, 0), GQ_OK);
+  CHECK_EQ (ck.n, n);
+  CHECK_EQ (sk.n, n);
   pair_free (p);
 }
 
@@ -444,6 +560,16 @@ test_hrr (int cookie)
   check_success (p);
   CHECK_EQ (p->s.info.hello_retry, 1);
   CHECK_EQ (p->s.info.group, GQ_GROUP_SECP384R1);
+  /* RFC 9001 section 4.1.3: everything of the exchange of hellos, the retry
+     included, goes at the Initial level, on both sides, and nothing of it at
+     the Handshake level.  */
+  CHECK_EQ (p->s.n_ini, 2);
+  CHECK (p->s.ini_seq[0] == GQ_HS_SERVER_HELLO
+         && p->s.ini_seq[1] == GQ_HS_SERVER_HELLO);
+  CHECK_EQ (p->c.n_ini, 2);
+  CHECK (p->c.ini_seq[0] == GQ_HS_CLIENT_HELLO
+         && p->c.ini_seq[1] == GQ_HS_CLIENT_HELLO);
+  CHECK (p->s.hs_seq[0] == GQ_HS_ENCRYPTED_EXTENSIONS);
   pair_free (p);
 }
 
@@ -472,6 +598,224 @@ test_preferences (void)
   CHECK_EQ (p->s.info.group, GQ_GROUP_X25519);
   CHECK_EQ (p->s.info.hello_retry, 0);
   pair_free (p);
+}
+
+/* ---- Pure ML-KEM groups (draft-ietf-tls-mlkem) ---- */
+
+static const unsigned pure_groups[] = {
+  GQ_GROUP_MLKEM512, GQ_GROUP_MLKEM768, GQ_GROUP_MLKEM1024
+};
+
+/* A key generation hook that adds DELTA bytes to the client share of GROUP,
+   so that its length is wrong while its content is a real key's.  The
+   hooks share one user pointer, so the clock (read by clock_of) comes
+   first.  */
+struct bad_share
+{
+  uint64_t now;
+  unsigned group;
+  long delta;
+};
+
+static int
+bad_share_gen (void *u, unsigned group, gq_kx_key *key)
+{
+  const struct bad_share *b = u;
+
+  if (gq_kx_generate (group, key) != GQ_OK)
+    return 1;
+  if (group == b->group)
+    key->share_len = (size_t) ((long) key->share_len + b->delta);
+  return 0;
+}
+
+static void
+test_pure_groups (void)
+{
+  size_t i, chunk;
+
+  for (i = 0; i < sizeof pure_groups / sizeof pure_groups[0]; i++)
+    for (chunk = 0; chunk < 2; chunk++)
+      {
+        unsigned g = pure_groups[i];
+        uint16_t only[1], retry[2];
+        struct pair *p = pair_new ();
+
+        /* The group alone on both ends: its own share, no retry.  */
+        only[0] = (uint16_t) g;
+        p->cc.groups = p->sc.groups = only;
+        p->cc.n_groups = p->sc.n_groups = 1;
+        pair_create (p);
+        CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+        CHECK_EQ (pump (p, chunk), GQ_OK);
+        check_success (p);
+        CHECK_EQ (p->s.info.group, g);
+        CHECK_EQ (p->s.info.hello_retry, 0);
+        pair_free (p);
+
+        /* The client's first share is for X25519, which the server does
+           not offer: the server retries for the pure group.  */
+        p = pair_new ();
+        retry[0] = GQ_GROUP_X25519;
+        retry[1] = (uint16_t) g;
+        p->cc.groups = retry;
+        p->cc.n_groups = 2;
+        p->sc.groups = only;
+        p->sc.n_groups = 1;
+        pair_create (p);
+        CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+        CHECK_EQ (pump (p, chunk), GQ_OK);
+        check_success (p);
+        CHECK_EQ (p->s.info.group, g);
+        CHECK_EQ (p->s.info.hello_retry, 1);
+        CHECK_EQ (p->c.info.hello_retry, 1);
+        pair_free (p);
+      }
+}
+
+/* A pure group is only used when the application lists it: the defaults
+   on either end do not include it.  */
+static void
+test_pure_groups_opt_in (void)
+{
+  size_t i;
+
+  for (i = 0; i < sizeof pure_groups / sizeof pure_groups[0]; i++)
+    {
+      uint16_t only[1] = { (uint16_t) pure_groups[i] };
+      struct pair *p = pair_new ();
+
+      /* A client that lists it, a server on the default groups.  */
+      p->cc.groups = only;
+      p->cc.n_groups = 1;
+      pair_create (p);
+      CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+      CHECK_EQ (pump (p, 0), GQ_ERR_UNSUPPORTED);
+      CHECK_EQ (p->s.alert, GQ_ALERT_HANDSHAKE_FAILURE);
+      pair_free (p);
+
+      /* A server that lists it, a client on the default groups.  */
+      p = pair_new ();
+      p->sc.groups = only;
+      p->sc.n_groups = 1;
+      pair_create (p);
+      CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+      CHECK_EQ (pump (p, 0), GQ_ERR_UNSUPPORTED);
+      CHECK_EQ (p->s.alert, GQ_ALERT_HANDSHAKE_FAILURE);
+      pair_free (p);
+    }
+}
+
+/* A server given a hybrid and a pure group takes the order it is given.  */
+static void
+test_pure_groups_order (void)
+{
+  static const uint16_t c_pure_first[] = { GQ_GROUP_MLKEM768,
+                                           GQ_GROUP_X25519_MLKEM768 };
+  static const uint16_t c_pure_x25519[] = { GQ_GROUP_MLKEM768,
+                                            GQ_GROUP_X25519 };
+  static const uint16_t s_x25519[] = { GQ_GROUP_X25519 };
+  static const uint16_t c_x25519_first[] = { GQ_GROUP_X25519,
+                                             GQ_GROUP_MLKEM768,
+                                             GQ_GROUP_X25519_MLKEM768 };
+  static const uint16_t s_hybrid_first[] = { GQ_GROUP_X25519_MLKEM768,
+                                             GQ_GROUP_MLKEM768 };
+  static const uint16_t s_pure_first[] = { GQ_GROUP_MLKEM768,
+                                           GQ_GROUP_X25519_MLKEM768 };
+  struct pair *p;
+
+  /* A client that lists a plain-curve group after the pure one also sends
+     a share for it, so a server without the pure group needs no retry.  */
+  p = pair_new ();
+  p->cc.groups = c_pure_x25519;
+  p->cc.n_groups = 2;
+  p->sc.groups = s_x25519;
+  p->sc.n_groups = 1;
+  pair_create (p);
+  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (pump (p, 0), GQ_OK);
+  check_success (p);
+  CHECK_EQ (p->s.info.group, GQ_GROUP_X25519);
+  CHECK_EQ (p->s.info.hello_retry, 0);
+  pair_free (p);
+
+  /* The client sent a share for the pure group only; the server prefers
+     the hybrid but has no share for it, so a retry is avoided.  */
+  p = pair_new ();
+  p->cc.groups = c_pure_first;
+  p->cc.n_groups = 2;
+  p->sc.groups = s_hybrid_first;
+  p->sc.n_groups = 2;
+  pair_create (p);
+  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (pump (p, 0), GQ_OK);
+  check_success (p);
+  CHECK_EQ (p->s.info.group, GQ_GROUP_MLKEM768);
+  CHECK_EQ (p->s.info.hello_retry, 0);
+  pair_free (p);
+
+  /* Only an X25519 share was sent: the server's first choice decides the
+     retry, whichever kind it is.  */
+  p = pair_new ();
+  p->cc.groups = c_x25519_first;
+  p->cc.n_groups = 3;
+  p->sc.groups = s_hybrid_first;
+  p->sc.n_groups = 2;
+  pair_create (p);
+  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (pump (p, 0), GQ_OK);
+  check_success (p);
+  CHECK_EQ (p->s.info.group, GQ_GROUP_X25519_MLKEM768);
+  CHECK_EQ (p->s.info.hello_retry, 1);
+  pair_free (p);
+
+  p = pair_new ();
+  p->cc.groups = c_x25519_first;
+  p->cc.n_groups = 3;
+  p->sc.groups = s_pure_first;
+  p->sc.n_groups = 2;
+  pair_create (p);
+  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (pump (p, 0), GQ_OK);
+  check_success (p);
+  CHECK_EQ (p->s.info.group, GQ_GROUP_MLKEM768);
+  CHECK_EQ (p->s.info.hello_retry, 1);
+  pair_free (p);
+}
+
+/* A server refuses a client share of the wrong length for a pure group
+   with illegal_parameter (a missing byte, an extra one), in a first
+   ClientHello and in the one that answers a retry.  */
+static void
+test_pure_groups_wrong_length (void)
+{
+  static const long deltas[] = { -1, 1 };
+  size_t i, d, retry;
+
+  for (i = 0; i < sizeof pure_groups / sizeof pure_groups[0]; i++)
+    for (d = 0; d < 2; d++)
+      for (retry = 0; retry < 2; retry++)
+        {
+          unsigned g = pure_groups[i];
+          uint16_t only[1] = { (uint16_t) g };
+          uint16_t after_x[2] = { GQ_GROUP_X25519, (uint16_t) g };
+          struct bad_share b = { UINT64_C (1700000000000), g, deltas[d] };
+          struct pair *p = pair_new ();
+
+          p->cc.groups = retry ? after_x : only;
+          p->cc.n_groups = retry ? 2 : 1;
+          p->sc.groups = only;
+          p->sc.n_groups = 1;
+          p->cc.hooks.kx_generate = bad_share_gen;
+          p->cc.hooks.user = &b;
+          pair_create (p);
+          CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+          CHECK_EQ (pump (p, 0), GQ_ERR_PROTOCOL);
+          CHECK_EQ (p->s.alert, GQ_ALERT_ILLEGAL_PARAMETER);
+          CHECK (gq_tls_is_failed (p->s.tls));
+          CHECK (!p->s.complete);
+          pair_free (p);
+        }
 }
 
 static const gq_tls_credentials *
@@ -679,6 +1023,8 @@ test_client_auth (void)
   CHECK_EQ (p->c.info.client_auth_sent, 1);
   CHECK_EQ (p->s.info.client_auth_requested, 1);
   CHECK_EQ (p->s.info.client_auth_sent, 1);	/* Verified.  */
+  CHECK_EQ (p->s.info.client_sig_scheme, GQ_SIG_ED25519);
+  CHECK_EQ (p->c.info.client_sig_scheme, GQ_SIG_ED25519);
   pair_free (p);
 
   /* Optional and absent: the handshake completes unauthenticated.  */
@@ -741,6 +1087,220 @@ test_client_auth (void)
     sc.credentials.key = NULL;
     CHECK_EQ (gq_tls_server_new (&t, &sc, &sk), GQ_ERR_INVAL);
   }
+}
+
+/* Accept any chain: the validation of a chain with an ML-DSA key in it is
+   GnuTLS's, and an older one cannot (tst_gnutls_validates_mldsa), but the
+   handshake's signatures are not its concern.  */
+static int
+accept_chain (void *u, const gq_slice *chain, size_t n, const char *name)
+{
+  (void) u; (void) chain; (void) n; (void) name;
+  return 0;
+}
+
+/* A handshake with an ML-DSA key (FIPS 204; scheme codes of
+   draft-ietf-tls-mldsa) signing the server's CertificateVerify, and a
+   client's.  The signature is 2420 to 4627 bytes, so the flight is far
+   larger than with any classical key; it is fed whole and a byte at a
+   time.  The certificates are made without GnuTLS's help (a classical CA
+   over an ML-DSA key, tst-mldsa-cert.h), so this runs wherever the library
+   does.  VALIDATE says whether the chains are validated (by GnuTLS, which
+   only some can do for an ML-DSA key) or accepted by a callback.  */
+static void
+mldsa_handshakes (int validate)
+{
+  static const uint16_t schemes[] = { GQ_SIG_MLDSA44, GQ_SIG_MLDSA65,
+                                      GQ_SIG_MLDSA87 };
+  static struct tst_mlident srv, cli;
+  size_t i, chunk;
+  struct pair *p;
+
+#define NEW_PAIR() \
+  do { \
+    p = pair_new (); \
+    if (!validate) \
+      p->csink.verify_peer = p->ssink.verify_peer = accept_chain; \
+  } while (0)
+
+  CHECK (gq_sigscheme_available (GQ_SIG_MLDSA65));
+  for (i = 0; i < 3; i++)
+    {
+      uint16_t only[1] = { schemes[i] };
+
+      CHECK_EQ (tst_make_mldsa_cert (&srv, schemes[i], "ML-DSA", "example.test",
+                                     0, &ca, -3600, 86400), 0);
+      for (chunk = 0; chunk < 2; chunk++)
+        {
+          /* Offering only that scheme: nothing else could have signed.  */
+          NEW_PAIR ();
+          p->sc.credentials = (gq_tls_credentials) { srv.chain, 1, srv.key };
+          p->cc.sigschemes = p->sc.sigschemes = only;
+          p->cc.n_sigschemes = p->sc.n_sigschemes = 1;
+          pair_create (p);
+          CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+          CHECK_EQ (pump (p, chunk), GQ_OK);
+          check_success (p);
+          CHECK_EQ (p->s.info.sig_scheme, schemes[i]);
+          CHECK_EQ (p->c.info.sig_scheme, schemes[i]);
+          pair_free (p);
+
+          /* With the default lists: the key decides.  */
+          NEW_PAIR ();
+          p->sc.credentials = (gq_tls_credentials) { srv.chain, 1, srv.key };
+          pair_create (p);
+          CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+          CHECK_EQ (pump (p, chunk), GQ_OK);
+          check_success (p);
+          CHECK_EQ (p->s.info.sig_scheme, schemes[i]);
+          CHECK_EQ (p->c.info.sig_scheme, schemes[i]);
+          pair_free (p);
+        }
+
+      /* A client that offers another parameter set only cannot be signed
+         for.  */
+      NEW_PAIR ();
+      {
+        uint16_t other[1] = { schemes[(i + 1) % 3] };
+
+        p->sc.credentials = (gq_tls_credentials) { srv.chain, 1, srv.key };
+        p->cc.sigschemes = other;
+        p->cc.n_sigschemes = 1;
+        pair_create (p);
+        CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+        CHECK (pump (p, 0) != GQ_OK);
+        CHECK_EQ (p->s.alert, GQ_ALERT_HANDSHAKE_FAILURE);
+        CHECK (!p->c.complete && !p->s.complete);
+        pair_free (p);
+      }
+
+      /* A client that offers no ML-DSA at all, with a server whose only key
+         is one.  */
+      NEW_PAIR ();
+      {
+        uint16_t classical[2] = { GQ_SIG_ED25519,
+                                  GQ_SIG_ECDSA_SECP256R1_SHA256 };
+
+        p->sc.credentials = (gq_tls_credentials) { srv.chain, 1, srv.key };
+        p->cc.sigschemes = classical;
+        p->cc.n_sigschemes = 2;
+        pair_create (p);
+        CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+        CHECK (pump (p, 0) != GQ_OK);
+        CHECK (!p->c.complete && !p->s.complete);
+        pair_free (p);
+      }
+      tst_free_mldsa_cert (&srv);
+    }
+
+  /* A client certificate with an ML-DSA key.  */
+  CHECK_EQ (tst_make_mldsa_cert (&cli, GQ_SIG_MLDSA65, "client", "client.test",
+                                 1, &ca, -3600, 86400), 0);
+  for (chunk = 0; chunk < 2; chunk++)
+    {
+      NEW_PAIR ();
+      p->sc.client_auth = GQ_CLIENT_AUTH_REQUIRED;
+      p->sc.client_trust = server_trust;
+      client_cert (p, cli.chain, cli.key);
+      pair_create (p);
+      CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+      CHECK_EQ (pump (p, chunk), GQ_OK);
+      check_success (p);
+      CHECK_EQ (p->s.info.client_auth_requested, 1);
+      CHECK_EQ (p->c.info.client_auth_sent, 1);
+      CHECK_EQ (p->s.info.client_auth_sent, 1);	/* Verified.  */
+      CHECK_EQ (p->s.info.client_sig_scheme, GQ_SIG_MLDSA65);
+      CHECK_EQ (p->c.info.client_sig_scheme, GQ_SIG_MLDSA65);
+      pair_free (p);
+    }
+  tst_free_mldsa_cert (&cli);
+#undef NEW_PAIR
+}
+
+static void
+test_mldsa_handshake (void)
+{
+  mldsa_handshakes (0);
+  if (tst_mldsa_ready (tst_gnutls_validates_mldsa (),
+                       "the ML-DSA handshakes with validated chains"))
+    mldsa_handshakes (1);
+}
+
+#if TST_HAVE_MLDSA
+
+struct mldsa_ident
+{
+  struct tst_cert c;
+  uint8_t der[16384];		/* A chain signed by ML-DSA is big.  */
+  gq_slice chain[1];
+  gq_privkey *key;
+};
+
+static void
+mldsa_ident (struct mldsa_ident *id, enum tst_key kind,
+             const struct tst_cert *issuer, const char *san, const char *eku)
+{
+  CHECK_EQ (tst_make_cert_eku (&id->c, kind, "ML-DSA", san, issuer, -3600,
+                               86400, GNUTLS_DIG_SHA256, eku), 0);
+  id->chain[0] = (gq_slice) { id->der, der_of (&id->c, id->der) };
+  id->key = key_of (&id->c);
+}
+
+static void
+mldsa_ident_free (struct mldsa_ident *id)
+{
+  gq_privkey_free (id->key);
+  tst_free_cert (&id->c);
+}
+
+#endif
+
+/* Both ends' certificates under an ML-DSA root: every signature in the chain
+   and in the handshake is post-quantum.  Validating the chain is GnuTLS's
+   work (trust.c), and checking an ML-DSA signature on a certificate needs the
+   ML-DSA backend of GnuTLS, so this runs only where it has one
+   (GQ_EXPECT_MLDSA makes its absence a failure).  */
+static void
+test_mldsa_handshake_pq_root (void)
+{
+#if !TST_HAVE_MLDSA
+  tst_mldsa_ready (0, "the ML-DSA root handshake test");
+#else
+  static struct mldsa_ident leaf;
+  static struct tst_cert root;
+  struct pair *p;
+  gq_trust *pq_trust;
+
+  if (!tst_mldsa_ready (tst_gnutls_mldsa (), "the ML-DSA root handshake test"))
+    return;
+  CHECK_EQ (tst_make_cert (&root, TST_MLDSA87, "ML-DSA root", NULL, NULL,
+                           -3600, 86400, GNUTLS_DIG_UNKNOWN), 0);
+  mldsa_ident (&leaf, TST_MLDSA44, &root, "example.test",
+               GNUTLS_KP_TLS_WWW_SERVER);
+  pq_trust = trust_of (&root);
+
+  p = pair_new ();
+  p->cc.trust = pq_trust;
+  p->sc.credentials = (gq_tls_credentials) { leaf.chain, 1, leaf.key };
+  pair_create (p);
+  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (pump (p, 0), GQ_OK);
+  check_success (p);
+  pair_free (p);
+
+  /* The classical trust anchor does not vouch for it.  */
+  p = pair_new ();
+  p->sc.credentials = (gq_tls_credentials) { leaf.chain, 1, leaf.key };
+  pair_create (p);
+  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (pump (p, 0), GQ_ERR_CERT);
+  CHECK_EQ (p->c.alert, GQ_ALERT_UNKNOWN_CA);
+  pair_free (p);
+
+  gq_trust_free (pq_trust);
+  mldsa_ident_free (&leaf);
+  tst_free_cert (&root);
+#endif
 }
 
 static void
@@ -1158,6 +1718,11 @@ first_connection (gq_ticket_keys *keys, gq_tls_session *session,
   CHECK_EQ (p->c.info.resumed, 0);
   CHECK_EQ (p->c.n_tickets, 2);
   CHECK (p->s.n_hs == 4 && p->s.hs_seq[1] == GQ_HS_CERTIFICATE);
+  /* RFC 9001 section 4.1.3: tickets follow in 1-RTT, not after Finished at
+     the Handshake level.  */
+  CHECK_EQ (p->s.n_app, 2);
+  CHECK (p->s.app_seq[0] == GQ_HS_NEW_SESSION_TICKET
+         && p->s.app_seq[1] == GQ_HS_NEW_SESSION_TICKET);
   *session = p->c.session;
   pair_free (p);
 }
@@ -1543,10 +2108,18 @@ main (void)
   test_basic (17);
   test_hrr (0);
   test_hrr (1);
+  test_keylog (0);
+  test_keylog (1);
   test_preferences ();
+  test_pure_groups ();
+  test_pure_groups_opt_in ();
+  test_pure_groups_order ();
+  test_pure_groups_wrong_length ();
   test_sni_credentials ();
   test_alpn_and_quic ();
   test_client_auth ();
+  test_mldsa_handshake ();
+  test_mldsa_handshake_pq_root ();
   test_key_update ();
   test_client_hello_failures ();
   test_hrr_client_hello_failures ();

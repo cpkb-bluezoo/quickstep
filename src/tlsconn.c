@@ -3,16 +3,16 @@
    This file is part of quickstep.
 
    quickstep is free software: you can redistribute it and/or modify it
-   under the terms of the GNU Lesser General Public License as published
+   under the terms of the GNU General Public License as published
    by the Free Software Foundation, either version 3 of the License, or
    (at your option) any later version.
 
    quickstep is distributed in the hope that it will be useful, but
    WITHOUT ANY WARRANTY; without even the implied warranty of
    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
-   Lesser General Public License for more details.
+   General Public License for more details.
 
-   You should have received a copy of the GNU Lesser General Public
+   You should have received a copy of the GNU General Public
    License along with this program.  If not, see
    <https://www.gnu.org/licenses/>.  */
 
@@ -411,7 +411,12 @@ on_record (void *u, unsigned type, const uint8_t *data, size_t len)
           finish (c, 0, GQ_ALERT_CLOSE_NOTIFY);
           return 1;
         }
-      /* Everything else ends the connection (RFC 8446 section 6).  */
+      /* user_canceled is a closure alert that should be followed by
+         close_notify: keep reading until it comes (RFC 8446 section 6.1).  */
+      if (data[1] == GQ_ALERT_USER_CANCELED)
+        return 0;
+      /* Everything else ends the connection, whatever the level field says
+         (RFC 8446 section 6).  */
       c->close_sent = 1;
       finish (c, GQ_ERR_PROTOCOL, data[1]);
       return 1;

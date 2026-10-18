@@ -3,16 +3,16 @@
    This file is part of quickstep.
 
    quickstep is free software: you can redistribute it and/or modify it
-   under the terms of the GNU Lesser General Public License as published
+   under the terms of the GNU General Public License as published
    by the Free Software Foundation, either version 3 of the License, or
    (at your option) any later version.
 
    quickstep is distributed in the hope that it will be useful, but
    WITHOUT ANY WARRANTY; without even the implied warranty of
    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
-   Lesser General Public License for more details.
+   General Public License for more details.
 
-   You should have received a copy of the GNU Lesser General Public
+   You should have received a copy of the GNU General Public
    License along with this program.  If not, see
    <https://www.gnu.org/licenses/>.  */
 
@@ -27,6 +27,7 @@
 #include <quickstep/status.h>
 #include <quickstep/tlsauto.h>
 #include <quickstep/tls12conn.h>
+
 
 #include "tst-util.h"
 
@@ -117,6 +118,17 @@ peer_init (struct peer *p, enum kind k)
   p->ev.closed = ev_closed;
 }
 
+/* The engines' wall clock, and the time the session below was received:
+   fixed, so that nothing depends on the date.  */
+#define TEST_NOW_MS UINT64_C (1700000000000)
+
+static uint64_t
+test_now_ms (void *user)
+{
+  (void) user;
+  return TEST_NOW_MS;
+}
+
 static gq_tls_config
 client_cfg (void)
 {
@@ -125,6 +137,7 @@ client_cfg (void)
   memset (&c, 0, sizeof c);
   c.server_name = "example.test";
   c.trust = fx_trust;
+  c.hooks.now_ms = test_now_ms;
   return c;
 }
 
@@ -137,6 +150,7 @@ server_cfg (void)
   c.credentials.chain = fx_ec.chain;
   c.credentials.n_chain = 1;
   c.credentials.key = fx_ec.key;
+  c.hooks.now_ms = test_now_ms;
   return c;
 }
 
@@ -279,8 +293,6 @@ one_run (enum kind client, unsigned client_versions, unsigned server_versions,
       bytes_add (&first_server, s.out.p, s.out.n);
   }
   pump (&c, &s, chunk);
-  if (first_server.n && !s.out.n)
-    ;
   if (want_version == 0)
     {
       CHECK (c.closed && s.closed);
@@ -390,6 +402,61 @@ test_client (void)
     }
 }
 
+/* A resuming client's hello carries a ticket of up to GQ_TICKET_MAX bytes
+   as well as a hybrid key share and a long ALPN list, and is well over 4 KB
+   then.  It has to survive being kept for a TLS 1.2 server that answers
+   instead.  */
+static void
+test_big_hello_fallback (void)
+{
+  static gq_tls_session sess;
+  static const uint16_t groups[] = { GQ_GROUP_SECP384R1_MLKEM1024,
+                                     GQ_GROUP_X25519 };
+  static char names[12][41];
+  static gq_slice alpn[12];
+  gq_tls_config cfg = client_cfg ();
+  struct peer c, s;
+  static const uint8_t hello[] = "hello, server";
+  size_t i, k;
+
+  memset (&sess, 0, sizeof sess);
+  for (i = 0; i < GQ_TICKET_MAX; i++)
+    sess.ticket[i] = (uint8_t) (i * 7 + 3);
+  sess.ticket_len = GQ_TICKET_MAX;
+  sess.cipher_suite = GQ_TLS_AES_128_GCM_SHA256;
+  sess.hash = GQ_HASH_SHA256;
+  sess.psk_len = 32;
+  sess.lifetime = 7200;
+  sess.received_ms = TEST_NOW_MS;
+  for (i = 0; i < 12; i++)
+    {
+      memset (names[i], 'a' + (int) i, 40);
+      alpn[i].data = (const uint8_t *) names[i];
+      alpn[i].len = 40;
+    }
+  cfg.resume = &sess;
+  cfg.groups = groups;
+  cfg.n_groups = 2;
+  cfg.alpn = alpn;
+  cfg.n_alpn = 12;
+  for (k = 0; k < 2; k++)
+    {
+      peer_init (&c, KAUTO);
+      make_server (&s, k ? S_BARE12 : S_AUTO12);
+      CHECK_EQ (gq_tlsauto_client_new (&c.ca, &cfg, &c.ev, 0), GQ_OK);
+      CHECK_EQ (gq_tlsauto_start (c.ca), GQ_OK);
+      CHECK (c.out.n > 4096 + 5);
+      pump (&c, &s, 100000);
+      CHECK (c.connected && s.connected);
+      CHECK_EQ (gq_tlsauto_version (c.ca), 0x0303);
+      CHECK_EQ (peer_send (&c, hello, sizeof hello), GQ_OK);
+      pump (&c, &s, 100000);
+      CHECK (s.app.n == sizeof hello && !memcmp (s.app.p, hello, sizeof hello));
+      peer_free (&c);
+      peer_free (&s);
+    }
+}
+
 static void
 test_versions (void)
 {
@@ -490,6 +557,7 @@ main (void)
 {
   gq_crypto_init ();
   fx_setup ();
+  test_big_hello_fallback ();
   test_versions ();
   test_client ();
   test_fragmented_hello ();

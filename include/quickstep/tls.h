@@ -3,16 +3,16 @@
    This file is part of quickstep.
 
    quickstep is free software: you can redistribute it and/or modify it
-   under the terms of the GNU Lesser General Public License as published
+   under the terms of the GNU General Public License as published
    by the Free Software Foundation, either version 3 of the License, or
    (at your option) any later version.
 
    quickstep is distributed in the hope that it will be useful, but
    WITHOUT ANY WARRANTY; without even the implied warranty of
    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
-   Lesser General Public License for more details.
+   General Public License for more details.
 
-   You should have received a copy of the GNU Lesser General Public
+   You should have received a copy of the GNU General Public
    License along with this program.  If not, see
    <https://www.gnu.org/licenses/>.  */
 
@@ -84,6 +84,11 @@ enum gq_dir
   GQ_DIR_WRITE = 2		/* Protects data we send.  */
 };
 
+/* Alert levels (RFC 5246 section 7.2) as sent on the wire; TLS 1.3 sends
+   them but ignores them on receipt.  */
+#define GQ_ALERT_LEVEL_WARNING 1
+#define GQ_ALERT_LEVEL_FATAL 2
+
 /* TLS alert codes (RFC 8446 section 6.2) the engine may send.  */
 enum gq_alert
 {
@@ -103,6 +108,7 @@ enum gq_alert
   GQ_ALERT_PROTOCOL_VERSION = 70,
   GQ_ALERT_INSUFFICIENT_SECURITY = 71,
   GQ_ALERT_INTERNAL_ERROR = 80,
+  GQ_ALERT_USER_CANCELED = 90,
   GQ_ALERT_NO_RENEGOTIATION = 100,	/* TLS 1.2 only.  */
   GQ_ALERT_MISSING_EXTENSION = 109,
   GQ_ALERT_UNSUPPORTED_EXTENSION = 110,
@@ -137,6 +143,13 @@ typedef struct gq_tls_info
   /* Server side: the host name the client asked for, if any.  */
   char server_name[256];
   size_t server_name_len;
+  /* The SignatureScheme (policy.h) of the server's CertificateVerify, and of
+     the client's: what signed the handshake on each side, which a test or a
+     log wants to know when a peer offers several.  0 where there was no such
+     message (a resumed session, a client that sent no certificate, TLS
+     1.2).  */
+  uint16_t sig_scheme;
+  uint16_t client_sig_scheme;
 } gq_tls_info;
 
 /* A session ticket received from the server, with the PSK derived for
@@ -235,7 +248,8 @@ typedef struct gq_tls_config
   const gq_slice *alpn;
   size_t n_alpn;
   /* Preferences; NULL selects the policy defaults.  Anything outside the
-     policy is silently dropped.  */
+     policy is silently dropped.  The defaults leave out the pure ML-KEM
+     groups: list them here to use them (see policy.h).  */
   const uint16_t *suites;
   size_t n_suites;
   const uint16_t *groups;
@@ -281,6 +295,16 @@ typedef struct gq_tls_config
   /* Largest handshake message body accepted.  0 selects 65536.  */
   size_t max_message_len;
   gq_tls_hooks hooks;
+  /* Key log: if set, called with one line (no newline) of the NSS key log
+     format for each secret that Wireshark and similar tools need to decrypt
+     a capture: CLIENT_EARLY_TRAFFIC_SECRET, CLIENT_HANDSHAKE_TRAFFIC_SECRET,
+     SERVER_HANDSHAKE_TRAFFIC_SECRET, CLIENT_TRAFFIC_SECRET_0 and
+     SERVER_TRAFFIC_SECRET_0, each followed by the ClientHello random and
+     the secret in hex.  Later traffic secrets (key updates) are not logged;
+     the tools derive them.  This writes secrets in the clear: it is for
+     debugging and interoperability testing, never for production.  */
+  void (*keylog) (void *user, const char *line);
+  void *keylog_user;
 } gq_tls_config;
 
 /* Credentials a server presents: a DER chain (leaf first) and the private
@@ -315,7 +339,8 @@ typedef struct gq_tls_server_config
      selected (except in QUIC, where that is an error).  */
   const gq_slice *alpn;
   size_t n_alpn;
-  /* Preferences in server order; NULL selects the policy defaults.  */
+  /* Preferences in server order; NULL selects the policy defaults, which
+     leave out the pure ML-KEM groups: list them to serve them.  */
   const uint16_t *suites;
   size_t n_suites;
   const uint16_t *groups;
@@ -371,6 +396,9 @@ typedef struct gq_tls_server_config
      stateless cookie of dtlscookie.h is used instead).  */
   int dtls;
   gq_tls_hooks hooks;
+  /* Key log, as gq_tls_config.keylog.  */
+  void (*keylog) (void *user, const char *line);
+  void *keylog_user;
 } gq_tls_server_config;
 
 /* What a DTLS server that answered ClientHello1 statelessly (with a

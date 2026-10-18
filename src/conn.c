@@ -3,16 +3,16 @@
    This file is part of quickstep.
 
    quickstep is free software: you can redistribute it and/or modify it
-   under the terms of the GNU Lesser General Public License as published
+   under the terms of the GNU General Public License as published
    by the Free Software Foundation, either version 3 of the License, or
    (at your option) any later version.
 
    quickstep is distributed in the hope that it will be useful, but
    WITHOUT ANY WARRANTY; without even the implied warranty of
    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
-   Lesser General Public License for more details.
+   General Public License for more details.
 
-   You should have received a copy of the GNU Lesser General Public
+   You should have received a copy of the GNU General Public
    License along with this program.  If not, see
    <https://www.gnu.org/licenses/>.  */
 
@@ -40,10 +40,12 @@ umax (uint64_t a, uint64_t b)
   return a > b ? a : b;
 }
 
+/* The size of the datagrams being sent: 1200 until path MTU discovery finds
+   that the path takes more, within what the peer receives.  */
 size_t
 conn_max_datagram (const gq_conn *c)
 {
-  size_t m = c->cfg.max_udp_payload;
+  size_t m = c->pmtu_cur;
 
   if (c->have_peer_tp && c->peer_tp.max_udp_payload_size < m)
     m = (size_t) c->peer_tp.max_udp_payload_size;
@@ -202,12 +204,115 @@ conn_enter_closing (gq_conn *c, gq_conn_close_info *info, int draining)
     return;
   c->state = draining ? GQ_CONN_DRAINING : GQ_CONN_CLOSING;
   c->close_deadline = c->now + pto;
+  {
+    const char *trigger;
+
+    if (info->source == GQ_CLOSE_RESET)
+      trigger = "stateless_reset";
+    else if (info->source == GQ_CLOSE_LOCAL)
+      trigger = info->application ? "application"
+                : info->error == GQ_QERR_VERSION_NEGOTIATION
+                  ? "version_mismatch" : "error";
+    else
+      trigger = "unspecified";
+    ql_closed (c, info->source, info->application, info->error, info->reason,
+               info->reason_len, trigger);
+    /* The base state, "closed", is entered when the CONNECTION_CLOSE is
+       sent or seen; the detailed ones keep it for the end of the period.  */
+    if (c->ql.level >= GQ_QLOG_EXTRA)
+      ql_state (c, draining ? "draining" : "closing", 1);
+    else
+      ql_state (c, "closed", 0);
+  }
   if (!c->closed_notified)
     {
       c->closed_notified = 1;
       if (c->ev.closed)
         c->ev.closed (c->ev.user, info);
     }
+}
+
+/* ---- The latency spin bit (RFC 9000 section 17.4) ---- */
+
+/* The RFC requires that it be off for a random selection of at least one in
+   sixteen paths or connection IDs, so that an observer cannot rely on it,
+   and RFC 9312 suggests one in eight.  DRAW is a random byte.  */
+int
+conn_spin_enabled (const gq_conn_config *cfg, unsigned draw)
+{
+  return !cfg->disable_spin_bit && (draw & 0xff) % 8 != 0;
+}
+
+/* Decide afresh whether this connection spins: when it starts, and when it
+   goes to another path.  */
+void
+conn_spin_draw (gq_conn *c)
+{
+  uint8_t draw = 0;
+
+  if (gq_random (&draw, 1) != GQ_OK)
+    draw = 0;			/* No randomness: stay out of it.  */
+  c->spin_on = conn_spin_enabled (&c->cfg, draw);
+}
+
+/* The value the next 1-RTT packet carries is V.  It is reported only when
+   it differs from the last one.  */
+static void
+spin_set (gq_conn *c, int v)
+{
+  if (c->spin_val == v)
+    return;
+  c->spin_val = (uint8_t) v;
+  if (c->spin_on)
+    ql_spin_bit_updated (c, v);
+}
+
+/* A new path starts from the beginning: the bit of the last one says
+   nothing about this one's round trip.  */
+void
+conn_spin_reset (gq_conn *c)
+{
+  spin_set (c, 0);
+  conn_spin_draw (c);
+}
+
+/* A 1-RTT packet with the spin bit BIT arrived.  Only the highest-numbered
+   one counts, as an older one that was reordered would end a period early.
+   A server echoes the bit and a client inverts it.  Without the bit, what
+   the peer sends is not looked at (section 17.4).  */
+void
+conn_spin_received (gq_conn *c, int bit, int highest)
+{
+  if (!c->spin_on || !highest)
+    return;
+  spin_set (c, c->role == GQ_ROLE_SERVER ? bit : !bit);
+}
+
+/* The bit for a 1-RTT packet about to be sent: the state, or a random value
+   when the bit is off, which looks like a connection whose peer spins at
+   random.  */
+int
+conn_spin_value (gq_conn *c)
+{
+  int v;
+
+  if (c->spin_on)
+    return c->spin_val;
+  if (c->spin_nbits == 0)
+    {
+      uint8_t b[8];
+      unsigned i;
+
+      c->spin_bits = 0;		/* If there is no randomness: always 0.  */
+      if (gq_random (b, sizeof b) == GQ_OK)
+        for (i = 0; i < sizeof b; i++)
+          c->spin_bits = c->spin_bits << 8 | b[i];
+      c->spin_nbits = 64;
+    }
+  v = (int) (c->spin_bits & 1);
+  c->spin_bits >>= 1;
+  c->spin_nbits--;
+  return v;
 }
 
 void
@@ -279,8 +384,20 @@ conn_discard_space (gq_conn *c, int sp)
 
   if (s->discarded)
     return GQ_OK;
+  if (sp != SP_APP)
+    {
+      enum gq_level lv = sp == SP_INITIAL ? GQ_LEVEL_INITIAL
+                                          : GQ_LEVEL_HANDSHAKE;
+
+      if (s->have_rk)
+        ql_key_discarded (c, lv, GQ_DIR_READ, 0, 0, "tls");
+      if (s->have_wk)
+        ql_key_discarded (c, lv, GQ_DIR_WRITE, 0, 0, "tls");
+    }
   s->discarded = 1;
   s->have_rk = s->have_wk = 0;
+  if (sp != SP_INITIAL)
+    conn_held_drop (c, sp == SP_HANDSHAKE ? HELD_HANDSHAKE : HELD_APP);
   gq_packet_keys_wipe (&s->rk);
   gq_packet_keys_wipe (&s->wk);
   sp_sent_clear (c, sp);
@@ -292,6 +409,7 @@ conn_discard_space (gq_conn *c, int sp)
   s->ack_deadline = 0;
   s->loss_time = 0;
   s->probes = 0;
+  s->n_ack_sent = 0;
   c->pto_count = 0;
   return GQ_OK;
 }
@@ -302,7 +420,16 @@ conn_maybe_confirm (gq_conn *c)
   if (c->handshake_confirmed)
     return;
   c->handshake_confirmed = 1;
+  ql_state (c, "handshake_confirmed", 1);
   conn_discard_space (c, SP_HANDSHAKE);
+  /* The server's preferred address can be taken up now (RFC 9000 section
+     9.6.2).  */
+  if (c->pref_pending)
+    {
+      c->pref_pending = 0;
+      if (c->ev.preferred_address)
+        c->ev.preferred_address (c->ev.user, &c->peer_pref);
+    }
 }
 
 void
@@ -336,6 +463,59 @@ conn_version_listed (const gq_conn *c, uint32_t v)
     if (c->cfg.versions[i] == v)
       return 1;
   return 0;
+}
+
+/* A family of PA is offered if it has a port and an address that is not all
+   zeros (RFC 9000 section 18.2); clear what is not.  1 if either is.  */
+static int
+preferred_usable (gq_preferred_address *pa)
+{
+  static const uint8_t zero[16];
+
+  if (pa->ipv4_port == 0 || memcmp (pa->ipv4, zero, 4) == 0)
+    {
+      memset (pa->ipv4, 0, sizeof pa->ipv4);
+      pa->ipv4_port = 0;
+    }
+  if (pa->ipv6_port == 0 || memcmp (pa->ipv6, zero, 16) == 0)
+    {
+      memset (pa->ipv6, 0, sizeof pa->ipv6);
+      pa->ipv6_port = 0;
+    }
+  return pa->ipv4_port != 0 || pa->ipv6_port != 0;
+}
+
+/* Server: ask the application for an address to offer this client
+   (RFC 9000 section 9.6.1).  The connection ID that goes with it has
+   sequence number 1, is not announced in a frame, and comes with its
+   stateless reset token.  */
+static void
+make_offer (gq_conn *c)
+{
+  gq_preferred_address pa;
+  gq_path none;
+  const gq_path *from = &none;
+  size_t i;
+
+  if (c->cfg.preferred_address == NULL || c->have_offer)
+    return;
+  memset (&none, 0, sizeof none);
+  if (c->rx_known)
+    from = &c->rx;
+  memset (&pa, 0, sizeof pa);
+  if (!c->cfg.preferred_address (c->cfg.preferred_address_user, from, &pa)
+      || !preferred_usable (&pa))
+    return;
+  if (new_lcid (c, 1, NULL) != GQ_OK)
+    return;
+  for (i = 0; i < MAX_LCID; i++)
+    if (c->l[i].used && c->l[i].seq == c->next_lseq - 1)
+      {
+        pa.cid = c->l[i].cid;
+        memcpy (pa.reset_token, c->l[i].token, GQ_RESET_TOKEN_LEN);
+      }
+  c->offer = pa;
+  c->have_offer = 1;
 }
 
 static void
@@ -393,6 +573,11 @@ local_params (gq_conn *c, gq_transport_params *tp)
       gq_tp_set_present (tp, GQ_TP_ORIGINAL_DESTINATION_CONNECTION_ID);
       memcpy (tp->stateless_reset_token, c->l[0].token, GQ_RESET_TOKEN_LEN);
       gq_tp_set_present (tp, GQ_TP_STATELESS_RESET_TOKEN);
+      if (c->have_offer)
+        {
+          tp->preferred_address = c->offer;
+          gq_tp_set_present (tp, GQ_TP_PREFERRED_ADDRESS);
+        }
       if (c->retried)
         {
           tp->retry_source_connection_id = c->retry_scid;
@@ -405,6 +590,43 @@ static int
 cid_equal (const gq_cid *a, const gq_cid *b)
 {
   return a->len == b->len && memcmp (a->data, b->data, a->len) == 0;
+}
+
+/* Client: the server's preferred address (RFC 9000 section 9.6.1) comes with
+   a connection ID of sequence number 1 and its stateless reset token, as if
+   in a NEW_CONNECTION_ID frame; keep them with the others.  The address is
+   used when the application takes it up (gq_conn_migrate_preferred).  */
+static void
+store_preferred_address (gq_conn *c)
+{
+  gq_preferred_address pa;
+  size_t i;
+  pcid *slot = NULL;
+
+  if (c->role != GQ_ROLE_CLIENT
+      || !gq_tp_has (&c->peer_tp, GQ_TP_PREFERRED_ADDRESS))
+    return;
+  pa = c->peer_tp.preferred_address;
+  if (!preferred_usable (&pa))
+    return;
+  for (i = 0; i < MAX_PCID; i++)
+    {
+      if (c->p[i].used && c->p[i].seq == 1)
+        return;
+      if (!c->p[i].used && slot == NULL)
+        slot = &c->p[i];
+    }
+  if (slot == NULL)
+    return;
+  memset (slot, 0, sizeof *slot);
+  slot->used = 1;
+  slot->seq = 1;
+  slot->cid = pa.cid;
+  memcpy (slot->token, pa.reset_token, GQ_RESET_TOKEN_LEN);
+  slot->has_token = 1;
+  conn_peer_token (c, slot->token);
+  c->peer_pref = pa;
+  c->pref_offered = c->pref_pending = 1;
 }
 
 int
@@ -436,12 +658,14 @@ conn_apply_peer_params (gq_conn *c)
   if (gq_tp_has (p, GQ_TP_STATELESS_RESET_TOKEN))
     {
       memcpy (c->p[0].token, p->stateless_reset_token, GQ_RESET_TOKEN_LEN);
+      c->p[0].has_token = 1;
       conn_peer_token (c, c->p[0].token);
     }
   idle = p->max_idle_timeout * 1000;
   if (idle && (c->idle_timeout_us == 0 || idle < c->idle_timeout_us))
     c->idle_timeout_us = idle;
   streams_apply_peer_params (c);
+  store_preferred_address (c);
   /* Offer the peer spare connection IDs, up to what it will keep.  */
   while (1)
     {
@@ -604,10 +828,23 @@ sink_peer_params (void *user, const uint8_t *data, size_t len)
       conn_fail (c, GQ_QERR_TRANSPORT_PARAMETER, "bad transport parameters");
       return 1;
     }
+  ql_parameters_set (c, 1, &c->peer_tp);
   if (negotiate_version (c) != GQ_OK)
     {
       conn_fail (c, GQ_QERR_VERSION_NEGOTIATION, "version negotiation failed");
       return 1;
+    }
+  if (c->switched && gq_tp_has (&c->peer_tp, GQ_TP_VERSION_INFORMATION))
+    {
+      /* A compatible switch: what each side offered, and what was chosen.  */
+      if (c->role == GQ_ROLE_SERVER)
+        ql_version_information (c, c->peer_tp.available_versions,
+                                c->peer_tp.n_available_versions,
+                                c->cfg.versions, c->cfg.n_versions, c->version);
+      else
+        ql_version_information (c, c->cfg.versions, c->cfg.n_versions,
+                                c->peer_tp.available_versions,
+                                c->peer_tp.n_available_versions, c->version);
     }
   return 0;
 }
@@ -618,6 +855,10 @@ sink_complete (void *user, const gq_tls_info *info)
   gq_conn *c = user;
 
   c->handshake_complete = 1;
+  ql_state (c, "handshake_complete", 0);
+  ql_parameters_tls (c, info);
+  ql_alpn_information (c, NULL, 0, NULL, 0, info->alpn_len ? info->alpn : NULL,
+                       info->alpn_len);
   c->early_rk_deadline = c->now + 3 * conn_pto_base (c, SP_APP);
   if (c->role == GQ_ROLE_SERVER)
     {
@@ -695,7 +936,11 @@ fill_defaults (gq_conn_config *g)
   if (g->send_buffer == 0)
     g->send_buffer = 256u << 10;
   if (g->max_udp_payload == 0)
-    g->max_udp_payload = 1200;
+    g->max_udp_payload = 1452;
+  if (g->max_buffered_packets == 0)
+    g->max_buffered_packets = 16;
+  if (g->max_buffered_packets > 256)
+    g->max_buffered_packets = 256;
   if (g->n_versions == 0)
     {
       if (g->version)
@@ -755,17 +1000,20 @@ conn_alloc (enum gq_role role, const gq_conn_config *config,
   if (c == NULL)
     return NULL;
   c->role = role;
+  c->rx_ecn = -1;
+  conn_pmtu_init (c);
   c->state = GQ_CONN_HANDSHAKE;
   if (config)
     c->cfg = *config;
   fill_defaults (&c->cfg);
+  conn_spin_draw (c);
   conn_path_init (c, &c->cfg.path);
   if (events)
     c->ev = *events;
   c->version = c->orig_version = c->cfg.version;
   c->now = now;
-  c->srtt = K_INITIAL_RTT;
-  c->rttvar = K_INITIAL_RTT / 2;
+  c->srtt = CONN_INITIAL_RTT (c);
+  c->rttvar = CONN_INITIAL_RTT (c) / 2;
   c->peer_max_ack_delay_us = 25000;
   c->peer_ack_delay_exp = 3;
   c->idle_timeout_us = c->cfg.idle_timeout_ms * 1000;
@@ -779,6 +1027,7 @@ conn_alloc (enum gq_role role, const gq_conn_config *config,
       space_init (&c->sp[i]);
     }
   cc_init (c);
+  qlog_conn_init (c);
   conn_recompute_idle (c, now);
   /* Our first connection ID.  */
   if (new_lcid (c, 1, fixed) != GQ_OK)
@@ -797,6 +1046,7 @@ encode_params (gq_conn *c)
   gq_transport_params tp;
 
   local_params (c, &tp);
+  ql_parameters_set (c, 0, &tp);
   c->tp_len = 0;
   gq_tp_encode (&tp, c->role, c->tp_buf, sizeof c->tp_buf, &c->tp_len);
 }
@@ -818,6 +1068,7 @@ client_setup (gq_conn *c, int use_token)
   c->initial_dcid = c->odcid;
   c->dcid_set = 1;
   c->p[0].cid = c->odcid;
+  ql_connection_started (c);
   c->token_len = 0;
   if (use_token && c->cfg.token && c->cfg.token_len
       && c->cfg.token_len <= sizeof c->token)
@@ -832,6 +1083,8 @@ client_setup (gq_conn *c, int use_token)
   c->sp[SP_INITIAL].wk = ck;
   c->sp[SP_INITIAL].rk = sk;
   c->sp[SP_INITIAL].have_wk = c->sp[SP_INITIAL].have_rk = 1;
+  ql_key_updated (c, GQ_LEVEL_INITIAL, GQ_DIR_WRITE, "tls");
+  ql_key_updated (c, GQ_LEVEL_INITIAL, GQ_DIR_READ, "tls");
   encode_params (c);
   c->ctls.quic = 1;
   c->ctls.transport_params = c->tp_buf;
@@ -894,6 +1147,12 @@ gq_conn_client_new (gq_conn **out, const gq_conn_config *config,
       gq_conn_free (c);
       return r;
     }
+  ql_version_information (c, c->cfg.versions, c->cfg.n_versions, NULL, 0,
+                          c->version);
+  ql_alpn_information (c, c->ctls.alpn, c->ctls.n_alpn, NULL, 0, NULL, 0);
+  ql_recovery_parameters (c);
+  if (c->early_offered)
+    ql_parameters_restored (c, &c->resume_tp);
   *out = c;
   return GQ_OK;
 }
@@ -947,6 +1206,11 @@ conn_abandon (gq_conn *c, uint64_t error, const char *reason)
   info.reason_len = strlen (reason);
   c->close_pending = 0;
   c->state = GQ_CONN_DONE;
+  ql_closed (c, GQ_CLOSE_LOCAL, 0, error, (const uint8_t *) reason,
+             strlen (reason),
+             error == GQ_QERR_VERSION_NEGOTIATION ? "version_mismatch"
+                                                  : "error");
+  ql_state (c, "closed", 0);
   if (!c->closed_notified)
     {
       c->closed_notified = 1;
@@ -1021,12 +1285,20 @@ conn_server_start (gq_conn *c, const uint8_t *odcid, size_t odcid_len,
   memcpy (c->dcid.data, client_scid, client_scid_len);
   c->dcid_set = 1;
   c->p[0].cid = c->dcid;
+  ql_connection_started (c);
+  ql_version_information (c, NULL, 0, c->cfg.versions, c->cfg.n_versions,
+                          c->version);
+  ql_alpn_information (c, NULL, 0, c->stls.alpn, c->stls.n_alpn, NULL, 0);
+  ql_recovery_parameters (c);
   r = gq_packet_keys_initial (c->version, odcid, odcid_len, &ck, &sk);
   if (r != GQ_OK)
     return r;
   c->sp[SP_INITIAL].rk = ck;
   c->sp[SP_INITIAL].wk = sk;
   c->sp[SP_INITIAL].have_rk = c->sp[SP_INITIAL].have_wk = 1;
+  ql_key_updated (c, GQ_LEVEL_INITIAL, GQ_DIR_READ, "tls");
+  ql_key_updated (c, GQ_LEVEL_INITIAL, GQ_DIR_WRITE, "tls");
+  make_offer (c);
   encode_params (c);
   c->stls.quic = 1;
   c->stls.transport_params = c->tp_buf;
@@ -1050,6 +1322,7 @@ gq_conn_free (gq_conn *c)
     return;
   gq_tls_free (c->tls);
   gq_ticket_keys_free (c->ticket_v2);
+  conn_held_free (c);
   datagrams_free (c);
   for (i = 0; i < N_SPACES; i++)
     {
@@ -1065,6 +1338,7 @@ gq_conn_free (gq_conn *c)
       gq_packet_keys_wipe (&s->wk);
     }
   streams_free (c);
+  qlog_conn_free (c);
   gq_packet_keys_wipe (&c->rk_prev);
   gq_packet_keys_wipe (&c->rk_next);
   memset (c->rsec, 0, sizeof c->rsec);
@@ -1097,6 +1371,13 @@ gq_conn_get_peer_params (const gq_conn *c, uint8_t *out, size_t cap,
   memcpy (out, c->peer_tp_raw, c->peer_tp_raw_len);
   *len = c->peer_tp_raw_len;
   return GQ_OK;
+}
+
+const uint8_t *
+gq_conn_original_dcid (const gq_conn *c, size_t *len)
+{
+  *len = c->odcid.len;
+  return c->odcid.data;
 }
 
 int
@@ -1134,8 +1415,9 @@ gq_conn_get_stats (const gq_conn *c, gq_conn_stats *st)
   st->min_rtt_us = c->min_rtt;
   st->rttvar_us = c->rttvar;
   st->bytes_in_flight = c->bytes_in_flight;
-  st->cwnd = c->cwnd;
-  st->ssthresh = c->ssthresh;
+  st->cwnd = c->cc.cwnd;
+  st->ssthresh = c->cc.ssthresh;
+  st->pacing_rate_bps = (uint64_t) (conn_pacing_rate (c) * 8e6);
   st->congestion_events = c->congestion_events;
   st->pto_count = c->pto_count;
   st->key_updates = c->key_updates;
@@ -1145,11 +1427,20 @@ gq_conn_get_stats (const gq_conn *c, gq_conn_stats *st)
   st->datagrams_sent = c->datagrams_sent;
   st->datagrams_received = c->datagrams_received;
   st->datagrams_dropped = c->datagrams_dropped;
+  st->ecn_ect0_received = c->ecn_in[0];
+  st->ecn_ect1_received = c->ecn_in[1];
+  st->ecn_ce_received = c->ecn_in[2];
+  st->ecn_state = c->ecn_state;
+  st->ecn_marked_sent = c->ecn_marked_sent;
+  st->max_datagram_size = conn_max_datagram (c);
+  st->pmtu_done = conn_pmtu_done (c);
+  st->packets_buffered = c->packets_buffered;
 }
 
-int
-gq_conn_recv_path (gq_conn *c, uint64_t now_us, const gq_path *from,
-                   uint8_t *data, size_t len)
+/* ECN is a gq_ecn, or -1 when the caller does not say.  */
+static int
+recv_datagram (gq_conn *c, uint64_t now_us, const gq_path *from, int ecn,
+               uint8_t *data, size_t len)
 {
   int r;
 
@@ -1162,10 +1453,32 @@ gq_conn_recv_path (gq_conn *c, uint64_t now_us, const gq_path *from,
       conn_path_rx_end (c);
       return GQ_OK;
     }
+  c->rx_ecn = (int8_t) ecn;
   r = conn_receive_datagram (c, now_us, data, len);
+  c->rx_ecn = -1;
   conn_path_rx_end (c);
+  /* The keys this datagram brought open what came ahead of them.  */
+  conn_replay_held (c);
+  ql_after (c);
   return r;
 }
+
+int
+gq_conn_recv_ecn (gq_conn *c, uint64_t now_us, const gq_path *from, int ecn,
+                  uint8_t *data, size_t len)
+{
+  if (ecn < GQ_ECN_NOT_ECT || ecn > GQ_ECN_CE)
+    return GQ_ERR_INVAL;
+  return recv_datagram (c, now_us, from, ecn, data, len);
+}
+
+int
+gq_conn_recv_path (gq_conn *c, uint64_t now_us, const gq_path *from,
+                   uint8_t *data, size_t len)
+{
+  return recv_datagram (c, now_us, from, -1, data, len);
+}
+
 
 int
 gq_conn_recv (gq_conn *c, uint64_t now_us, uint8_t *data, size_t len)
@@ -1187,8 +1500,23 @@ gq_conn_send_path (gq_conn *c, uint64_t now_us, uint8_t *out, size_t cap,
   if (cap < conn_max_datagram (c))
     return GQ_ERR_BUFSIZE;
   r = conn_build_datagram (c, now_us, out, cap, len);
+  ql_after (c);
   if (to)
     *to = c->paths[c->tx_path].p;
+  return r;
+}
+
+int
+gq_conn_send_ecn (gq_conn *c, uint64_t now_us, uint8_t *out, size_t cap,
+                  size_t *len, gq_path *to, int *ecn)
+{
+  int r;
+
+  c->tx_ecn_ok = 1;
+  c->tx_ecn = GQ_ECN_NOT_ECT;
+  r = gq_conn_send_path (c, now_us, out, cap, len, to);
+  c->tx_ecn_ok = 0;
+  *ecn = *len ? c->tx_ecn : GQ_ECN_NOT_ECT;
   return r;
 }
 
@@ -1216,6 +1544,8 @@ gq_conn_timeout (const gq_conn *c)
       EARLIER (c->sp[i].ack_deadline);
   EARLIER (conn_loss_deadline (c));
   EARLIER (conn_path_deadline (c));
+  EARLIER (conn_pmtu_deadline (c));
+  EARLIER (c->pace_deadline);
 #undef EARLIER
   return t;
 }
@@ -1228,10 +1558,14 @@ gq_conn_on_timeout (gq_conn *c, uint64_t now_us)
   c->now = now_us;
   if (c->state == GQ_CONN_DONE)
     return;
+  ql_timers_expired (c, now_us);
   if (c->state >= GQ_CONN_CLOSING)
     {
       if (c->close_deadline && now_us >= c->close_deadline)
-        c->state = GQ_CONN_DONE;
+        {
+          c->state = GQ_CONN_DONE;
+          ql_state (c, "closed", 0);
+        }
       return;
     }
   if (c->idle_deadline && now_us >= c->idle_deadline)
@@ -1242,6 +1576,8 @@ gq_conn_on_timeout (gq_conn *c, uint64_t now_us)
       info.source = GQ_CLOSE_IDLE;
       c->closed_notified = 1;
       c->state = GQ_CONN_DONE;
+      ql_closed (c, GQ_CLOSE_IDLE, 0, 0, NULL, 0, "idle_timeout");
+      ql_state (c, "closed", 0);
       if (c->ev.closed)
         c->ev.closed (c->ev.user, &info);
       return;
@@ -1256,6 +1592,11 @@ gq_conn_on_timeout (gq_conn *c, uint64_t now_us)
           s->ack_deadline = 0;
         }
     }
+  /* The pacer has earned its credit: a send will use it.  */
+  if (c->pace_deadline && now_us >= c->pace_deadline)
+    c->pace_deadline = 0;
   on_loss_timeout (c, now_us);
   conn_path_on_timeout (c, now_us);
+  conn_pmtu_on_timeout (c, now_us);
+  ql_after (c);
 }

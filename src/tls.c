@@ -3,16 +3,16 @@
    This file is part of quickstep.
 
    quickstep is free software: you can redistribute it and/or modify it
-   under the terms of the GNU Lesser General Public License as published
+   under the terms of the GNU General Public License as published
    by the Free Software Foundation, either version 3 of the License, or
    (at your option) any later version.
 
    quickstep is distributed in the hope that it will be useful, but
    WITHOUT ANY WARRANTY; without even the implied warranty of
    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
-   Lesser General Public License for more details.
+   General Public License for more details.
 
-   You should have received a copy of the GNU Lesser General Public
+   You should have received a copy of the GNU General Public
    License along with this program.  If not, see
    <https://www.gnu.org/licenses/>.  */
 
@@ -20,6 +20,7 @@
 # include <config.h>
 #endif
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -104,6 +105,52 @@ gqi_emit (gq_tls *t, enum gq_level level, const uint8_t *data, size_t len)
   return GQ_OK;
 }
 
+/* Report a secret to the key log, in the NSS format.  Only the first
+   secret of each level and direction is logged: a KeyUpdate's secret is
+   derived from it by whoever reads the log.  */
+static void
+keylog_secret (gq_tls *t, enum gq_level level, enum gq_dir dir,
+               const uint8_t *secret, size_t len)
+{
+  static const char hex[] = "0123456789abcdef";
+  const char *label = NULL;
+  const uint8_t *random;
+  unsigned bit = 1u << ((unsigned) level * 2 + (unsigned) dir);
+  int from_client = (t->role == ROLE_CLIENT) == (dir == GQ_DIR_WRITE);
+  char line[64 + 2 * 32 + 2 * GQ_MAX_HASH_LEN + 8], *p = line;
+  size_t i;
+
+  if (t->cfg.keylog == NULL || (t->keylogged & bit))
+    return;
+  t->keylogged |= bit;
+  if (level == GQ_LEVEL_EARLY)
+    label = "CLIENT_EARLY_TRAFFIC_SECRET";
+  else if (level == GQ_LEVEL_HANDSHAKE)
+    label = from_client ? "CLIENT_HANDSHAKE_TRAFFIC_SECRET"
+                        : "SERVER_HANDSHAKE_TRAFFIC_SECRET";
+  else if (level == GQ_LEVEL_APPLICATION)
+    label = from_client ? "CLIENT_TRAFFIC_SECRET_0"
+                        : "SERVER_TRAFFIC_SECRET_0";
+  if (label == NULL)
+    return;
+  random = t->role == ROLE_CLIENT ? t->random : t->ch_random;
+  p += sprintf (p, "%s ", label);
+  for (i = 0; i < 32; i++)
+    {
+      *p++ = hex[random[i] >> 4];
+      *p++ = hex[random[i] & 15];
+    }
+  *p++ = ' ';
+  for (i = 0; i < len; i++)
+    {
+      *p++ = hex[secret[i] >> 4];
+      *p++ = hex[secret[i] & 15];
+    }
+  *p = 0;
+  t->cfg.keylog (t->cfg.keylog_user, line);
+  gq_wipe (line, sizeof line);
+}
+
 int
 gqi_emit_secret (gq_tls *t, enum gq_level level, enum gq_dir dir,
              const uint8_t *secret)
@@ -118,6 +165,7 @@ gqi_emit_secret (gq_tls *t, enum gq_level level, enum gq_dir dir,
   s.hash = t->hash;
   s.len = t->hlen;
   memcpy (s.secret, secret, t->hlen);
+  keylog_secret (t, level, dir, secret, t->hlen);
   r = t->sink.secret (t->sink.user, &s);
   gq_wipe (&s, sizeof s);
   return r ? gqi_fail (t, GQ_ALERT_INTERNAL_ERROR, GQ_ERR_HANDLER) : GQ_OK;
@@ -140,6 +188,7 @@ gqi_emit_secret_as (gq_tls *t, enum gq_level level, enum gq_dir dir,
   s.hash = hash;
   s.len = gq_hash_size (hash);
   memcpy (s.secret, secret, s.len);
+  keylog_secret (t, level, dir, secret, s.len);
   r = t->sink.secret (t->sink.user, &s);
   gq_wipe (&s, sizeof s);
   return r ? gqi_fail (t, GQ_ALERT_INTERNAL_ERROR, GQ_ERR_HANDLER) : GQ_OK;
@@ -307,11 +356,14 @@ gq_tls_free (gq_tls *t)
 /* ClientHello                                                        */
 /* ------------------------------------------------------------------ */
 
+/* A group with an ML-KEM part, hybrid or pure: its key share is a
+   kilobyte or more, and a plain-curve share may stand in for it.  */
 static int
-is_hybrid (unsigned g)
+is_pq (unsigned g)
 {
   return g == GQ_GROUP_X25519_MLKEM768 || g == GQ_GROUP_SECP256R1_MLKEM768
-    || g == GQ_GROUP_SECP384R1_MLKEM1024;
+    || g == GQ_GROUP_SECP384R1_MLKEM1024 || g == GQ_GROUP_MLKEM512
+    || g == GQ_GROUP_MLKEM768 || g == GQ_GROUP_MLKEM1024;
 }
 
 static int
@@ -580,8 +632,10 @@ send_ch (gq_tls *t, int second)
       uint8_t th[GQ_MAX_HASH_LEN], sec[GQ_MAX_HASH_LEN];
       gq_ks ks;
 
-      gqi_suite_params (o->cipher_suite, &a, &h);
-      r = gq_hash_compute (h, buf, w.len, th, o->psk_len);
+      /* A session is offered only with a suite we offer; check anyway.  */
+      r = gqi_suite_params (o->cipher_suite, &a, &h) ? GQ_OK : GQ_ERR_INVAL;
+      if (r == GQ_OK)
+        r = gq_hash_compute (h, buf, w.len, th, o->psk_len);
       if (r == GQ_OK)
         r = gq_ks_early_v (&ks, h, o->psk, o->psk_len, t->dtls);
       if (r == GQ_OK)
@@ -615,33 +669,36 @@ gq_tls_start (gq_tls *t)
       TRY (gqi_rnd (t, t->sid, 32));
     }
 
-  /* One key share for the preferred group; if that is a hybrid, add a
-     plain-curve share too so a server without post-quantum support does
-     not force a HelloRetryRequest.  */
+  /* One key share for the preferred group; if that is a post-quantum one
+     (hybrid or pure ML-KEM) and the application also listed a plain-curve
+     group, add a share for that too so a server without post-quantum
+     support does not force a HelloRetryRequest.  A list of pure groups
+     alone gets no plain-curve share: the client does not fall back to a
+     classical exchange it was not told it may use.  */
   first = t->groups[0];
-  if (t->dtls && is_hybrid (first))
+  if (t->dtls && is_pq (first))
     {
       /* A big first hello would need several datagrams, which a server
          answering statelessly (dtlscookie.h) cannot judge.  Offer one
-         small share; a server that wants the hybrid group asks for it in
-         its HelloRetryRequest, which the cookie exchange needs anyway.  */
+         small share; a server that wants the post-quantum group asks for it
+         in its HelloRetryRequest, which the cookie exchange needs anyway.  */
       for (i = 0; i < t->n_groups; i++)
-        if (!is_hybrid (t->groups[i])
+        if (!is_pq (t->groups[i])
             && (first == t->groups[0] || t->groups[i] == GQ_GROUP_X25519))
           first = t->groups[i];
     }
-  if (t->dtls && is_hybrid (first))
-    t->n_kx = 0;	/* Only hybrids: no share yet, let the server ask.  */
+  if (t->dtls && is_pq (first))
+    t->n_kx = 0;	/* Only post-quantum groups: no share yet, let the server ask.  */
   else
     {
       TRY (gen_kx (t, first, &t->kx[0]));
       t->n_kx = 1;
     }
-  if (is_hybrid (first) && !t->dtls)
+  if (is_pq (first) && !t->dtls)
     {
       want = 0;
       for (i = 0; i < t->n_groups; i++)
-        if (!is_hybrid (t->groups[i])
+        if (!is_pq (t->groups[i])
             && (want == 0 || t->groups[i] == GQ_GROUP_X25519))
           want = t->groups[i];
       if (want)
@@ -1144,6 +1201,7 @@ on_certificate_verify (gq_tls *t, gq_slice msg, gq_slice body)
     return gqi_fail (t, GQ_ALERT_DECRYPT_ERROR, GQ_ERR_CRYPTO);
   if (gqi_tr_update (t, msg) != GQ_OK)
     return gqi_fail (t, GQ_ALERT_INTERNAL_ERROR, GQ_ERR_CRYPTO);
+  t->info.sig_scheme = scheme;
   t->st = ST_WAIT_FIN;
   return GQ_OK;
 }
@@ -1190,7 +1248,7 @@ send_client_auth (gq_tls *t)
   for (i = 0; have && i < t->cfg.n_client_chain; i++)
     total += t->cfg.client_chain[i].len + 8;
 
-  cap = total + 1024;
+  cap = total + 1024 + GQ_SIGNATURE_MAX;	/* The CertificateVerify too.  */
   heap = malloc (cap);
   if (heap == NULL)
     return gqi_fail (t, GQ_ALERT_INTERNAL_ERROR, GQ_ERR_NOMEM);
@@ -1217,6 +1275,8 @@ send_client_auth (gq_tls *t)
               gq_wbuf_init (&w, heap, cap);
               gq_build_certificate_verify (&w, (uint16_t) scheme, s);
               r = gqi_send_hs (t, &w);
+              if (r == GQ_OK)
+                t->info.client_sig_scheme = (uint16_t) scheme;
             }
         }
     }

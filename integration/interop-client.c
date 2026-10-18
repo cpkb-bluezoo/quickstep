@@ -3,16 +3,16 @@
    This file is part of quickstep.
 
    quickstep is free software: you can redistribute it and/or modify it
-   under the terms of the GNU Lesser General Public License as published
+   under the terms of the GNU General Public License as published
    by the Free Software Foundation, either version 3 of the License, or
    (at your option) any later version.
 
    quickstep is distributed in the hope that it will be useful, but
    WITHOUT ANY WARRANTY; without even the implied warranty of
    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
-   Lesser General Public License for more details.
+   General Public License for more details.
 
-   You should have received a copy of the GNU Lesser General Public
+   You should have received a copy of the GNU General Public
    License along with this program.  If not, see
    <https://www.gnu.org/licenses/>.  */
 
@@ -24,7 +24,7 @@
    Usage: interop-client HOST PORT [options]
 
    Prints machine-readable lines (connected, tickets, received, result)
-   that tests/interop.sh checks.  Exit status: 0 success, 1 usage or I/O
+   that integration/interop.sh checks.  Exit status: 0 success, 1 usage or I/O
    error, 2 TLS failure.  */
 
 #ifdef HAVE_CONFIG_H
@@ -162,6 +162,9 @@ group_code (const char *n)
   if (!strcmp (n, "x25519mlkem768")) return GQ_GROUP_X25519_MLKEM768;
   if (!strcmp (n, "p256mlkem768")) return GQ_GROUP_SECP256R1_MLKEM768;
   if (!strcmp (n, "p384mlkem1024")) return GQ_GROUP_SECP384R1_MLKEM1024;
+  if (!strcmp (n, "mlkem512")) return GQ_GROUP_MLKEM512;
+  if (!strcmp (n, "mlkem768")) return GQ_GROUP_MLKEM768;
+  if (!strcmp (n, "mlkem1024")) return GQ_GROUP_MLKEM1024;
   return 0;
 }
 
@@ -225,7 +228,9 @@ alarm_handler (int sig)
   (void) sig;
   static const char m[] = "result=fail reason=timeout\n";
 
-  (void) write (1, m, sizeof m - 1);
+  ssize_t w = write (1, m, sizeof m - 1);
+
+  (void) w;			/* If it failed, the exit status is the report.  */
   _exit (1);
 }
 
@@ -302,11 +307,13 @@ run_once (struct opts *o_, const gq_tls_config *cfg, const gq_tls_session *resum
         {
           sent_request = 1;
           printf ("connected suite=0x%04x group=0x%04x hrr=%d alpn=%.*s "
-                  "client_auth_requested=%d client_auth_sent=%d resumed=%d\n",
+                  "client_auth_requested=%d client_auth_sent=%d resumed=%d "
+                  "sig=0x%04x client_sig=0x%04x\n",
                   st.info.cipher_suite, st.info.group, st.info.hello_retry,
                   (int) st.info.alpn_len, (const char *) st.info.alpn,
                   st.info.client_auth_requested, st.info.client_auth_sent,
-                  st.info.resumed);
+                  st.info.resumed, st.info.sig_scheme,
+                  st.info.client_sig_scheme);
           if (o.key_update && gq_tlsauto_key_update (c.u, 1) != GQ_OK)
             break;
           if (o.lines > 0)
@@ -482,7 +489,7 @@ main (int argc, char **argv)
     }
   cfg.alpn = alpn;
   cfg.n_alpn = o.n_alpn;
-  if (o.n_groups && !o.tls12)
+  if (o.n_groups)
     {
       cfg.groups = o.groups;
       cfg.n_groups = o.n_groups;

@@ -3,16 +3,16 @@
    This file is part of quickstep.
 
    quickstep is free software: you can redistribute it and/or modify it
-   under the terms of the GNU Lesser General Public License as published
+   under the terms of the GNU General Public License as published
    by the Free Software Foundation, either version 3 of the License, or
    (at your option) any later version.
 
    quickstep is distributed in the hope that it will be useful, but
    WITHOUT ANY WARRANTY; without even the implied warranty of
    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
-   Lesser General Public License for more details.
+   General Public License for more details.
 
-   You should have received a copy of the GNU Lesser General Public
+   You should have received a copy of the GNU General Public
    License along with this program.  If not, see
    <https://www.gnu.org/licenses/>.  */
 
@@ -24,6 +24,91 @@
 #include <string.h>
 
 #include "conn_int.h"
+
+
+/* ---- Logging ---- */
+
+static const char *
+long_type_name (enum gq_packet_type t)
+{
+  switch (t)
+    {
+    case GQ_PKT_INITIAL: return "initial";
+    case GQ_PKT_ZERO_RTT: return "0RTT";
+    case GQ_PKT_HANDSHAKE: return "handshake";
+    case GQ_PKT_RETRY: return "retry";
+    case GQ_PKT_VERSION_NEGOTIATION: return "version_negotiation";
+    default: return "unknown";
+    }
+}
+
+/* What of a long header is known before it is opened.  */
+static void
+long_hdr (qlog_hdr *q, const gq_long_header *h)
+{
+  memset (q, 0, sizeof *q);
+  q->type = long_type_name (h->type);
+  q->have_version = 1;
+  q->version = h->version;
+  q->have_dcid = q->have_scid = 1;
+  q->dcid = h->dcid.data;
+  q->dcid_len = h->dcid.len;
+  q->scid = h->scid.data;
+  q->scid_len = h->scid.len;
+  if (h->type == GQ_PKT_INITIAL || h->type == GQ_PKT_ZERO_RTT
+      || h->type == GQ_PKT_HANDSHAKE)
+    {
+      q->have_length = 1;
+      q->length = h->length;
+    }
+  if ((h->type == GQ_PKT_INITIAL && h->token.len) || h->type == GQ_PKT_RETRY)
+    {
+      q->have_token = 1;
+      q->token = h->token.data;
+      q->token_len = h->token.len;
+    }
+}
+
+static void
+drop_long (gq_conn *c, const gq_long_header *h, const char *trigger)
+{
+  qlog_hdr q;
+
+  if (!QLOG_ON (c, QE_PACKET_DROPPED))
+    return;
+  long_hdr (&q, h);
+  ql_packet_dropped (c, &q, h->packet_len, trigger);
+}
+
+static void
+drop_short (gq_conn *c, size_t rem, const char *trigger)
+{
+  qlog_hdr q;
+
+  if (!QLOG_ON (c, QE_PACKET_DROPPED))
+    return;
+  memset (&q, 0, sizeof q);
+  q.type = "1RTT";
+  ql_packet_dropped (c, &q, rem, trigger);
+}
+
+/* A long-header packet that was opened: PN, its length of PN_LEN bytes,
+   and a payload of PLEN bytes at POFF.  */
+static void
+log_long (gq_conn *c, const gq_long_header *h, const uint8_t *pkt,
+          uint64_t pn, size_t poff, size_t plen)
+{
+  qlog_hdr q;
+
+  if (!QLOG_ON (c, QE_PACKET_RECEIVED))
+    return;
+  long_hdr (&q, h);
+  q.have_pn = 1;
+  q.pn = pn;
+  q.pn_len = (unsigned) (poff - h->pn_offset);
+  ql_packet_received (c, &q, h->packet_len, pkt + poff, plen,
+                      c->rx_known ? c->cur_path : 0, NULL, 0, NULL);
+}
 
 /* ---- Keys ---- */
 
@@ -57,11 +142,13 @@ conn_install_keys (gq_conn *c, const gq_tls_secret *s)
         {
           c->early_wk = k;
           c->have_early_wk = 1;
+          ql_key_updated (c, GQ_LEVEL_EARLY, GQ_DIR_WRITE, "tls");
         }
       else if (s->dir == GQ_DIR_READ && c->role == GQ_ROLE_SERVER)
         {
           c->early_rk = k;
           c->have_early_rk = 1;
+          ql_key_updated (c, GQ_LEVEL_EARLY, GQ_DIR_READ, "tls");
         }
       return;
     }
@@ -73,6 +160,7 @@ conn_install_keys (gq_conn *c, const gq_tls_secret *s)
       conn_fail (c, GQ_QERR_INTERNAL, "key derivation failed");
       return;
     }
+  ql_key_updated (c, s->level, s->dir, "tls");
   if (s->dir == GQ_DIR_READ)
     {
       c->sp[sp].rk = k;
@@ -90,17 +178,24 @@ conn_install_keys (gq_conn *c, const gq_tls_secret *s)
       c->sp[sp].have_wk = 1;
       if (sp == SP_APP)
         {
+          if (c->have_early_wk)
+            ql_key_discarded (c, GQ_LEVEL_EARLY, GQ_DIR_WRITE, 0, 0, "tls");
+          if (c->role == GQ_ROLE_SERVER && !c->handshake_complete)
+            ql_state (c, "early_write", 1);
           c->have_early_wk = 0;
           gq_packet_keys_wipe (&c->early_wk);
           memcpy (c->wsec, s->secret, s->len);
           c->wsec_len = s->len;
+          /* Packets sent early (0-RTT) were not under these keys.  */
+          c->w_first_pn = c->sp[SP_APP].next_pn;
         }
     }
 }
 
-/* Replace our sending keys with the next generation.  */
+/* Replace our sending keys with the next generation.  REMOTE: the peer
+   updated first and this follows.  */
 static int
-write_key_update (gq_conn *c)
+write_key_update (gq_conn *c, int remote)
 {
   space *s = &c->sp[SP_APP];
   gq_packet_keys next;
@@ -116,6 +211,9 @@ write_key_update (gq_conn *c)
   c->w_phase_acked = 0;
   c->key_updates++;
   memset (next_secret, 0, sizeof next_secret);
+  c->ql.w_phase++;
+  ql_key_updated (c, GQ_LEVEL_APPLICATION, GQ_DIR_WRITE,
+                  remote ? "remote_update" : "local_update");
   return GQ_OK;
 }
 
@@ -127,7 +225,7 @@ gq_conn_update_keys (gq_conn *c, uint64_t now_us)
       || c->w_phase != c->r_phase)
     return GQ_ERR_INVAL;
   conn_wake (c);
-  return write_key_update (c);
+  return write_key_update (c, 0);
 }
 
 static void
@@ -137,14 +235,18 @@ rotate_read_keys (gq_conn *c, uint64_t pn)
 
   c->rk_prev = s->rk;
   c->have_rk_prev = 1;
+  /* Kept for reordered packets, but not for long (RFC 9001 section 6.5).  */
+  c->rk_prev_until = c->now + 3 * conn_pto_base (c, SP_APP);
   s->rk = c->rk_next;
   memcpy (c->rsec, c->rsec_next, c->rsec_len);
   c->r_phase ^= 1;
   c->r_first_pn = pn;
   derive_next_read (c);
+  c->ql.r_phase++;
+  ql_key_updated (c, GQ_LEVEL_APPLICATION, GQ_DIR_READ, "remote_update");
   /* The peer started an update: follow it with our own keys.  */
   if (c->w_phase != c->r_phase)
-    write_key_update (c);
+    write_key_update (c, 1);
 }
 
 /* ---- Frame handling ---- */
@@ -231,6 +333,7 @@ cid_store (gq_conn *c, const gq_frame *f)
   slot->cid.len = NC->cid_len;
   memcpy (slot->cid.data, NC->cid, NC->cid_len);
   memcpy (slot->token, NC->reset_token, GQ_RESET_TOKEN_LEN);
+  slot->has_token = 1;
   conn_peer_token (c, slot->token);
   if (NC->retire_prior_to > c->peer_retire_prior)
     c->peer_retire_prior = NC->retire_prior_to;
@@ -262,6 +365,7 @@ cid_store (gq_conn *c, const gq_frame *f)
             }
         break;
       }
+  conn_path_cids_retired (c);
 #undef NC
   return 0;
 }
@@ -409,6 +513,8 @@ on_frame (void *user, const gq_frame *f)
           return 1;
         }
       c->datagrams_received++;
+      ql_datagram_moved (c, "transport", "application",
+                         f->u.datagram.data.len);
       if (c->ev.datagram)
         c->ev.datagram (c->ev.user, f->u.datagram.data.data,
                         f->u.datagram.data.len);
@@ -457,6 +563,13 @@ process_payload (gq_conn *c, int sp, const uint8_t *p, size_t n, int *ae,
 
 /* ---- Packet acceptance ---- */
 
+/* The index of ECN codepoint ECN in the counts: ECT(0), ECT(1), CE.  */
+static int
+ecn_slot (int ecn)
+{
+  return ecn == GQ_ECN_ECT0 ? 0 : ecn == GQ_ECN_ECT1 ? 1 : 2;
+}
+
 static void
 note_received (gq_conn *c, int sp, uint64_t pn, int ae, uint64_t now)
 {
@@ -475,11 +588,21 @@ note_received (gq_conn *c, int sp, uint64_t pn, int ae, uint64_t now)
   c->st.packets_received++;
   c->idle_send_reset = 0;
   conn_recompute_idle (c, now);
+  /* RFC 9000 section 13.4.1: count the codepoint of each packet processed,
+     per space, for the ACK frames.  Not-ECT has no count.  */
+  if (c->rx_ecn == GQ_ECN_ECT0 || c->rx_ecn == GQ_ECN_ECT1
+      || c->rx_ecn == GQ_ECN_CE)
+    {
+      s->ecn_in[ecn_slot (c->rx_ecn)]++;
+      c->ecn_in[ecn_slot (c->rx_ecn)]++;
+    }
   if (!ae)
     return;
   s->ack_pending = 1;
   s->ae_since_ack++;
-  if (sp != SP_APP || gap || s->ae_since_ack >= 2)
+  /* A packet marked CE is acknowledged at once, so the peer hears of the
+     congestion as soon as it can (section 13.2.1).  */
+  if (sp != SP_APP || gap || s->ae_since_ack >= 2 || c->rx_ecn == GQ_ECN_CE)
     s->ack_now = 1;
   else if (s->ack_deadline == 0)
     s->ack_deadline = now + 25000;
@@ -505,7 +628,8 @@ stateless_reset_check (gq_conn *c, const uint8_t *data, size_t len)
   if (len < GQ_STATELESS_RESET_MIN_LEN)
     return 0;
   for (i = 0; i < MAX_PCID; i++)
-    if (c->p[i].used && gq_stateless_reset_match (data, len, c->p[i].token))
+    if (c->p[i].used && c->p[i].has_token
+        && gq_stateless_reset_match (data, len, c->p[i].token))
       {
         gq_conn_close_info info;
 
@@ -515,6 +639,105 @@ stateless_reset_check (gq_conn *c, const uint8_t *data, size_t len)
         return 1;
       }
   return 0;
+}
+
+/* ---- Packets that came before their keys (RFC 9001 section 5.7) ---- */
+
+/* Keep the packet PKT (LEN bytes, of the datagram of DGRAM) of KIND, which
+   cannot be read yet, to be tried again when the keys come.  Q is what the
+   log is told of its header.  Returns 1 if it is held; 0 if packets are not
+   held at all, 2 if the limit has been reached: the caller drops it.  A
+   packet only gets here once its connection IDs are plausible.  */
+static int
+hold (gq_conn *c, uint64_t now, int kind, const uint8_t *pkt, size_t len,
+      size_t dgram, const qlog_hdr *q)
+{
+  held_pkt *h;
+
+  if (c->cfg.max_buffered_packets <= 0 || c->replaying)
+    return 0;
+  if (c->n_held >= (unsigned) c->cfg.max_buffered_packets)
+    return 2;
+  if (c->n_held == c->cap_held)
+    {
+      unsigned cap = c->cap_held ? c->cap_held * 2 : 4;
+      held_pkt *nv = realloc (c->held, cap * sizeof *nv);
+
+      if (nv == NULL)
+        return 2;
+      c->held = nv;
+      c->cap_held = cap;
+    }
+  h = &c->held[c->n_held];
+  memset (h, 0, sizeof *h);
+  h->d = malloc (len);
+  if (h->d == NULL)
+    return 2;
+  memcpy (h->d, pkt, len);
+  h->len = len;
+  h->dgram = dgram;
+  h->at = now;
+  h->dgram_id = c->ql.dgram_id;
+  h->kind = (uint8_t) kind;
+  h->ecn = c->rx_ecn;
+  if (c->rx_known)
+    {
+      h->from = c->rx;
+      h->has_from = 1;
+    }
+  c->n_held++;
+  c->packets_buffered++;
+  ql_packet_buffered (c, q, len);
+  return 1;
+}
+
+/* What to say of a held packet that is let go: the header is not read.  */
+static void
+drop_held (gq_conn *c, const held_pkt *h, const char *trigger)
+{
+  qlog_hdr q;
+
+  if (!QLOG_ON (c, QE_PACKET_DROPPED))
+    return;
+  memset (&q, 0, sizeof q);
+  q.type = h->kind == HELD_APP ? "1RTT" : h->kind == HELD_EARLY ? "0RTT"
+                                                               : "handshake";
+  c->ql.dgram_id = h->dgram_id;
+  ql_packet_dropped (c, &q, h->len, trigger);
+}
+
+/* The keys for packets of KIND will not come (0: all kinds): let them go.  */
+void
+conn_held_drop (gq_conn *c, int kind)
+{
+  unsigned i = 0;
+
+  while (i < c->n_held)
+    {
+      held_pkt *h = &c->held[i];
+
+      if (kind && h->kind != kind)
+        {
+          i++;
+          continue;
+        }
+      drop_held (c, h, "key_unavailable");
+      free (h->d);
+      memmove (h, h + 1, (c->n_held - i - 1) * sizeof *h);
+      c->n_held--;
+    }
+}
+
+void
+conn_held_free (gq_conn *c)
+{
+  unsigned i;
+
+  for (i = 0; i < c->n_held; i++)
+    free (c->held[i].d);
+  free (c->held);
+  c->held = NULL;
+  c->n_held = c->cap_held = 0;
 }
 
 /* Client: a Retry packet (RFC 9000 section 17.2.5).  Restart the Initial
@@ -606,12 +829,17 @@ recv_early (gq_conn *c, uint64_t now, uint8_t *pkt, const gq_long_header *h)
 
   if (c->role != GQ_ROLE_SERVER || !c->have_early_rk || c->switched
       || h->version != c->version || s->discarded)
-    return 0;
+    {
+      drop_long (c, h, c->have_early_rk ? "rejected" : "key_unavailable");
+      return 0;
+    }
   if (c->handshake_complete && now > c->early_rk_deadline)
     {
       /* The window for stragglers has passed.  */
+      ql_key_discarded (c, GQ_LEVEL_EARLY, GQ_DIR_READ, 0, 0, NULL);
       c->have_early_rk = 0;
       gq_packet_keys_wipe (&c->early_rk);
+      drop_long (c, h, "key_unavailable");
       return 0;
     }
   /* Until the client hears from us it addresses us by the ID it invented.  */
@@ -620,24 +848,52 @@ recv_early (gq_conn *c, uint64_t now, uint8_t *pkt, const gq_long_header *h)
             && memcmp (h->dcid.data, c->initial_dcid.data, h->dcid.len) == 0))
       || h->scid.len != c->dcid.len
       || memcmp (h->scid.data, c->dcid.data, h->scid.len))
-    return 0;
+    {
+      drop_long (c, h, "connection_unknown");
+      return 0;
+    }
   r = gq_packet_open (&c->early_rk, s->have_recv, s->largest_recv, pkt,
                       h->packet_len, h->pn_offset, &pn, &poff, &plen);
   if (r == GQ_ERR_ENCODING)
     {
+      drop_long (c, h, "invalid");
       conn_fail (c, GQ_QERR_PROTOCOL_VIOLATION, "reserved bits set");
       return 1;
     }
   if (r != GQ_OK)
-    return 0;
+    {
+      drop_long (c, h, "decryption_failure");
+      return 0;
+    }
   if (pn < s->recv_floor || gq_ranges_contains (&s->recv, pn))
-    return 1;
+    {
+      drop_long (c, h, "duplicate");
+      return 1;
+    }
+  ql_rx_cid (c, h->dcid.data, h->dcid.len);
+  log_long (c, h, pkt, pn, poff, plen);
   c->rx_early = 1;
   r = process_payload (c, SP_APP, pkt + poff, plen, &ae, &nonprobing);
   c->rx_early = 0;
   if (r != 0)
     return 1;
   note_received (c, SP_APP, pn, ae, now);
+  return 1;
+}
+
+/* RFC 9001 section 6.6: packets that fail authentication are counted for the
+   whole connection; past the integrity limit of the AEAD the connection is
+   closed.  Returns 1 if it was.  */
+static int
+count_failed (gq_conn *c)
+{
+  const space *s = &c->sp[SP_APP];
+  uint64_t limit = s->have_rk && s->rk.aead == GQ_AEAD_CHACHA20_POLY1305
+    ? (uint64_t) 1 << 36 : (uint64_t) 1 << 52;
+
+  if (++c->aead_failed < limit)
+    return 0;
+  conn_fail (c, GQ_QERR_AEAD_LIMIT, "AEAD integrity limit reached");
   return 1;
 }
 
@@ -650,7 +906,7 @@ recv_long (gq_conn *c, uint64_t now, uint8_t *pkt, size_t rem, size_t dgram,
 {
   gq_long_header h;
   space *s;
-  int sp, r, ae, adopt = 0;
+  int sp, r, ae, adopt = 0, future = 0;
   uint64_t pn;
   size_t poff, plen;
   gq_packet_keys ck, sk;
@@ -659,10 +915,46 @@ recv_long (gq_conn *c, uint64_t now, uint8_t *pkt, size_t rem, size_t dgram,
   *used = 0;
   r = gq_long_header_parse (pkt, rem, &h);
   if (r != GQ_OK)
-    return 0;
+    {
+      if (QLOG_ON (c, QE_PACKET_DROPPED))
+        {
+          qlog_hdr q;
+
+          memset (&q, 0, sizeof q);
+          q.type = "unknown";
+          if (r == GQ_ERR_UNSUPPORTED)
+            {
+              long_hdr (&q, &h);
+              q.type = "unknown";
+            }
+          ql_packet_dropped (c, &q, rem,
+                             r == GQ_ERR_UNSUPPORTED ? "unsupported"
+                                                     : "invalid");
+        }
+      return 0;
+    }
   *used = h.packet_len;
   if (h.type == GQ_PKT_VERSION_NEGOTIATION)
-    return recv_vn (c, &h);
+    {
+      int ok = recv_vn (c, &h);
+
+      if (!ok)
+        drop_long (c, &h, "invalid");
+      else if (QLOG_ON (c, QE_PACKET_RECEIVED))
+        {
+          uint32_t vn[32];
+          size_t i, n = gq_vn_count (&h);
+          qlog_hdr q;
+
+          if (n > 32)
+            n = 32;
+          for (i = 0; i < n; i++)
+            vn[i] = gq_vn_get (&h, i);
+          long_hdr (&q, &h);
+          ql_packet_received (c, &q, h.packet_len, NULL, 0, 0, vn, n, NULL);
+        }
+      return ok;
+    }
   if (c->role == GQ_ROLE_SERVER && !c->got_first_initial
       && h.version != c->version && h.type == GQ_PKT_INITIAL
       && gq_version_supported (h.version) && conn_version_listed (c, h.version))
@@ -673,13 +965,25 @@ recv_long (gq_conn *c, uint64_t now, uint8_t *pkt, size_t rem, size_t dgram,
          version negotiation: a server still hears the client's first
          version until the client has switched, and a client hears the
          server's new one once.  */
-      if (h.type != GQ_PKT_INITIAL)
-        return 0;
-      if (c->role == GQ_ROLE_SERVER)
+      if (h.type == GQ_PKT_HANDSHAKE && c->role == GQ_ROLE_CLIENT
+          && !c->switched && !c->sp[SP_HANDSHAKE].have_rk
+          && conn_version_listed (c, h.version)
+          && conn_version_compatible (c->version, h.version)
+          && gq_version_supported (h.version))
+        future = 1;	/* Ahead of the Initial that moves us to it.  */
+      else if (h.type != GQ_PKT_INITIAL)
+        {
+          drop_long (c, &h, "unsupported");
+          return 0;
+        }
+      else if (c->role == GQ_ROLE_SERVER)
         {
           if (!c->switched || h.version != c->orig_version
               || !c->have_orig_rk)
-            return 0;
+            {
+              drop_long (c, &h, "unsupported");
+              return 0;
+            }
           rk = &c->orig_rk;
         }
       else if (c->switched || c->sp[SP_HANDSHAKE].have_rk
@@ -689,7 +993,10 @@ recv_long (gq_conn *c, uint64_t now, uint8_t *pkt, size_t rem, size_t dgram,
                || gq_packet_keys_initial (h.version, c->initial_dcid.data,
                                           c->initial_dcid.len, &ck, &sk)
                   != GQ_OK)
-        return 0;
+        {
+          drop_long (c, &h, "unsupported");
+          return 0;
+        }
       else
         {
           rk = &sk;
@@ -697,50 +1004,134 @@ recv_long (gq_conn *c, uint64_t now, uint8_t *pkt, size_t rem, size_t dgram,
         }
     }
   if (h.type == GQ_PKT_RETRY)
-    return recv_retry (c, &h, pkt, h.packet_len);
+    {
+      int ok = recv_retry (c, &h, pkt, h.packet_len);
+
+      if (!ok)
+        drop_long (c, &h, "invalid");
+      else if (QLOG_ON (c, QE_PACKET_RECEIVED))
+        {
+          qlog_hdr q;
+
+          long_hdr (&q, &h);
+          ql_packet_received (c, &q, h.packet_len, NULL, 0, 0, NULL, 0, NULL);
+        }
+      return ok;
+    }
   if (h.type == GQ_PKT_ZERO_RTT)
-    return c->got_first_initial ? recv_early (c, now, pkt, &h) : 0;
+    {
+      if (c->role == GQ_ROLE_SERVER && !c->have_early_rk
+          && !c->handshake_complete && !c->switched)
+        {
+          /* It came before the ClientHello that gives the keys for it, or
+             the Initial that has it (or the rest of it).  */
+          qlog_hdr q;
+          int k;
+
+          long_hdr (&q, &h);
+          k = hold (c, now, HELD_EARLY, pkt, h.packet_len, dgram, &q);
+          if (k != 1)
+            drop_long (c, &h, k ? "rejected" : "key_unavailable");
+          return k == 1;
+        }
+      return recv_early (c, now, pkt, &h);
+    }
   if (h.type != GQ_PKT_INITIAL && h.type != GQ_PKT_HANDSHAKE)
-    return 0;			/* 0-RTT.  */
+    {
+      drop_long (c, &h, "invalid");
+      return 0;
+    }
   sp = h.type == GQ_PKT_INITIAL ? SP_INITIAL : SP_HANDSHAKE;
   if (c->role == GQ_ROLE_SERVER && sp == SP_INITIAL && !c->got_first_initial)
     {
       if (dgram < GQ_MIN_INITIAL_DATAGRAM || h.dcid.len < 8)
-        return 0;
+        {
+          drop_long (c, &h, "invalid");
+          return 0;
+        }
       if (conn_server_start (c, h.dcid.data, h.dcid.len, h.scid.data,
                              h.scid.len) != GQ_OK)
         {
+          drop_long (c, &h, "internal_error");
           conn_fail (c, GQ_QERR_INTERNAL, "cannot start handshake");
           return 0;
         }
+      if (c->peer_addr_validated)
+        ql_peer_validated (c);
     }
   if (c->role == GQ_ROLE_SERVER && !c->got_first_initial)
-    return 0;
+    {
+      /* A Handshake packet ahead of the Initial that starts us.  */
+      qlog_hdr q;
+      int k = 0;
+
+      if (sp == SP_HANDSHAKE)
+        {
+          long_hdr (&q, &h);
+          k = hold (c, now, HELD_HANDSHAKE, pkt, h.packet_len, dgram, &q);
+        }
+      if (k != 1)
+        drop_long (c, &h, k == 2 ? "rejected" : sp == SP_HANDSHAKE
+                   ? "key_unavailable" : "invalid");
+      return k == 1;
+    }
   s = &c->sp[sp];
-  if (s->discarded || !s->have_rk)
-    return 0;
+  if (s->discarded)
+    {
+      drop_long (c, &h, "key_unavailable");
+      return 0;
+    }
   if (!is_our_cid (c, h.dcid.data, h.dcid.len)
       && !(c->role == GQ_ROLE_SERVER && sp == SP_INITIAL
            && h.dcid.len == c->initial_dcid.len
            && memcmp (h.dcid.data, c->initial_dcid.data, h.dcid.len) == 0))
-    return 0;
+    {
+      drop_long (c, &h, "connection_unknown");
+      return 0;
+    }
   if (c->dcid_set && (c->role == GQ_ROLE_SERVER || c->got_peer_packet)
       && (h.scid.len != c->dcid.len
           || memcmp (h.scid.data, c->dcid.data, h.scid.len)))
-    return 0;
+    {
+      drop_long (c, &h, "invalid");
+      return 0;
+    }
+  if (!s->have_rk || future)
+    {
+      /* The connection IDs are ours, so this is plausibly a packet for us
+         that is ahead of its keys.  */
+      qlog_hdr q;
+      int k = 0;
+
+      if (sp == SP_HANDSHAKE)
+        {
+          long_hdr (&q, &h);
+          k = hold (c, now, HELD_HANDSHAKE, pkt, h.packet_len, dgram, &q);
+        }
+      if (k != 1)
+        drop_long (c, &h, k == 2 ? "rejected" : "key_unavailable");
+      return k == 1;
+    }
   if (rk == NULL)
     rk = &s->rk;
   r = gq_packet_open (rk, s->have_recv, s->largest_recv, pkt, h.packet_len,
                       h.pn_offset, &pn, &poff, &plen);
   if (r == GQ_ERR_ENCODING)
     {
+      drop_long (c, &h, "invalid");
       conn_fail (c, GQ_QERR_PROTOCOL_VIOLATION, "reserved bits set");
       return 1;
     }
   if (r != GQ_OK)
-    return 0;
+    {
+      drop_long (c, &h, "decryption_failure");
+      return r == GQ_ERR_CRYPTO && count_failed (c);
+    }
   if (pn < s->recv_floor || gq_ranges_contains (&s->recv, pn))
-    return 1;			/* Duplicate.  */
+    {
+      drop_long (c, &h, "duplicate");
+      return 1;
+    }
   if (adopt)
     {
       /* The server moved us to another compatible version: everything
@@ -759,6 +1150,10 @@ recv_long (gq_conn *c, uint64_t now, uint8_t *pkt, size_t rem, size_t dgram,
       c->p[0].cid = c->dcid;
     }
   c->got_peer_packet = 1;
+  ql_rx_cid (c, h.dcid.data, h.dcid.len);
+  if (sp == SP_HANDSHAKE)
+    ql_handshake_started (c);
+  log_long (c, &h, pkt, pn, poff, plen);
   if (process_payload (c, sp, pkt + poff, plen, &ae, NULL) != 0)
     return 1;
   note_received (c, sp, pn, ae, now);
@@ -767,6 +1162,7 @@ recv_long (gq_conn *c, uint64_t now, uint8_t *pkt, size_t rem, size_t dgram,
       /* The client has proven it can receive at its address, and has
          moved on from Initial keys.  */
       c->peer_addr_validated = 1;
+      ql_peer_validated (c);
       conn_discard_space (c, SP_INITIAL);
     }
   return 1;
@@ -783,12 +1179,51 @@ recv_short (gq_conn *c, uint64_t now, uint8_t *pkt, size_t rem, size_t *used)
   int update = 0, ae, r, highest, nonprobing = 0;
 
   *used = rem;
-  if (!s->have_rk || s->discarded)
-    return 0;
+  if (s->discarded)
+    {
+      drop_short (c, rem, "key_unavailable");
+      return 0;
+    }
+  if (!s->have_rk)
+    {
+      /* Ahead of its keys, if it is for us.  */
+      qlog_hdr q;
+      int k = 0;
+
+      if (gq_short_header_parse (pkt, rem, c->cfg.cid_len, &h) != GQ_OK)
+        {
+          drop_short (c, rem, "invalid");
+          return 0;
+        }
+      if (!is_our_cid (c, h.dcid.data, h.dcid.len))
+        {
+          drop_short (c, rem, "connection_unknown");
+          return 0;
+        }
+      memset (&q, 0, sizeof q);
+      q.type = "1RTT";
+      k = hold (c, now, HELD_APP, pkt, rem, rem, &q);
+      if (k != 1)
+        drop_short (c, rem, k == 2 ? "rejected" : "key_unavailable");
+      return k == 1;
+    }
+  if (c->have_rk_prev && now >= c->rk_prev_until)
+    {
+      ql_key_discarded (c, GQ_LEVEL_APPLICATION, GQ_DIR_READ, 1,
+                        c->ql.r_phase - 1, NULL);
+      gq_packet_keys_wipe (&c->rk_prev);
+      c->have_rk_prev = 0;
+    }
   if (gq_short_header_parse (pkt, rem, c->cfg.cid_len, &h) != GQ_OK)
-    return 0;
+    {
+      drop_short (c, rem, "invalid");
+      return 0;
+    }
   if (!is_our_cid (c, h.dcid.data, h.dcid.len))
-    return 0;
+    {
+      drop_short (c, rem, "connection_unknown");
+      return 0;
+    }
   if (gq_hp_remove (&s->rk, pkt, rem, h.pn_offset, &pn_len) != GQ_OK)
     goto failed;
   for (i = 0; i < pn_len; i++)
@@ -813,27 +1248,139 @@ recv_short (gq_conn *c, uint64_t now, uint8_t *pkt, size_t rem, size_t *used)
                          &plen);
   if (r == GQ_ERR_ENCODING)
     {
+      drop_short (c, rem, "invalid");
       conn_fail (c, GQ_QERR_PROTOCOL_VIOLATION, "reserved bits set");
       return 1;
     }
   if (r != GQ_OK)
-    goto failed;
+    {
+      if (r == GQ_ERR_CRYPTO && count_failed (c))
+        return 1;
+      goto failed;
+    }
   if (pn < s->recv_floor || gq_ranges_contains (&s->recv, pn))
-    return 1;
+    {
+      drop_short (c, rem, "duplicate");
+      return 1;
+    }
   if (update)
     rotate_read_keys (c, pn);
   c->got_peer_packet = 1;
   if (c->role == GQ_ROLE_SERVER && conn_path_rx_initial (c))
-    c->peer_addr_validated = 1;
+    {
+      c->peer_addr_validated = 1;
+      ql_peer_validated (c);
+    }
   highest = !s->have_recv || pn > s->largest_recv;
+  ql_rx_cid (c, h.dcid.data, h.dcid.len);
+  if (QLOG_ON (c, QE_PACKET_RECEIVED))
+    {
+      qlog_hdr q;
+
+      memset (&q, 0, sizeof q);
+      q.type = "1RTT";
+      q.have_pn = 1;
+      q.pn = pn;
+      q.pn_len = (unsigned) pn_len;
+      q.have_key_phase = 1;
+      q.key_phase = (pkt[0] >> 2) & 1;
+      q.have_spin = 1;
+      q.spin = (pkt[0] >> 5) & 1;
+      q.have_dcid = 1;
+      q.dcid = h.dcid.data;
+      q.dcid_len = h.dcid.len;
+      ql_packet_received (c, &q, rem, pkt + poff, plen,
+                          c->rx_known ? c->cur_path : 0, NULL, 0, NULL);
+    }
   if (process_payload (c, SP_APP, pkt + poff, plen, &ae, &nonprobing) != 0)
     return 1;
   note_received (c, SP_APP, pn, ae, now);
+  conn_spin_received (c, (pkt[0] >> 5) & 1, highest);
   conn_path_after_packet (c, now, nonprobing, highest);
   return 1;
 failed:
-  stateless_reset_check (c, pkt, rem);
+  if (stateless_reset_check (c, pkt, rem))
+    {
+      if (QLOG_ON (c, QE_PACKET_RECEIVED))
+        {
+          qlog_hdr q;
+
+          memset (&q, 0, sizeof q);
+          q.type = "stateless_reset";
+          ql_packet_received (c, &q, rem, NULL, 0, 0, NULL, 0,
+                              pkt + rem - GQ_RESET_TOKEN_LEN);
+        }
+    }
+  else
+    drop_short (c, rem, "decryption_failure");
   return 0;
+}
+
+/* The keys that a datagram brought may be those that held packets were
+   waiting for: read them, in the order they came and as of the time they
+   came, as often as it takes (a Handshake packet can bring the 1-RTT keys).
+   They are not counted again towards the amplification limit, which counted
+   them when they arrived.  */
+void
+conn_replay_held (gq_conn *c)
+{
+  int progress;
+  unsigned i;
+
+  if (c->replaying || c->n_held == 0)
+    return;
+  c->replaying = 1;
+  do
+    {
+      progress = 0;
+      i = 0;
+      while (i < c->n_held && c->state < GQ_CONN_CLOSING)
+        {
+          held_pkt h = c->held[i];
+          int ready;
+          size_t used;
+
+          switch (h.kind)
+            {
+            case HELD_HANDSHAKE:
+              ready = c->sp[SP_HANDSHAKE].have_rk
+                      || c->sp[SP_HANDSHAKE].discarded;
+              break;
+            case HELD_EARLY:
+              ready = c->have_early_rk || c->handshake_complete
+                      || c->switched || c->state >= GQ_CONN_CLOSING;
+              break;
+            default:
+              ready = c->sp[SP_APP].have_rk || c->sp[SP_APP].discarded;
+              break;
+            }
+          if (!ready)
+            {
+              i++;
+              continue;
+            }
+          memmove (&c->held[i], &c->held[i + 1],
+                   (c->n_held - i - 1) * sizeof *c->held);
+          c->n_held--;
+          conn_path_rx_begin (c, h.has_from ? &h.from : NULL);
+          c->rx_ecn = h.ecn;
+          c->ql.dgram_id = h.dgram_id;
+          c->ql.rx_trigger = "keys_available";
+          if (h.kind == HELD_APP)
+            recv_short (c, h.at, h.d, h.len, &used);
+          else
+            recv_long (c, h.at, h.d, h.len, h.dgram, &used);
+          c->ql.rx_trigger = NULL;
+          c->rx_ecn = -1;
+          conn_path_rx_end (c);
+          free (h.d);
+          progress = 1;
+        }
+    }
+  while (progress && c->state < GQ_CONN_CLOSING);
+  c->replaying = 0;
+  if (c->state >= GQ_CONN_CLOSING)
+    conn_held_free (c);
 }
 
 int
@@ -842,6 +1389,7 @@ conn_receive_datagram (gq_conn *c, uint64_t now, uint8_t *data, size_t len)
   size_t off = 0;
   int any = 0;
 
+  ql_rx_datagram (c, len);
   if (c->state == GQ_CONN_CLOSING)
     {
       /* Answer with the close again, but not for every packet.  */
@@ -866,7 +1414,11 @@ conn_receive_datagram (gq_conn *c, uint64_t now, uint8_t *data, size_t len)
           c->st.bytes_received += len;
         }
       if (used == 0)
-        break;
+        {
+          if (off == 0)
+            ql_datagram_dropped (c, len);
+          break;
+        }
       off += used;
     }
   return GQ_OK;

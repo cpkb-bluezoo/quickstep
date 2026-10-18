@@ -3,27 +3,27 @@
    This file is part of quickstep.
 
    quickstep is free software: you can redistribute it and/or modify it
-   under the terms of the GNU Lesser General Public License as published
+   under the terms of the GNU General Public License as published
    by the Free Software Foundation, either version 3 of the License, or
    (at your option) any later version.
 
    quickstep is distributed in the hope that it will be useful, but
    WITHOUT ANY WARRANTY; without even the implied warranty of
    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
-   Lesser General Public License for more details.
+   General Public License for more details.
 
-   You should have received a copy of the GNU Lesser General Public
+   You should have received a copy of the GNU General Public
    License along with this program.  If not, see
    <https://www.gnu.org/licenses/>.  */
 
 /* A small DTLS 1.3 (or, with --dtls12, DTLS 1.2) client and server over
    real UDP sockets, built on gq_dtls or gq_dtls12, for testing quickstep against an independent implementation
-   (tests/wolf-dtls.c, wolfSSL).  A test tool, not part of the library.
+   (integration/wolf-dtls.c, wolfSSL).  A test tool, not part of the library.
 
    interop-dtls client HOST PORT --ca FILE [options]
    interop-dtls server PORT --cert FILE --key FILE [options]
 
-   Prints machine-readable lines that tests/interop-dtls.sh checks.  Exit
+   Prints machine-readable lines that integration/interop-dtls.sh checks.  Exit
    status: 0 success, 1 usage or I/O error, 2 DTLS failure.  */
 
 #ifdef HAVE_CONFIG_H
@@ -179,10 +179,12 @@ xconnected (void *u, const gq_tls_info *i)
   s->connected = 1;
   s->info = *i;
   printf ("connected suite=0x%04x group=0x%04x hrr=%d alpn=%.*s sni=%s "
-          "client_auth_requested=%d client_auth=%d resumed=%d\n",
+          "client_auth_requested=%d client_auth=%d resumed=%d "
+          "sig=0x%04x client_sig=0x%04x\n",
           i->cipher_suite, i->group, i->hello_retry, (int) i->alpn_len,
           (const char *) i->alpn, i->server_name, i->client_auth_requested,
-          i->client_auth_sent, i->resumed);
+          i->client_auth_sent, i->resumed, i->sig_scheme,
+          i->client_sig_scheme);
   fflush (stdout);
   return 0;
 }
@@ -216,6 +218,10 @@ group_code (const char *n)
   if (!strcmp (n, "p384")) return GQ_GROUP_SECP384R1;
   if (!strcmp (n, "x25519mlkem768")) return GQ_GROUP_X25519_MLKEM768;
   if (!strcmp (n, "p256mlkem768")) return GQ_GROUP_SECP256R1_MLKEM768;
+  if (!strcmp (n, "p384mlkem1024")) return GQ_GROUP_SECP384R1_MLKEM1024;
+  if (!strcmp (n, "mlkem512")) return GQ_GROUP_MLKEM512;
+  if (!strcmp (n, "mlkem768")) return GQ_GROUP_MLKEM768;
+  if (!strcmp (n, "mlkem1024")) return GQ_GROUP_MLKEM1024;
   return 0;
 }
 
@@ -240,7 +246,9 @@ alarm_handler (int sig)
   static const char m[] = "result=fail reason=timeout\n";
 
   (void) sig;
-  (void) write (1, m, sizeof m - 1);
+  ssize_t w = write (1, m, sizeof m - 1);
+
+  (void) w;			/* If it failed, the exit status is the report.  */
   _exit (1);
 }
 

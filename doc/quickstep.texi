@@ -52,6 +52,8 @@ Documentation License''.
 * Security policy::       What is negotiated, and what is absent.
 * Early data::            0-RTT and its anti-replay rules.
 * QUIC connections::      Connection and stream state.
+* Congestion control::    CUBIC, NewReno, HyStart++ and pacing.
+* qlog::                  Logging what a connection does.
 * Endpoint::              Many connections behind one socket.
 * Address validation::    Retry, tokens and the admission step.
 * Version negotiation::   Version Negotiation and RFC 9368.
@@ -67,15 +69,16 @@ Documentation License''.
 
 quickstep is an engine for QUIC (RFC 9000) and the TLS 1.3 handshake it
 depends on, and also for TLS 1.2 and 1.3 over TCP and DTLS 1.2 and 1.3
-over UDP.  It is released under the GNU Lesser General Public License,
+over UDP.  It is released under the GNU General Public License,
 version 3 or any later version.
 
 For QUIC it provides versions 1 and 2 with compatible version negotiation,
-streams and flow control, loss recovery with NewReno congestion control,
-address validation (Retry and tokens), 0-RTT, path validation and
-migration, DATAGRAM frames, and an endpoint layer that serves many
-connections from one socket.  Pacing, ECN and the server's
-preferred_address are not implemented.
+streams and flow control, loss recovery with CUBIC or NewReno congestion
+control and pacing, address validation (Retry and tokens), 0-RTT, path
+validation and migration, DATAGRAM frames, and an endpoint layer that
+serves many connections from one socket.  ECN is supported, for an
+application that passes the ECN field of datagrams to and from the library;
+the server's preferred address is offered and taken up.
 
 The library is the C member of a family: Gumdrop (Java) and Hopf (Rust)
 established the architecture, and this project ports it to C under the
@@ -140,7 +143,7 @@ because TLS needs extract and expand separately), HKDF-Expand-Label
 Each is checked against the vectors in its RFC (@file{tests/test-crypto.c}).
 No primitive is implemented in this tree.
 
-Findings from probing the installed libgcrypt 1.12.4:
+Findings from probing libgcrypt 1.12.4:
 
 @itemize @bullet
 @item
@@ -151,13 +154,37 @@ built from libgcrypt alone: classical ECDH plus ML-KEM, combined as the
 RFC specifies.
 
 @item
-ML-DSA has a reserved algorithm ID (@code{GCRY_PK_MLDSA}) but no
-implementation, and GnuTLS 3.8.13 declares ML-DSA-44, 65 and 87 but the
-installed build has no backend for them.  Neither library gives
-post-quantum signatures on the development machine.  The policy lists
-the ML-DSA schemes, the signature module reports
-@code{GQ_ERR_UNAVAILABLE} for them, and they become available when a
-backend provides them.  Post-quantum key exchange is unaffected.
+libgcrypt 1.12 added an ML-DSA (Dilithium) implementation
+(@code{GCRY_PK_MLDSA}, algorithm names @code{dilithium2}, @code{dilithium3}
+and @code{dilithium5}), and the library uses it for the signatures
+(@file{src/mldsa.c}).  It takes the seed and the encapsulation message as
+parameters, so the NIST vectors are checked byte for byte
+(@file{tests/test-mldsa.c}).  GnuTLS does ML-DSA (FIPS 204) only through
+leancrypto, so only a GnuTLS configured with @code{--with-leancrypto}
+(3.8.10 or later, which has the TLS handshake and all three private key
+encodings of RFC 9881) can: one built without declares ML-DSA-44, 65 and 87
+but can neither generate or import a key nor check a signature (the
+MacPorts 3.8.13 that was probed), and the distributions' older ones do not
+declare them at all.  What GnuTLS can do without a backend is parse a
+certificate with an ML-DSA key and validate it under a classical CA, which
+is enough for a TLS handshake; but it gives no access to the key, so the
+library reads the raw key out of the SubjectPublicKeyInfo itself, and
+reads the private key forms of RFC 9881 (PKCS#8: the seed, the expanded key,
+or both, which must agree) which GnuTLS cannot import.  libgcrypt's ML-DSA
+is preferred even where GnuTLS has a backend, so that every build behaves
+alike and what runs is what the vectors test; GnuTLS's is used if
+libgcrypt's cannot be.  A certificate chain with an ML-DSA signature in it
+is validated by GnuTLS (@file{src/trust.c}) and so needs its backend, and
+a chain with an ML-DSA key in it, under a classical CA, needs a GnuTLS that
+knows the key algorithm (3.8.9 and later do, backend or not): an older one,
+Ubuntu 24.04's 3.8.3, refuses it as a weak algorithm, and an application on
+such a system sets the @code{verify_peer} callback of the sink (or
+@code{gq_dtls_events}) to validate the chain itself.  One
+check is out of reach: the RFC's inconsistent expanded-only private keys
+(appendix C.4, the second and third) are accepted, since telling them from
+good ones takes the public key, which an expanded key does not carry and
+libgcrypt cannot derive from it.  Post-quantum key exchange does not depend
+on any of this.
 
 @item
 ECDH for X25519, secp256r1 and secp384r1 is done through libgcrypt's KEM
@@ -172,7 +199,7 @@ present.
 
 If a second library is ever required for post-quantum support it goes
 behind @file{crypto.h} as another backend, selected at configure time,
-and must be licence-compatible with the LGPL version 3 or later.
+and must be licence-compatible with the GPL version 3 or later.
 
 @node Trust
 @section Trust: X.509 behind an interface
@@ -197,8 +224,9 @@ be usable for the stated purpose (TLS server or client authentication).
 
 @file{kx.h} is the key exchange facade: @code{gq_kx_generate} (client),
 @code{gq_kx_respond} (server) and @code{gq_kx_complete} (client) for all
-six groups in the policy, with the hybrid concatenation orders of
-RFC 10024.  It uses libgcrypt only.
+nine groups in the policy (the classical ones, the hybrids with the
+concatenation orders of RFC 10024, and the pure ML-KEM groups).  It uses
+libgcrypt only.
 
 @file{sign.h} is the signature facade for CertificateVerify: load a PEM
 private key, take the public key from a peer's certificate, and sign and
@@ -274,20 +302,59 @@ is restricted by @code{-export-symbols-regex '^gq_'}.
 @node Testing
 @section Testing
 
-@command{make check} runs a unit test per module (RFC vectors where they
-exist), loopback tests that pair engines and connections over a
-simulated network with a virtual clock (loss, reordering, duplication,
-corruption, NAT rebinding), and interoperability scripts against
-independent implementations: @file{tests/interop.sh} (TLS against OpenSSL
-and GnuTLS), @file{tests/interop-dtls.sh} and @file{tests/interop-dtls12.sh}
-(DTLS against wolfSSL, OpenSSL and GnuTLS) and @file{tests/interop-quic.sh}
+@command{make check} runs the unit tests: a test per module (RFC vectors
+where they exist), and loopback tests that pair engines and connections
+over a simulated network with a virtual clock (loss, reordering,
+duplication, corruption, NAT rebinding).  They are deterministic and use
+no sockets, files, programs or wall clock, so they are fast.
+
+@command{make check-integration} runs the integration suite in
+@file{integration/}, which uses real I/O and other programs:
+interoperability scripts against
+independent implementations: @file{integration/interop.sh} (TLS against OpenSSL
+and GnuTLS), @file{integration/interop-dtls.sh} and @file{integration/interop-dtls12.sh}
+(DTLS against wolfSSL, OpenSSL and GnuTLS) and @file{integration/interop-quic.sh}
 (QUIC against quiche: handshakes, loss, Retry, Version Negotiation, key
 update, migration, DATAGRAM, 0-RTT and concurrent clients, both
-directions).  Scripts skip themselves (exit 77) when their peers are
+directions).  @file{integration/quic-interop-runner/} holds an endpoint for the
+@uref{https://github.com/quic-interop/quic-interop-runner, QUIC interop
+runner}, with the image and the GitHub Actions workflow that run it
+against other implementations; the integration suite runs it against
+itself over loopback.  Scripts skip themselves (exit 77) when their peers are
 missing; set @env{GQ_NO_INTEROP} to skip them, @env{GQ_INTEROP_FILTER} to
 run scenarios whose names contain a string, and @env{QUICHE_DIR} to name
 the directory holding @command{quiche-client} and @command{quiche-server}.
 The library is also run under AddressSanitizer and UndefinedBehaviorSanitizer.
+
+The interop scripts also test ML-DSA against OpenSSL 3.5 and later (TLS 1.3,
+both directions) and wolfSSL built with ML-DSA (DTLS 1.3): the three
+parameter sets, certificates under a classical CA and under an ML-DSA CA,
+client certificates, and private keys in each form of RFC 9881 (the seed,
+the expanded key, or both), with the signature algorithm forced on the OpenSSL
+side so that nothing can fall back to a classical one, and the scheme that
+signed the handshake checked on ours (@code{gq_tls_info.sig_scheme}).  The
+code points, the key encodings and the empty context of the signature agree
+with those peers.  A scenario that cannot run says so, and with
+@env{GQ_EXPECT_MLDSA} set that is a failure, as for the unit tests below.
+
+ML-DSA signatures, keys and certificates (@file{src/sign.c},
+@file{src/mldsa.c}), and handshakes over TLS 1.3 and QUIC with them, are
+tested everywhere, since libgcrypt does the signing; the certificates for
+the handshakes are put together by the tests (@file{tests/tst-mldsa-cert.h})
+under a classical CA, which GnuTLS validates whatever its backend.  What
+needs a GnuTLS built with the leancrypto backend, which most are not, is
+checking that its keys load and that it and the library agree on each
+other's signatures, and chains with an ML-DSA signature in them.  Where
+there is none, the tests that need it print a note and skip.  Set
+@env{GQ_EXPECT_MLDSA} to a non-empty value other than @samp{0} to say that
+the backend is expected, and the same tests fail instead, so that a build
+that quietly lost it does not look like a pass.  The CI workflow does this
+in its @samp{ML-DSA} job, which builds leancrypto, Nettle and GnuTLS from
+pinned sources in the @samp{gnutls-mldsa} stage of
+@file{integration/quic-interop-runner/Dockerfile} and runs the unit tests
+against them (the @samp{check-mldsa} target; run it locally with
+@command{docker build --target check-mldsa -f
+integration/quic-interop-runner/Dockerfile .}).
 
 @node Security policy
 @chapter Security policy
@@ -349,17 +416,27 @@ per version, or a test, wants; a pinned endpoint refuses the other version
 never negotiated: RFC 9001 requires TLS 1.3, so the QUIC engine refuses
 anything else and a combined hello is not offered with QUIC.
 
-Two consequences of the combined hello are worth knowing.  The
-@code{supported_groups} list is shared by both versions, so a 1.2 server
-may choose X25519 or secp384r1 for its ECDHE key; the 1.2 client engine
-accepts those two curves for the key exchange only when its ClientHello
-also offered 1.3 (a standalone 1.2 client stays on secp256r1, as
-@ref{TLS 1.2 hardening} says).  And over DTLS a stateless listener must
+Some consequences of the combined hello are worth knowing.  The
+@code{supported_groups} and @code{signature_algorithms} lists are shared by
+both versions, so a 1.2 server may choose secp384r1 for its ECDHE key; the
+1.2 client engine accepts that only when its ClientHello also offered 1.3
+(a standalone 1.2 client offers secp256r1 and x25519, as @ref{TLS 1.2
+hardening} says).  In every case the key exchange group has to be one the hello
+listed: a ServerKeyExchange naming another is refused
+(@code{illegal_parameter}).  A resuming client's hello, with its ticket
+of up to 2 KB, is kept whole for the hand-over however large it is, over
+TCP and, in fragments, over DTLS.  Over DTLS a stateless listener must
 decide from the first datagram: a ClientHello with a cookie in its
 @code{legacy_cookie} field answers a DTLS 1.2 HelloVerifyRequest, one with
 the @code{cookie} extension a DTLS 1.3 HelloRetryRequest, and a first
-ClientHello by its @code{supported_versions}.  Without a listener the
-first datagram must hold that extension.
+ClientHello by its @code{supported_versions}.  A listener that serves
+DTLS 1.3 cannot take a first ClientHello spread over several datagrams,
+which would need the state a cookie exchange avoids (the cookie holds the
+hash of the whole message); a DTLS 1.2 listener can, as its
+HelloVerifyRequest depends only on the first fragment.  Without a listener
+a server keeps the first datagrams of a fragmented ClientHello until
+@code{supported_versions} has arrived (or eight datagrams have), rather
+than guess DTLS 1.2.
 
 @node Cipher suites
 @section Cipher suites
@@ -396,10 +473,20 @@ association is one or the other; which one is negotiated at the start
 
 @itemize @bullet
 @item
-Key exchange is ECDHE on @code{secp256r1} only.  There is no static RSA
-key transport, no finite-field Diffie-Hellman, no other curve and no
-X25519 or hybrid group on this path.  A peer that does not list
-@code{secp256r1} is refused.
+Key exchange is ECDHE on @code{secp256r1} or @code{x25519} (RFC 8422).
+There is no static RSA key transport, no finite-field Diffie-Hellman, no
+other curve and no hybrid group on this path.  A client offers both in
+@code{supported_groups}, P-256 first; a server picks the first group of its
+own preference that the client offers, secp256r1 then x25519 unless
+the @code{groups} of the configuration say otherwise (the entries that are
+one of those two, in the order given; any other group is for TLS 1.3 only
+and is ignored, and a list with nothing left means the default).  A client
+that sends no @code{supported_groups} is given secp256r1, as RFC 8422
+section 5.1.1 allows the server to choose; one that offers none of the
+server's groups is refused (@code{handshake_failure}), unless it is
+resuming, which needs no key exchange.  A client refuses a group it did not
+offer.  The group used is in @code{gq_tls_info.group}, and is 0 for a resumed
+session.
 
 @item
 Suites are the six ECDHE plus AEAD suites of the policy.  ECDSA
@@ -408,10 +495,20 @@ certificates the @code{ECDHE_RSA} suites; the server only selects a suite
 that fits its key.
 
 @item
-Signatures: ECDSA and RSA PKCS#1 v1.5 with SHA-2 are produced; the
-engine never signs with RSA-PSS, but accepts it from a peer.  There is no SHA-1, no MD5, no Ed25519 and no ML-DSA on this
-path.  A ClientHello without @code{signature_algorithms} is refused rather
-than assumed to mean SHA-1.
+Signatures: ECDSA, Ed25519 (RFC 8422 section 5.1.3, under the
+@code{ECDHE_ECDSA} suites) and RSA PKCS#1 v1.5 with SHA-2 are produced; the
+engine never signs with RSA-PSS, but accepts it from a peer.  There is no
+SHA-1, no MD5 and no ML-DSA on this path.  A ClientHello without
+@code{signature_algorithms} is refused rather than assumed to mean SHA-1.
+
+@item
+Alerts: only @code{close_notify} and an alert of fatal level end a
+connection (RFC 5246 section 7.2.2); a warning such as
+@code{unrecognized_name}, @code{no_renegotiation} or @code{user_canceled}
+is ignored.  TLS 1.3 sends the severity in the alert's type: every alert
+but @code{close_notify} and @code{user_canceled} is an error whatever its
+level field says, and @code{user_canceled} is ignored (RFC 8446 section 6),
+over DTLS too.
 
 @item
 Extended master secret (RFC 7627) is mandatory.  A peer that does not
@@ -469,7 +566,8 @@ standalone 1.2 client refuses a ServerHello that carries the extension.
 
 DTLS 1.3 (RFC 9147) is the TLS 1.3 handshake engine in DTLS mode, so the
 suites, groups, signature schemes, resumption and client authentication
-are exactly those of TLS 1.3, including the hybrid post-quantum groups.
+are exactly those of TLS 1.3, including the hybrid and pure post-quantum
+groups.
 What is DTLS's own is in @file{dtlsrec.h}, @file{dtlshs.h},
 @file{dtls.h} and @file{dtlscookie.h}, and follows RFC 9147:
 
@@ -514,9 +612,12 @@ rotating secrets) also carries what the transcript needs, so a source
 that cannot receive at its address never gets an association, and the
 reply is always smaller than the request.  The client therefore sends a
 small first ClientHello (one classical key share, or none when only
-hybrid groups are configured) and puts the cookie first in the second;
-the server's retry then asks for its preferred group, so hybrid
-post-quantum groups are still used.
+post-quantum groups are configured) and puts the cookie first in the second;
+the server's retry then asks for its preferred group, so post-quantum
+groups are still used.  A hello with no key share at all is shorter than
+the retry that would answer it, which the listener never sends, so a
+client behind the listener lists a plain-curve group as well as the
+post-quantum ones.
 
 @item
 Not implemented: 0-RTT (early data), connection IDs and post-handshake
@@ -524,7 +625,7 @@ client authentication.  DTLS 1.2 is @ref{DTLS 1.2}.
 @end itemize
 
 Verified against wolfSSL 5.9 as an independent DTLS 1.3 peer in both
-directions (@file{tests/interop-dtls.sh}), including cookies, hybrid
+directions (@file{integration/interop-dtls.sh}), including cookies, hybrid
 groups, fragmentation, packet loss, KeyUpdate, resumption and client
 certificates.
 
@@ -533,8 +634,8 @@ certificates.
 @cindex DTLS 1.2
 
 DTLS 1.2 (RFC 6347) is the TLS 1.2 engine in DTLS mode, so it has exactly
-the profile of @ref{TLS 1.2 hardening}: ECDHE on @code{secp256r1} with
-AEAD suites, mandatory extended master secret and secure renegotiation
+the profile of @ref{TLS 1.2 hardening}: ECDHE on @code{secp256r1} or
+@code{x25519} with AEAD suites, mandatory extended master secret and secure renegotiation
 indication, RFC 5077 tickets, no compression, no renegotiation.  A peer
 built without RFC 5746 (wolfSSL without secure renegotiation, for
 example) is therefore refused.  What is DTLS's own is in
@@ -577,7 +678,7 @@ transcript excludes the first hello and the request.
 @end itemize
 
 Verified in both directions against OpenSSL 3, GnuTLS 3.8 and wolfSSL
-(@file{tests/interop-dtls12.sh}), including cookies, fragmentation and
+(@file{integration/interop-dtls12.sh}), including cookies, fragmentation and
 packet loss, resumption and client certificates.
 
 @node QUIC policy
@@ -604,19 +705,86 @@ and a path's amplification limit applies to every unvalidated address
 Hybrid post-quantum groups are preferred (@code{X25519MLKEM768},
 @code{SecP256r1MLKEM768}, @code{SecP384r1MLKEM1024}), then X25519,
 secp256r1 and secp384r1.  There is no secp521r1, no finite-field group
-and no legacy curve.
+and no legacy curve.  TLS 1.2 and DTLS 1.2 use secp256r1 and x25519 only
+(@ref{TLS 1.2 hardening}).
+
+The pure ML-KEM groups of draft-ietf-tls-mlkem (@code{MLKEM512},
+@code{MLKEM768}, @code{MLKEM1024}) are also supported, in TLS 1.3, DTLS 1.3
+and QUIC, for deployments that must not depend on a classical component
+(CNSA 2.0, for instance).  They are not in the default list, so the default
+stays hybrid first: a connection uses one only when the application puts it
+in the @code{groups} of its configuration, and the other end must offer it
+too.  A client that lists only pure groups sends one key share, the
+ML-KEM encapsulation key, and no classical share; if it lists a plain-curve
+group as well, it sends a share for that too, as it does for a hybrid
+group, so that a peer without post-quantum support does not force a
+HelloRetryRequest.  A server takes the groups in the order it is given, so
+an application that lists both hybrid and pure groups decides which it
+prefers; @code{gq_policy_supported_groups} returns every group the policy
+permits in its own order, which puts the hybrids first, then the pure
+groups (768, 1024, 512), then the classical ones.  A key share is the
+encapsulation key (800, 1184 or 1568 bytes) from the client and the
+ciphertext (768, 1088 or 1568 bytes) from the server, nothing else; a
+share of any other length is refused with @code{illegal_parameter}.
 
 @node Signatures and certificates
 @section Signatures and certificates
 
 ECDSA (P-256 and P-384), Ed25519, RSA-PSS (RSAE), and ML-DSA-44, 65 and 87
-in TLS 1.3 when a backend supports them.  There are no RSA PKCS#1 v1.5
-signatures in the TLS 1.3 handshake, no SHA-1 and no MD5.
+in TLS 1.3 (@ref{Key exchange and signatures}).  There are no RSA PKCS#1
+v1.5 signatures in the TLS 1.3 handshake, no SHA-1 and no MD5.
 
 Certificate chains signed with SHA-1 or MD5, or containing RSA keys under
 2048 bits, are rejected by the trust layer (GnuTLS verification profile
 @samp{MEDIUM}, 112-bit security).  Host names are checked against
 subjectAltName only (RFC 9525).
+
+@subsection The size of an ML-DSA handshake
+@cindex ML-DSA, handshake size
+
+ML-DSA public keys are 1312, 1952 and 2592 bytes (ML-DSA-44, 65, 87) and
+signatures 2420, 3309 and 4627.  A server's Certificate for a leaf and one
+intermediate, and its CertificateVerify, come to about 8, 11 and 15 KB, where
+a classical flight is under 1 KB.  The tests run handshakes of those sizes
+(@file{tests/test-conn.c}, @file{test-dtls.c}, @file{test-tlsconn.c}), with
+certificates padded to the sizes so that they do not depend on the ML-DSA of
+GnuTLS, and with real ML-DSA keys where GnuTLS can validate them; this is
+what they found.
+
+@itemize @bullet
+@item
+@strong{QUIC}: a server may send only three times what it has received
+until the client's address is validated (RFC 9000 section 8.1), and a
+client's first flight is one or two Initial datagrams of 1200 bytes, so
+3.6 to 7.2 KB of the server's flight can go at once and the rest waits for
+the client's reply.  A handshake whose flight is bigger takes @strong{2
+round trips} for the client to be connected (2.5 for the server), one more
+than the 1 (and 1.5) of a classical one or of a small ML-DSA flight; not
+more, up to 21 KB of flight, because once the address is validated the
+window (12000 bytes) takes the rest in one go.  The limit is kept: with the
+client's packets stopped after the first, the server sends no more than
+three times what it received, however long it retransmits.  With loss (up to
+15%), reordering and the loss of any one datagram of the start of the flight,
+the handshake still completes.  The ClientHello of the post-quantum groups
+(1.4 to 2 KB) is more than one Initial datagram, and is read from two
+Initial packets whichever is lost.
+
+@item
+@strong{DTLS 1.3}: there is no such limit, so the flight of 14 to 25
+datagrams goes out at once and the client is connected after 1 round trip
+(2 behind the stateless cookie of @file{dtlscookie.h}, as for a classical
+flight).  The flight is retransmitted as a whole, and the ACKs of RFC 9147
+section 7 and the timer cope with it under loss, reordering and duplication.
+
+@item
+@strong{TLS over TCP} and its record layer: the flight spans two or three
+records of 16 KiB, which are reassembled whole or fed a byte at a time.  A
+handshake message is limited to @code{max_message_len} bytes (65536 by
+default), which is a limit on the body of a message, exactly: the
+biggest Certificate message of a chain of ML-DSA-87 certificates is 22 KB,
+far inside it, and a peer that sends one a byte over is refused with
+@code{illegal_parameter}.
+@end itemize
 
 @node Server behaviour
 @section Server behaviour
@@ -803,6 +971,26 @@ of RFC 9000 section 3.  Both use @file{ranges.h}, a bounded sorted set of
 half-open ranges, so a peer cannot make their bookkeeping grow without
 limit.
 
+@heading Packets that come before their keys
+Datagrams can be reordered, so a Handshake or 1-RTT packet can arrive before
+the handshake data that gives the keys to read it (the server's flight
+arriving with its Initial last, the client's 1-RTT packet ahead of its
+Finished), and a 0-RTT packet before the ClientHello.  RFC 9001 section 5.7
+lets an endpoint drop them, which costs the peer a retransmission.  Instead
+a connection holds up to @code{gq_conn_config.max_buffered_packets} (16 by
+default; negative for none) of them, if their connection IDs, and for a
+Handshake packet the version, are ones the connection could have, and reads
+them, in the order they came and as of the time they came, when the keys
+arrive.  Past the limit a packet is dropped (qlog @code{rejected}); what is
+still unreadable when its keys are discarded, or the connection ends, is
+freed.  A held packet counts towards the amplification limit when it arrives,
+and not again.  Each can take a datagram's worth of memory.  An endpoint
+holds, up to eight datagrams for a second, 0-RTT packets for a connection that
+does not exist yet, and gives them to it when the client's Initial makes it.
+qlog has @code{packet_buffered} (trigger @code{keys_unavailable}) when a
+packet is held and @code{keys_available} on its @code{packet_received}
+later; @code{gq_conn_stats} counts @code{packets_buffered}.
+
 @heading What a connection does
 The TLS 1.3 engine runs in QUIC mode; its output is queued as CRYPTO data
 per packet number space and its secrets become packet keys.  Received
@@ -810,8 +998,8 @@ packets are protected and deprotected in place; coalesced packets are
 handled; duplicates are dropped by packet number.  ACKs are sent at once
 for the handshake spaces and after two packets or 25 ms otherwise (at
 once on a gap).  Loss detection follows RFC 9002 (packet and time
-thresholds, probe timeouts with back-off) and the NewReno controller
-of RFC 9002 section 7 limits what is in flight; what a lost packet carried is
+thresholds, probe timeouts with back-off) and a congestion controller
+limits what is in flight (@ref{Congestion control}); what a lost packet carried is
 put back on the queues frame by frame.  A server obeys the
 anti-amplification limit and pads datagrams that carry ack-eliciting
 Initial packets to 1200 bytes; a client pads all its Initial datagrams.
@@ -829,9 +1017,206 @@ event delivers received ones, and @code{datagram_acked} and
 @code{datagram_lost} report the fate of each sent one by id.
 
 @heading Limits of this step
-Pacing and ECN are not implemented yet.  The receiving side treats a few limits as
-fixed: 64 tracked packet number ranges per space and 8 connection IDs
+The receiving side treats a few limits as fixed: 64 tracked packet number ranges per space and 8 connection IDs
 in each direction.
+
+@node Congestion control
+@chapter Congestion control
+
+@cindex congestion control
+@cindex pacing
+@cindex CUBIC
+@cindex NewReno
+@cindex HyStart++
+What a connection may have in flight is limited by a congestion window
+(@file{src/cc.c}, apart from the connection and testable on its own).
+@code{gq_conn_config.congestion_control} chooses the controller:
+@code{GQ_CC_CUBIC} (the default; RFC 9438) or @code{GQ_CC_NEWRENO} (RFC 9002
+section 7).  Both start from the initial window of RFC 9002 section 7.2
+(ten datagrams) and share slow start, recovery periods and persistent
+congestion; they differ in how far the window falls on loss (0.7 for CUBIC,
+0.5 for NewReno) and how it grows afterwards.  CUBIC follows
+@math{C (t - K)^3 + W_max} from the reduced window through a plateau at the
+window where the loss happened and on beyond it, grows like Reno while that
+would be faster (a small window on a short path), and lowers @math{W_max}
+further when a loss comes before the last maximum was regained (fast
+convergence).
+
+@heading Slow start
+Slow start runs HyStart++ (RFC 9406) for both controllers, so that a path
+with a deep queue is not overrun every time.  Each round trip's minimum
+round trip time is compared with the previous round's; a rise of an eighth
+(bounded to between 4 and 16 ms), seen in at least eight samples, slows the
+growth to a quarter, and five such rounds end slow start without waiting
+for a loss.  A round trip time that falls back returns to normal slow start.
+
+@heading Pacing
+Bulk stream data is paced (RFC 9002 section 7.7): a token bucket spreads the
+window over the round trip at 1.25 windows per round trip, or 2 in slow
+start, rather than putting it on the wire back to back.  From idle the
+initial window may leave at once.  With data in flight, credit is held to one
+datagram plus a millisecond's worth at the current rate: enough for any rate
+with a millisecond timer, while at the rates a contended bottleneck allows it
+releases datagrams one at a time instead of the pairs an acknowledgement
+would otherwise free together, which lose a packet at a nearly full queue
+where a single one gets through.  Nothing is paced until the first round
+trip sample exists.  Acknowledgements, probes, handshake data, path
+validation, DATAGRAM frames and close are not paced.
+
+When the pacer holds stream data back, @code{gq_conn_timeout} returns the
+time it will have credit, so a caller that sends when its timer fires needs
+nothing more.  Credit accrues from the time of the check, not the time it
+was due: a late timer makes the next release larger and never lowers the
+average rate.
+
+@heading When the window grows
+The window grows only while it is in use (RFC 9002 section 7.8): when the
+last attempt to send ended because the window or the pacer would not let
+more out, not for lack of data or because of the peer's flow control.  On a
+change of path the window, recovery state and pacer start again.
+@code{gq_conn_get_stats} reports @code{cwnd}, @code{ssthresh},
+@code{congestion_events} and @code{pacing_rate_bps}.
+
+@heading ECN
+The library does not touch sockets, so ECN (RFC 9000 section 13.4, RFC 9002
+section 7.1) needs the application: it gives each datagram's ECN field (a
+@code{gq_ecn}, from @code{IP_TOS} or the ancillary data of the socket) to
+@code{gq_conn_recv_ecn}, or @code{gq_endpoint_recv_ecn}, and sets the field
+that @code{gq_conn_send_ecn}, or @code{gq_endpoint_send_ecn}, returns on the
+datagram it sends.  The plain calls do neither, and a connection that
+only has them never marks anything.
+
+Received packets are counted by codepoint in each packet number space and
+the ACK frames say so (type 0x03); a packet marked CE is acknowledged at
+once.  For sending, only 1-RTT packets on the current path are marked
+(ECT(0)), never the handshake, so a path that drops the marks cannot hurt it.
+The first ten are the test: after that none are marked until an ACK frame
+shows the peer received a marked packet and counted it, with counts that
+add up.  It fails, and marking ends, if the counts are missing, fall, add
+up to less than the marked packets newly acknowledged, include ECT(1), or
+come to more than were sent, or if all of the test packets are lost.  A new
+path starts the test again.  Once it has passed, an increase in the CE
+count is a congestion event like a loss, with the window reduced once for
+the round trip (never persistent congestion).  @code{gq_conn_get_stats}
+reports @code{ecn_state}, @code{ecn_marked_sent} and the counts received,
+and qlog has @code{ecn_state_updated} and the codepoint of each datagram.
+
+@heading Path MTU discovery
+Datagrams start at 1200 bytes, which every path carries (RFC 9000 section
+14), and grow (RFC 9000 section 14.3, RFC 8899).  Once the handshake is
+confirmed a probe is sent: a PING and padding in a datagram of the size to
+try, alone, so that it is acknowledged if the path takes the size and lost if
+not.  @code{gq_conn_config.max_udp_payload} is the ceiling, 1452 by default
+(within 1200 and 2048), and the peer's @code{max_udp_payload_size} bounds it
+too.  The first probe is at the ceiling, which most paths take.  After three
+lost probes of a size it is given up, the search halves what is left, and it
+ends when the sizes still in question are 16 bytes apart.  Probes are sent
+only when the congestion window and the buffer given to @code{gq_conn_send}
+(of at least @code{max_udp_payload} bytes) hold them, and not while the
+amplification limit applies.
+
+A probe that is lost is not congestion (RFC 9000 section 14.4): it is not
+counted as a lost packet, causes no congestion event, does not count towards
+persistent congestion and is not marked for ECN.  The size is the path's own.
+On a change of path it starts from 1200 and the search is made again; a path
+the connection returns to has the size it had.  Three timeouts in a row while
+datagrams are larger than 1200 bytes (a path that no longer takes the size,
+a ``black hole'') take the size back to 1200 and the search runs below the
+old size; and a search that ended below the ceiling is made again after 600
+seconds, as the path may have improved.  The congestion controller and the
+pacer count in the size in use, so the minimum window and the growth per
+round trip follow it.  @code{gq_conn_get_stats} reports
+@code{max_datagram_size} and @code{pmtu_done}, and qlog has
+@code{mtu_updated}, @code{is_mtu_probe_packet} and the recovery parameters
+again at each new size.
+
+An endpoint that only sends small packets, such as one downloading, does not
+notice that its size has become too large until it sends something large.
+Receive buffers must hold datagrams of @code{max_udp_payload}.
+
+@node qlog
+@chapter qlog
+
+@cindex qlog
+@cindex logging
+@cindex events
+A connection can report what it does as the events of
+draft-ietf-quic-qlog-quic-events: packets sent, received and dropped,
+frames, streams, keys, the recovery metrics, losses, timers, paths.  Like
+everything in quickstep it is a callback and nothing else: the library opens
+no file, reads no environment variable and writes nothing to stderr.  Set
+@code{gq_conn_config.qlog} (@file{quickstep/qlog.h}) and each event arrives
+as the connection it belongs to, a time, a name and a line of fields.  With
+no callback set, logging costs one pointer test where an event would be.
+
+The draft defines the events, their fields and their units, and leaves the
+serialization open.  This one is lines of text, for the standard Unix tools,
+and not JSON, so that nothing in the library writes or reads it.  An event
+is a time (microseconds, on the clock given to the connection), a name and
+the draft's fields flattened to @code{key=value}:
+
+@example
+1234567 quic:packet_sent header.packet_type=1RTT header.packet_number=42 \
+  frames.0.frame_type=ack frames.0.acked_ranges=3-7,9 \
+  frames.1.frame_type=stream frames.1.stream_id=0 frames.1.raw.length=1200
+@end example
+
+@noindent
+(on one line).  A member of an object is joined to its object by a dot, the
+items of a list of objects are numbered, a list of numbers is one
+comma-separated value, ACK ranges are written @code{low-high}, durations are
+in milliseconds with three decimals, and a space, @samp{%}, control character
+or non-ASCII byte in a value is written @code{%XX}, so that a line splits
+into fields on spaces and each into key and value on its first @samp{=}.  The
+header file has the whole of it.  Finding every lost packet of a trace is
+
+@example
+awk '$2 == "quic:packet_lost"' abcd1234_server.qlog.txt
+@end example
+
+@heading Detail
+@code{qlog_importance} chooses by the draft's levels (Core, Base, Extra; 0,
+the default, is all of them), and @code{qlog_raw} how many bytes of the data
+of CRYPTO, STREAM, DATAGRAM and NEW_TOKEN frames to include as hex; the
+default, none, logs lengths only, since the data can be secret or personal.
+Keys are never logged: @code{key_updated} names the key and its phase.  A
+connection that logs holds about 48 KiB of buffers for it.
+
+@heading Many connections
+An endpoint serves all its connections with one callback, so the callback is
+given the connection (a pointer that is the same for every event of it) and
+tells them apart by it.  It may ask only what reads the connection, such as
+@code{gq_conn_original_dcid}, which names a log by the draft's convention.
+The first event of a connection is its @code{connection_started}.  Events
+that belong to no connection arrive with a null connection: the server
+listening, datagrams that matched no connection, and the Version
+Negotiation, Retry and stateless reset packets the endpoint sends itself.
+Event times never go back, whatever the caller's clock does between calls.
+
+@code{qlog_addr} tells the library how to write the addresses of a path as
+text, which it cannot know; without it the events carry none, as the draft
+allows.
+
+@heading What is logged
+Every event of the draft except @code{frames_created},
+@code{frames_parsed} and @code{frames_processed}, which would repeat what @code{packet_sent} and
+@code{packet_received} already carry, which the draft advises against.  A
+lost packet lists the frames it carried as far as they were kept, and the
+simple stream states (@code{open}, @code{closed}) are used unless the
+importance asks for the most, which gets the detailed ones.  Congestion
+states are slow start, conservative slow start (HyStart++), congestion
+avoidance and recovery.
+
+@heading The interop endpoint
+The endpoint of the interop runner (@file{integration/quic-interop-runner})
+writes a file for each connection into @env{QLOGDIR}, which the runner sets
+and keeps, named by the original destination connection ID and the side
+(@file{abcd1234_server.qlog.txt}), and one for the events of no connection.
+@command{qlog-lint} checks such files against the draft's event
+definitions: the names, the fields each event must and may have, the values
+of the enumerated ones, the types of the numbers.  The unit tests run that
+check on every event of every scenario of the simulated-network tests, and
+the interop workflow on what each run against another implementation wrote.
 
 @node Endpoint
 @chapter Endpoint
@@ -1040,6 +1425,41 @@ address on any of its sockets, because a server goes on using the old path
 until it has validated the new one; datagrams from other addresses are
 ignored.  Events report path_validated, path_failed and migrated.
 
+@heading The preferred address
+A server can offer clients another address of its own to move to (RFC 9000
+section 9.6, for instance to hand a connection to a machine closer to it).
+It sets @code{gq_conn_config.preferred_address}, a function called once for
+each connection as it starts, with the path the client's first Initial came
+by; the function fills in the server's IPv4 and IPv6 addresses and ports, as
+it may choose for that client, and returns nonzero to offer them.  The
+connection adds a connection ID, of sequence number 1 and not repeated in a
+NEW_CONNECTION_ID frame, and its stateless reset token (which an endpoint
+derives from its key like any other, so that a restarted server can answer
+for it).  The server must receive on, and send from, the addresses it names;
+the local address of the path it is given tells it which.
+
+A client keeps the connection ID and token, and when the handshake is
+confirmed is told by the @code{preferred_address} event.  It decides
+whether and how to go: the library cannot turn the address in the
+parameter into the application's own kind of address, so the application
+builds the @code{gq_path} (the server's address of a family the socket can
+reach, and the local address to send from) and calls
+@code{gq_conn_migrate_preferred}.  The path is validated and then used as for
+@code{gq_conn_migrate}, with the connection ID that came with the address;
+the call is allowed when the server set @code{disable_active_migration}, as
+RFC 9000 section 18.2 says.  If validation fails the connection stays on
+the original address.
+
+@heading The spin bit
+The latency spin bit (RFC 9000 section 17.4) lets an observer on the path
+measure the round trip time: a server sends the bit of the newest 1-RTT
+packet it has received from the client, and a client the opposite.  A
+connection does not use it one time in eight, which is more than the one in
+sixteen the RFC requires, and again when it moves to another path, which
+starts it from the beginning; it then sends a random bit in each packet
+and ignores the one it receives.  Set @code{disable_spin_bit} in
+@code{gq_conn_config} to do that for every connection.
+
 @heading Not done
 The server's preferred_address, multipath, and choosing among several
 local addresses are left to the application.
@@ -1069,7 +1489,7 @@ negotiation}).
 @item
 @strong{Done.}  The key exchange facade (X25519, P-256, P-384 and the
 three hybrid groups) and the signature facade (ECDSA P-256 and P-384,
-Ed25519, RSA-PSS; ML-DSA pending a backend).
+Ed25519, RSA-PSS and ML-DSA).
 
 @item
 TLS 1.3 handshake engines, QUIC first:
@@ -1135,10 +1555,11 @@ Verified by simulated-network tests (loss, reordering, corruption, tight
 flow control) and against quiche in both directions.
 
 @item
-@strong{Done.}  Congestion control: NewReno as in RFC 9002 section 7
-(slow start, congestion avoidance, recovery periods, persistent
-congestion, window growth only while the window is in use).  Still open:
-pacing, ECN, and a pluggable controller (CUBIC, BBR).
+@strong{Done.}  Congestion control and pacing (@ref{Congestion control}):
+CUBIC (RFC 9438) or NewReno (RFC 9002 section 7), HyStart++ (RFC 9406) in
+slow start, persistent congestion, window growth only while the window is
+in use, and a token bucket that spreads the window over the round trip
+(RFC 9002 section 7.7), and ECN.  Still open: further controllers (BBR).
 
 @item
 @strong{Done.}  Address validation (@ref{Address validation}): Retry and
@@ -1207,7 +1628,7 @@ shims are needed); Encrypted Client Hello and certificate compression,
 which Gumdrop has and are deferred here.  (The timer interface was
 decided: a ``next timeout'' query, for connections and endpoints alike.)
 
-Not implemented anywhere yet: pacing and ECN, the server's
+Not implemented anywhere yet: the server's
 preferred_address, multipath, and DTLS 1.3 connection IDs.
 
 @subheading Planned
@@ -1225,10 +1646,9 @@ plaintext IDs are not rotated for unlinkability.  Today a
 @item
 Gaps found by comparing with Gumdrop and Hopf: certificate compression
 (RFC 8879); @code{record_size_limit} (RFC 8449); Encrypted Client Hello
-(RFC 9849) including rotation and DTLS; ML-DSA signatures once a backend
-has them; QUIC keep-alive PING; a streams-available event when
-MAX_STREAMS raises the limit; DPLPMTUD; pacing, ECN and segmentation
-offload; the server's preferred_address; a key log hook; caching AEAD
+(RFC 9849) including rotation and DTLS; QUIC keep-alive PING; a streams-available event when
+MAX_STREAMS raises the limit; segmentation
+offload; the server's preferred_address; caching AEAD
 handles for speed; asynchronous crypto offload; and a DANE/TLSA verifier.
 Whether to send Retry by default is also open.
 @end itemize

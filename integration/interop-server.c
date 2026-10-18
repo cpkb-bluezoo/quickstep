@@ -3,23 +3,23 @@
    This file is part of quickstep.
 
    quickstep is free software: you can redistribute it and/or modify it
-   under the terms of the GNU Lesser General Public License as published
+   under the terms of the GNU General Public License as published
    by the Free Software Foundation, either version 3 of the License, or
    (at your option) any later version.
 
    quickstep is distributed in the hope that it will be useful, but
    WITHOUT ANY WARRANTY; without even the implied warranty of
    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
-   Lesser General Public License for more details.
+   General Public License for more details.
 
-   You should have received a copy of the GNU Lesser General Public
+   You should have received a copy of the GNU General Public
    License along with this program.  If not, see
    <https://www.gnu.org/licenses/>.  */
 
 /* A small TLS 1.3 (or, with --tls12, TLS 1.2) server used to test quickstep against independent
    clients (openssl s_client, gnutls-cli).  It is a test tool: it accepts
    one connection, echoes what it receives, and prints machine-readable
-   lines for tests/interop.sh.
+   lines for integration/interop.sh.
 
    Usage: interop-server PORT --cert FILE --key FILE [options]
    Exit status: 0 orderly, 2 TLS failure, 1 usage or I/O error.  */
@@ -117,10 +117,12 @@ xconnected (void *u, const gq_tls_info *i)
 
   s->connected = 1;
   printf ("connected suite=0x%04x group=0x%04x hrr=%d alpn=%.*s sni=%s "
-          "client_auth_requested=%d client_auth=%d resumed=%d\n",
+          "client_auth_requested=%d client_auth=%d resumed=%d "
+          "sig=0x%04x client_sig=0x%04x\n",
           i->cipher_suite, i->group, i->hello_retry, (int) i->alpn_len,
           (const char *) i->alpn, i->server_name, i->client_auth_requested,
-          i->client_auth_sent, i->resumed);
+          i->client_auth_sent, i->resumed, i->sig_scheme,
+          i->client_sig_scheme);
   fflush (stdout);
   return 0;
 }
@@ -158,6 +160,9 @@ group_code (const char *n)
   if (!strcmp (n, "x25519mlkem768")) return GQ_GROUP_X25519_MLKEM768;
   if (!strcmp (n, "p256mlkem768")) return GQ_GROUP_SECP256R1_MLKEM768;
   if (!strcmp (n, "p384mlkem1024")) return GQ_GROUP_SECP384R1_MLKEM1024;
+  if (!strcmp (n, "mlkem512")) return GQ_GROUP_MLKEM512;
+  if (!strcmp (n, "mlkem768")) return GQ_GROUP_MLKEM768;
+  if (!strcmp (n, "mlkem1024")) return GQ_GROUP_MLKEM1024;
   return 0;
 }
 
@@ -198,7 +203,9 @@ alarm_handler (int sig)
   static const char m[] = "result=fail reason=timeout\n";
 
   (void) sig;
-  (void) write (1, m, sizeof m - 1);
+  ssize_t w = write (1, m, sizeof m - 1);
+
+  (void) w;			/* If it failed, the exit status is the report.  */
   _exit (1);
 }
 
@@ -333,7 +340,7 @@ main (int argc, char **argv)
     }
   cfg.alpn = alpn;
   cfg.n_alpn = n_alpn;
-  if (n_groups && !st.tls12)
+  if (n_groups)
     {
       cfg.groups = groups;
       cfg.n_groups = n_groups;

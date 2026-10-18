@@ -3,16 +3,16 @@
    This file is part of quickstep.
 
    quickstep is free software: you can redistribute it and/or modify it
-   under the terms of the GNU Lesser General Public License as published
+   under the terms of the GNU General Public License as published
    by the Free Software Foundation, either version 3 of the License, or
    (at your option) any later version.
 
    quickstep is distributed in the hope that it will be useful, but
    WITHOUT ANY WARRANTY; without even the implied warranty of
    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
-   Lesser General Public License for more details.
+   General Public License for more details.
 
-   You should have received a copy of the GNU Lesser General Public
+   You should have received a copy of the GNU General Public
    License along with this program.  If not, see
    <https://www.gnu.org/licenses/>.  */
 
@@ -29,10 +29,19 @@
 #include <quickstep/packet.h>
 #include <quickstep/endpoint.h>
 
+#include "qlog.h"
+
 #define MAX_REPLIES 16
 #define MAX_ENTRY_CIDS 14
 #define MAX_ENTRY_TOKENS 20
 #define REPLY_MAX 1500
+#define MAX_GRAVES 256
+
+/* 0-RTT datagrams that came ahead of the Initial that makes their
+   connection (RFC 9001 section 5.7): at most this many, each kept for this
+   long.  */
+#define MAX_EARLY 8
+#define EARLY_LIFE_US 1000000u
 
 struct entry
 {
@@ -45,6 +54,7 @@ struct entry
   size_t index;			/* In ep->conns.  */
   gq_cid cids[MAX_ENTRY_CIDS];	/* What is registered for it.  */
   size_t n_cids;
+  gq_cid orig;			/* The ID the client invented, if registered.  */
   uint8_t toks[MAX_ENTRY_TOKENS][GQ_RESET_TOKEN_LEN];
   size_t n_toks;
 };
@@ -77,6 +87,25 @@ struct reply
   uint8_t data[REPLY_MAX];
 };
 
+/* An ID of a connection that has gone, remembered for a while.  */
+struct grave
+{
+  uint64_t until;		/* 0: unused.  */
+  gq_cid cid;
+};
+
+/* A datagram held until its connection exists.  */
+struct early
+{
+  uint8_t *d;
+  size_t len;
+  gq_path from;
+  int ecn;
+  uint64_t at;
+  uint8_t dcid[GQ_MAX_CID_LEN];
+  uint8_t dcid_len;
+};
+
 struct gq_endpoint
 {
   gq_endpoint_config cfg;
@@ -103,9 +132,19 @@ struct gq_endpoint
   /* Answers of our own.  */
   struct reply replies[MAX_REPLIES];
   size_t reply_head, reply_n;
+  struct early early[MAX_EARLY];
+  size_t n_early;
   /* Stateless reset rate limit.  */
   uint64_t reset_window;
   unsigned resets_in_window;
+  /* The IDs we issued to connections that are over, in a ring, and the
+     latest time we were told.  */
+  struct grave graves[MAX_GRAVES];
+  size_t grave_next;
+  uint64_t now;
+  uint64_t qmask;		/* Events that are logged, 1 << qlog_event.  */
+  uint64_t qlast;		/* The latest time reported.  */
+  int listening_logged;
 };
 
 /* ---- Hashing and the ID table ---- */
@@ -402,6 +441,45 @@ reset_token (void *user, const uint8_t *cid, size_t len,
 
 /* ---- Connections ---- */
 
+/* How long a closed connection's IDs are remembered: as long as a peer might
+   keep sending to it.  */
+static uint64_t
+grave_span (const gq_endpoint *ep)
+{
+  uint64_t ms = ep->cfg.conn.idle_timeout_ms;
+
+  return (ms ? ms : 30000) * 1000;
+}
+
+static void
+bury (gq_endpoint *ep, const gq_cid *c)
+{
+  struct grave *g = &ep->graves[ep->grave_next];
+
+  ep->grave_next = (ep->grave_next + 1) % MAX_GRAVES;
+  g->cid = *c;
+  g->until = ep->now + grave_span (ep);
+}
+
+/* Is this the ID of a connection that has gone?  A client that keeps
+   addressing Initial packets to the ID we chose is talking to it, not
+   starting another (RFC 9000 section 7.2).  */
+static int
+buried (const gq_endpoint *ep, const uint8_t *cid, size_t len)
+{
+  size_t i;
+
+  for (i = 0; i < MAX_GRAVES; i++)
+    {
+      const struct grave *g = &ep->graves[i];
+
+      if (g->until > ep->now && g->cid.len == len
+          && memcmp (g->cid.data, cid, len) == 0)
+        return 1;
+    }
+  return 0;
+}
+
 static void
 detach (gq_endpoint *ep, struct entry *e)
 {
@@ -411,6 +489,9 @@ detach (gq_endpoint *ep, struct entry *e)
     {
       gq_cid c = e->cids[e->n_cids - 1];
 
+      /* The client's own invention could be anyone's next.  */
+      if (!(e->orig.len == c.len && memcmp (e->orig.data, c.data, c.len) == 0))
+        bury (ep, &c);
       unregister_cid (ep, e, c.data, c.len);
     }
   while (e->n_toks)
@@ -514,6 +595,8 @@ gq_endpoint_new (gq_endpoint **out, const gq_endpoint_config *config,
   if (ep == NULL)
     return GQ_ERR_NOMEM;
   ep->cfg = *config;
+  if (ep->cfg.conn.qlog)
+    ep->qmask = qlog_mask_for (ep->cfg.conn.qlog_importance);
   ep->ev = *events;
   ep->serving = config->server != NULL;
   if (ep->cfg.max_connections == 0)
@@ -601,6 +684,8 @@ gq_endpoint_free (gq_endpoint *ep)
   /* Entries are freed as the heap drains.  */
   while (ep->heap_n)
     heap_pop (ep);
+  while (ep->n_early)
+    free (ep->early[--ep->n_early].d);
   free (ep->conns);
   free (ep->wake);
   free (ep->heap);
@@ -645,6 +730,150 @@ gq_endpoint_connect (gq_endpoint *ep, uint64_t now_us,
   return GQ_OK;
 }
 
+/* ---- Logging ----
+
+   The events that belong to no connection: the endpoint reports them with
+   no connection to the callback of the connection defaults.  */
+
+#define EP_EVENT_BUF 1024
+
+static int
+ep_ql_on (const gq_endpoint *ep, int ev)
+{
+  return ep->cfg.conn.qlog != NULL && ((ep->qmask >> ev) & 1);
+}
+
+static void
+ep_ql_emit (gq_endpoint *ep, int ev, const qkv *w)
+{
+  if (ep->now > ep->qlast)
+    ep->qlast = ep->now;
+  if (!w->err)
+    ep->cfg.conn.qlog (ep->cfg.conn.qlog_user, NULL, ep->qlast,
+                       qlog_event_name (ev), w->buf, w->len);
+}
+
+/* The endpoint begins to listen; reported with the first time it is given.  */
+static void
+ep_ql_listening (gq_endpoint *ep)
+{
+  char buf[EP_EVENT_BUF];
+  qkv w;
+
+  if (ep->listening_logged || !ep->serving)
+    return;
+  ep->listening_logged = 1;
+  if (!ep_ql_on (ep, QE_SERVER_LISTENING))
+    return;
+  qkv_init (&w, buf, sizeof buf);
+  if (ep->cfg.admit.require_retry)
+    qkv_bool (&w, "retry_required", 1);
+  ep_ql_emit (ep, QE_SERVER_LISTENING, &w);
+}
+
+/* A datagram that went to no connection, and why.  */
+static void
+ep_ql_unrouted (gq_endpoint *ep, size_t len, const char *trigger)
+{
+  char buf[EP_EVENT_BUF];
+  qkv w;
+
+  if (ep_ql_on (ep, QE_UDP_DATAGRAMS_RECEIVED))
+    {
+      qkv_init (&w, buf, sizeof buf);
+      qkv_u64 (&w, "count", 1);
+      qkv_push_i (&w, "raw", 0);
+      qkv_u64 (&w, "length", len);
+      qkv_pop (&w);
+      ep_ql_emit (ep, QE_UDP_DATAGRAMS_RECEIVED, &w);
+    }
+  if (ep_ql_on (ep, QE_PACKET_DROPPED))
+    {
+      qkv_init (&w, buf, sizeof buf);
+      qkv_push (&w, "raw");
+      qkv_u64 (&w, "length", len);
+      qkv_pop (&w);
+      qkv_str (&w, "trigger", trigger);
+      ep_ql_emit (ep, QE_PACKET_DROPPED, &w);
+    }
+}
+
+/* A datagram of the endpoint's own went out: Version Negotiation, Retry or a
+   stateless reset.  */
+static void
+ep_ql_reply_sent (gq_endpoint *ep, const uint8_t *d, size_t len)
+{
+  char buf[EP_EVENT_BUF];
+  qkv w;
+  qlog_hdr h;
+  gq_long_header lh;
+  uint32_t vn[32];
+  size_t nvn = 0, i;
+
+  if (ep_ql_on (ep, QE_PACKET_SENT))
+    {
+      memset (&h, 0, sizeof h);
+      qkv_init (&w, buf, sizeof buf);
+      if ((d[0] & 0x80) && gq_long_header_parse (d, len, &lh) == GQ_OK)
+        {
+          h.have_version = 1;
+          h.version = lh.version;
+          h.have_dcid = h.have_scid = 1;
+          h.dcid = lh.dcid.data;
+          h.dcid_len = lh.dcid.len;
+          h.scid = lh.scid.data;
+          h.scid_len = lh.scid.len;
+          if (lh.type == GQ_PKT_VERSION_NEGOTIATION)
+            {
+              h.type = "version_negotiation";
+              nvn = gq_vn_count (&lh);
+              if (nvn > 32)
+                nvn = 32;
+              for (i = 0; i < nvn; i++)
+                vn[i] = gq_vn_get (&lh, i);
+            }
+          else
+            {
+              h.type = "retry";
+              h.have_token = 1;
+              h.token = lh.token.data;
+              h.token_len = lh.token.len;
+            }
+        }
+      else
+        h.type = "stateless_reset";
+      qlog_header (&w, &h, 0);
+      if (!strcmp (h.type, "stateless_reset") && len >= GQ_RESET_TOKEN_LEN)
+        qkv_hex (&w, "stateless_reset_token", d + len - GQ_RESET_TOKEN_LEN,
+                 GQ_RESET_TOKEN_LEN);
+      if (nvn)
+        {
+          qkv_list (&w, "supported_versions");
+          for (i = 0; i < nvn; i++)
+            {
+              uint8_t b[4] = { (uint8_t) (vn[i] >> 24), (uint8_t) (vn[i] >> 16),
+                               (uint8_t) (vn[i] >> 8), (uint8_t) vn[i] };
+
+              qkv_item_hex (&w, b, 4);
+            }
+          qkv_end_list (&w);
+        }
+      qkv_push (&w, "raw");
+      qkv_u64 (&w, "length", len);
+      qkv_pop (&w);
+      ep_ql_emit (ep, QE_PACKET_SENT, &w);
+    }
+  if (ep_ql_on (ep, QE_UDP_DATAGRAMS_SENT))
+    {
+      qkv_init (&w, buf, sizeof buf);
+      qkv_u64 (&w, "count", 1);
+      qkv_push_i (&w, "raw", 0);
+      qkv_u64 (&w, "length", len);
+      qkv_pop (&w);
+      ep_ql_emit (ep, QE_UDP_DATAGRAMS_SENT, &w);
+    }
+}
+
 static int
 queue_reply (gq_endpoint *ep, const gq_path *to, const uint8_t *d, size_t len)
 {
@@ -659,11 +888,99 @@ queue_reply (gq_endpoint *ep, const gq_path *to, const uint8_t *d, size_t len)
   return 1;
 }
 
+static void conn_recv (gq_conn *c, uint64_t now, const gq_path *from, int ecn,
+                       uint8_t *data, size_t len);
+
+/* Let go of the early datagrams held longer than they are good for.  */
+static void
+early_expire (gq_endpoint *ep, uint64_t now)
+{
+  size_t i = 0;
+
+  while (i < ep->n_early)
+    if (now - ep->early[i].at > EARLY_LIFE_US)
+      {
+        free (ep->early[i].d);
+        memmove (&ep->early[i], &ep->early[i + 1],
+                 (ep->n_early - i - 1) * sizeof ep->early[0]);
+        ep->n_early--;
+      }
+    else
+      i++;
+}
+
+/* A 0-RTT packet for a connection that does not exist yet: the client's
+   Initial may be on its way behind it.  Hold the datagram, within limits,
+   for when it comes.  Returns 1 if held.  */
+static int
+early_hold (gq_endpoint *ep, uint64_t now, const gq_path *from, int ecn,
+            const gq_long_header *h, const uint8_t *data, size_t len)
+{
+  struct early *x;
+  int limit = ep->cfg.conn.max_buffered_packets;
+
+  if (limit < 0 || from == NULL || from->remote.len == 0 || ep->closed
+      || !ep->serving || !gq_version_supported (h->version)
+      || h->dcid.len < 8 || h->dcid.len > GQ_MAX_CID_LEN
+      || len > 2048 || ep->n_early >= MAX_EARLY)
+    return 0;
+  x = &ep->early[ep->n_early];
+  x->d = malloc (len);
+  if (x->d == NULL)
+    return 0;
+  memcpy (x->d, data, len);
+  x->len = len;
+  x->from = *from;
+  x->ecn = ecn;
+  x->at = now;
+  x->dcid_len = (uint8_t) h->dcid.len;
+  memcpy (x->dcid, h->dcid.data, h->dcid.len);
+  ep->n_early++;
+  return 1;
+}
+
+/* Give the connection E, just made by the Initial of ID, the datagrams that
+   were held for it.  */
+static void
+early_release (gq_endpoint *ep, uint64_t now, struct entry *e,
+               const uint8_t *id, size_t id_len)
+{
+  size_t i = 0;
+
+  while (i < ep->n_early)
+    {
+      struct early x = ep->early[i];
+
+      if (x.dcid_len != id_len || memcmp (x.dcid, id, id_len) != 0)
+        {
+          i++;
+          continue;
+        }
+      memmove (&ep->early[i], &ep->early[i + 1],
+               (ep->n_early - i - 1) * sizeof ep->early[0]);
+      ep->n_early--;
+      conn_recv (e->c, now, &x.from, x.ecn, x.d, x.len);
+      free (x.d);
+    }
+}
+
+/* Give a connection a datagram; ECN is the field of its IP header, or -1 if
+   the application did not say.  */
+static void
+conn_recv (gq_conn *c, uint64_t now, const gq_path *from, int ecn,
+           uint8_t *data, size_t len)
+{
+  if (ecn < 0)
+    gq_conn_recv_path (c, now, from, data, len);
+  else
+    gq_conn_recv_ecn (c, now, from, ecn, data, len);
+}
+
 /* Datagram for a connection ID we do not know that looks like the start of a
    connection.  */
 static int
-admit (gq_endpoint *ep, uint64_t now, const gq_path *from, uint8_t *data,
-       size_t len)
+admit (gq_endpoint *ep, uint64_t now, const gq_path *from, int ecn,
+       uint8_t *data, size_t len)
 {
   gq_admit_config ac = ep->cfg.admit;
   gq_conn_accept acc;
@@ -678,7 +995,10 @@ admit (gq_endpoint *ep, uint64_t now, const gq_path *from, uint8_t *data,
   gq_long_header h;
 
   if (!ep->serving || ep->closed || from == NULL || from->remote.len == 0)
-    return GQ_OK;
+    {
+      ep_ql_unrouted (ep, len, "rejected");
+      return GQ_OK;
+    }
   if (ep->cfg.retry_above && ep->n_conns >= ep->cfg.retry_above)
     ac.require_retry = 1;
   wall = ep->cfg.conn.wall_seconds
@@ -689,12 +1009,28 @@ admit (gq_endpoint *ep, uint64_t now, const gq_path *from, uint8_t *data,
   if (act == GQ_ADMIT_REPLY)
     queue_reply (ep, from, reply, rl);
   if (act != GQ_ADMIT_ACCEPT)
-    return act < 0 ? act : GQ_OK;
+    {
+      /* A reply is Version Negotiation for a version we do not speak, or
+         a Retry we want the client to come back with; else it is junk.  */
+      ep_ql_unrouted (ep, len,
+                      act == GQ_ADMIT_REPLY
+                      ? (rl >= 5 && reply[1] == 0 && reply[2] == 0
+                         && reply[3] == 0 && reply[4] == 0
+                         ? "unsupported" : "rejected")
+                      : "invalid");
+      return act < 0 ? act : GQ_OK;
+    }
   if (ep->n_conns >= ep->cfg.max_connections)
-    return GQ_OK;
+    {
+      ep_ql_unrouted (ep, len, "rejected");
+      return GQ_OK;
+    }
   memset (&cev, 0, sizeof cev);
   if (ep->ev.accept (ep->ev.user, from, &cev) != 0)
-    return GQ_OK;
+    {
+      ep_ql_unrouted (ep, len, "rejected");
+      return GQ_OK;
+    }
   conn_config (ep, NULL, &cc);
   if (gq_conn_server_accept (&c, &cc, &ep->scfg, &cev, now, &acc)
       != GQ_OK)
@@ -707,11 +1043,20 @@ admit (gq_endpoint *ep, uint64_t now, const gq_path *from, uint8_t *data,
     }
   /* The client's first Initials name the ID it invented (or the one we gave
      in a Retry, which is ours already).  */
-  if (gq_long_header_parse (data, len, &h) == GQ_OK)
-    register_cid (ep, e, h.dcid.data, h.dcid.len);
+  if (gq_long_header_parse (data, len, &h) == GQ_OK
+      && lookup (ep, h.dcid.data, h.dcid.len) != e)
+    {
+      register_cid (ep, e, h.dcid.data, h.dcid.len);
+      if (e->n_cids && e->cids[e->n_cids - 1].len == h.dcid.len
+          && memcmp (e->cids[e->n_cids - 1].data, h.dcid.data,
+                     h.dcid.len) == 0)
+        e->orig = e->cids[e->n_cids - 1];
+    }
   if (ep->ev.connection)
     ep->ev.connection (ep->ev.user, c);
-  gq_conn_recv_path (c, now, from, data, len);
+  conn_recv (c, now, from, ecn, data, len);
+  if (gq_long_header_parse (data, len, &h) == GQ_OK)
+    early_release (ep, now, e, h.dcid.data, h.dcid.len);
   mark_woken (ep, e);
   reschedule (ep, e);
   return GQ_OK;
@@ -742,12 +1087,15 @@ stateless_reset (gq_endpoint *ep, uint64_t now, const gq_path *from,
     ep->resets_in_window++;
 }
 
-int
-gq_endpoint_recv (gq_endpoint *ep, uint64_t now_us, const gq_path *from,
-                  uint8_t *data, size_t len)
+/* ECN is a gq_ecn, or -1 if the application did not say.  */
+static int
+endpoint_recv (gq_endpoint *ep, uint64_t now_us, const gq_path *from, int ecn,
+               uint8_t *data, size_t len)
 {
   struct entry *e = NULL;
 
+  ep->now = now_us;
+  ep_ql_listening (ep);
   if (len == 0)
     return GQ_OK;
   if (data[0] & 0x80)
@@ -757,13 +1105,25 @@ gq_endpoint_recv (gq_endpoint *ep, uint64_t now_us, const gq_path *from,
 
       if (r == GQ_OK || r == GQ_ERR_UNSUPPORTED)
         e = lookup (ep, h.dcid.data, h.dcid.len);
+      early_expire (ep, now_us);
+      if (e == NULL && r == GQ_OK && buried (ep, h.dcid.data, h.dcid.len))
+        {
+          ep_ql_unrouted (ep, len, "connection_unknown");
+          return GQ_OK;
+        }
+      if (e == NULL && r == GQ_OK && h.type == GQ_PKT_ZERO_RTT
+          && early_hold (ep, now_us, from, ecn, &h, data, len))
+        return GQ_OK;
       if (e == NULL)
-        return admit (ep, now_us, from, data, len);
+        return admit (ep, now_us, from, ecn, data, len);
     }
   else
     {
       if (len < 1 + ep->cid_len)
-        return GQ_OK;
+        {
+          ep_ql_unrouted (ep, len, "invalid");
+          return GQ_OK;
+        }
       e = lookup (ep, data + 1, ep->cid_len);
       if (e == NULL)
         {
@@ -782,11 +1142,12 @@ gq_endpoint_recv (gq_endpoint *ep, uint64_t now_us, const gq_path *from,
                   return GQ_OK;
                 }
             }
+          ep_ql_unrouted (ep, len, "connection_unknown");
           stateless_reset (ep, now_us, from, data, len);
           return GQ_OK;
         }
     }
-  gq_conn_recv_path (e->c, now_us, from, data, len);
+  conn_recv (e->c, now_us, from, ecn, data, len);
   mark_woken (ep, e);
   reschedule (ep, e);
   if (gq_conn_state (e->c) == GQ_CONN_DONE)
@@ -795,10 +1156,32 @@ gq_endpoint_recv (gq_endpoint *ep, uint64_t now_us, const gq_path *from,
 }
 
 int
-gq_endpoint_send (gq_endpoint *ep, uint64_t now_us, uint8_t *out, size_t cap,
-                  size_t *len, gq_path *to)
+gq_endpoint_recv (gq_endpoint *ep, uint64_t now_us, const gq_path *from,
+                  uint8_t *data, size_t len)
+{
+  return endpoint_recv (ep, now_us, from, -1, data, len);
+}
+
+int
+gq_endpoint_recv_ecn (gq_endpoint *ep, uint64_t now_us, const gq_path *from,
+                      int ecn, uint8_t *data, size_t len)
+{
+  if (ecn < GQ_ECN_NOT_ECT || ecn > GQ_ECN_CE)
+    return GQ_ERR_INVAL;
+  return endpoint_recv (ep, now_us, from, ecn, data, len);
+}
+
+/* ECN, if not NULL, is where the codepoint of the datagram goes, and the
+   connections are asked through the call that may mark.  */
+static int
+endpoint_send (gq_endpoint *ep, uint64_t now_us, uint8_t *out, size_t cap,
+               size_t *len, gq_path *to, int *ecn)
 {
   *len = 0;
+  if (ecn)
+    *ecn = GQ_ECN_NOT_ECT;
+  ep->now = now_us;
+  ep_ql_listening (ep);
   if (ep->reply_n)
     {
       struct reply *r = &ep->replies[ep->reply_head];
@@ -807,6 +1190,7 @@ gq_endpoint_send (gq_endpoint *ep, uint64_t now_us, uint8_t *out, size_t cap,
         return GQ_ERR_BUFSIZE;
       memcpy (out, r->data, r->len);
       *len = r->len;
+      ep_ql_reply_sent (ep, r->data, r->len);
       if (to)
         *to = r->to;
       ep->reply_head = (ep->reply_head + 1) % MAX_REPLIES;
@@ -816,7 +1200,8 @@ gq_endpoint_send (gq_endpoint *ep, uint64_t now_us, uint8_t *out, size_t cap,
   while (ep->wake_n)
     {
       struct entry *e = ep->wake[ep->wake_head];
-      int r = gq_conn_send_path (e->c, now_us, out, cap, len, to);
+      int r = ecn ? gq_conn_send_ecn (e->c, now_us, out, cap, len, to, ecn)
+                  : gq_conn_send_path (e->c, now_us, out, cap, len, to);
 
       if (r != GQ_OK)
         return r;
@@ -842,6 +1227,20 @@ gq_endpoint_send (gq_endpoint *ep, uint64_t now_us, uint8_t *out, size_t cap,
   return GQ_OK;
 }
 
+int
+gq_endpoint_send (gq_endpoint *ep, uint64_t now_us, uint8_t *out, size_t cap,
+                  size_t *len, gq_path *to)
+{
+  return endpoint_send (ep, now_us, out, cap, len, to, NULL);
+}
+
+int
+gq_endpoint_send_ecn (gq_endpoint *ep, uint64_t now_us, uint8_t *out,
+                      size_t cap, size_t *len, gq_path *to, int *ecn)
+{
+  return endpoint_send (ep, now_us, out, cap, len, to, ecn);
+}
+
 uint64_t
 gq_endpoint_timeout (gq_endpoint *ep)
 {
@@ -859,6 +1258,7 @@ gq_endpoint_timeout (gq_endpoint *ep)
 void
 gq_endpoint_on_timeout (gq_endpoint *ep, uint64_t now_us)
 {
+  ep->now = now_us;
   while (ep->heap_n)
     {
       struct timer t = ep->heap[0];

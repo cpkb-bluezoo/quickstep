@@ -3,16 +3,16 @@
    This file is part of quickstep.
 
    quickstep is free software: you can redistribute it and/or modify it
-   under the terms of the GNU Lesser General Public License as published
+   under the terms of the GNU General Public License as published
    by the Free Software Foundation, either version 3 of the License, or
    (at your option) any later version.
 
    quickstep is distributed in the hope that it will be useful, but
    WITHOUT ANY WARRANTY; without even the implied warranty of
    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
-   Lesser General Public License for more details.
+   General Public License for more details.
 
-   You should have received a copy of the GNU Lesser General Public
+   You should have received a copy of the GNU General Public
    License along with this program.  If not, see
    <https://www.gnu.org/licenses/>.  */
 
@@ -28,7 +28,11 @@
    gq_dtls12_listen.  The association then starts with
    gq_dtlsauto_server_new and the prime it filled in.  Without a listener,
    gq_dtlsauto_server_new collects the ClientHello itself from the first
-   datagrams and decides.
+   datagrams and decides, keeping them (up to eight) while a fragmented
+   hello does not yet say.  A listener for DTLS 1.3 answers only a first
+   ClientHello that fits one datagram: its cookie holds the hash of the
+   whole message, and a stateless server cannot reassemble.  A DTLS 1.2 one
+   answers the first fragment (a HelloVerifyRequest needs no more).
 
    Client side: the DTLS 1.3 engine sends a hello that offers both versions
    (a small one, so that a stateless listener can answer it) and the client

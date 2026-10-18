@@ -3,16 +3,16 @@
    This file is part of quickstep.
 
    quickstep is free software: you can redistribute it and/or modify it
-   under the terms of the GNU Lesser General Public License as published
+   under the terms of the GNU General Public License as published
    by the Free Software Foundation, either version 3 of the License, or
    (at your option) any later version.
 
    quickstep is distributed in the hope that it will be useful, but
    WITHOUT ANY WARRANTY; without even the implied warranty of
    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
-   Lesser General Public License for more details.
+   General Public License for more details.
 
-   You should have received a copy of the GNU Lesser General Public
+   You should have received a copy of the GNU General Public
    License along with this program.  If not, see
    <https://www.gnu.org/licenses/>.  */
 
@@ -113,9 +113,10 @@ conn_path_init (gq_conn *c, const gq_path *initial)
   c->prev_path = -1;
 }
 
-/* A peer connection ID not in use on any path (or NULL).  */
+/* A peer connection ID not in use on any path (or NULL); if WANT is not
+   negative, the one of that sequence number or none.  */
 static pcid *
-fresh_cid (gq_conn *c)
+fresh_cid (gq_conn *c, int64_t want)
 {
   int i, k;
 
@@ -124,6 +125,8 @@ fresh_cid (gq_conn *c)
       int used = 0;
 
       if (!c->p[i].used || c->p[i].retire || c->p[i].seq == c->dcid_seq)
+        continue;
+      if (want >= 0 && c->p[i].seq != (uint64_t) want)
         continue;
       for (k = 0; k < MAX_PATHS; k++)
         if (c->paths[k].used && c->paths[k].dcid_seq == c->p[i].seq
@@ -136,7 +139,8 @@ fresh_cid (gq_conn *c)
 }
 
 static int
-path_add (gq_conn *c, const gq_path *p, int local_init, int need_fresh)
+path_add (gq_conn *c, const gq_path *p, int local_init, int need_fresh,
+          int64_t want)
 {
   int i, slot = -1;
   pathinfo *e;
@@ -152,8 +156,8 @@ path_add (gq_conn *c, const gq_path *p, int local_init, int need_fresh)
       }
   if (slot < 0)
     return -1;
-  f = fresh_cid (c);
-  if (f == NULL && need_fresh)
+  f = fresh_cid (c, want);
+  if (f == NULL && (need_fresh || want >= 0))
     return -2;
   e = &c->paths[slot];
   memset (e, 0, sizeof *e);
@@ -170,6 +174,8 @@ path_add (gq_conn *c, const gq_path *p, int local_init, int need_fresh)
       e->dcid = c->dcid;
       e->dcid_seq = c->dcid_seq;
     }
+  c->ql.mig[slot] = NULL;
+  ql_tuple_assigned (c, slot, 0);
   return slot;
 }
 
@@ -185,11 +191,15 @@ start_validation (gq_conn *c, pathinfo *e, uint64_t now)
   e->n_chal = 0;
   e->chal_deadline = now + t;
   e->chal_next = now + t / MAX_CHALLENGES;
+  if (e != &c->paths[c->cur_path])
+    ql_migration (c, "probing_started", (int) (e - c->paths));
 }
 
 static void
 free_entry (gq_conn *c, int idx)
 {
+  ql_tuple_assigned (c, idx, 1);
+  c->ql.mig[idx] = NULL;
   memset (&c->paths[idx], 0, sizeof c->paths[idx]);
   if (c->prev_path == idx)
     c->prev_path = -1;
@@ -223,6 +233,7 @@ switch_to (gq_conn *c, int idx)
     }
   c->prev_path = old >= 0 && validated_eff (c, old) ? old : -1;
   c->cur_path = idx;
+  conn_pmtu_switch (c, old, idx);
   if (n->dcid.len)
     {
       c->dcid = n->dcid;
@@ -231,10 +242,13 @@ switch_to (gq_conn *c, int idx)
   /* A new path: forget what we knew about the old one's capacity
      (RFC 9000 section 9.4).  */
   cc_init (c);
+  conn_spin_reset (c);
+  conn_ecn_restart (c);
   c->have_rtt = 0;
-  c->srtt = K_INITIAL_RTT;
-  c->rttvar = K_INITIAL_RTT / 2;
+  c->srtt = CONN_INITIAL_RTT (c);
+  c->rttvar = CONN_INITIAL_RTT (c) / 2;
   c->migrations++;
+  ql_migration (c, "migration_started", idx);
   if (c->ev.migrated)
     c->ev.migrated (c->ev.user, &n->p);
 }
@@ -249,10 +263,14 @@ validated (gq_conn *c, int idx)
   e->need_challenge = 0;
   e->chal_deadline = 0;
   c->path_validations++;
+  if (idx != c->cur_path)
+    ql_migration (c, "probing_successful", idx);
   if (c->ev.path_validated)
     c->ev.path_validated (c->ev.user, &e->p);
   if (e->auto_switch && idx != c->cur_path)
     switch_to (c, idx);
+  if (idx == c->cur_path)
+    ql_migration (c, "migration_complete", idx);
   if (idx == c->cur_path && c->prev_path >= 0)
     {
       /* The old path is done with; so is the ID it used.  */
@@ -282,6 +300,8 @@ failed (gq_conn *c, int idx)
   gq_path p = e->p;
 
   c->path_failures++;
+  ql_migration (c, idx == c->cur_path ? "migration_abandoned"
+                                      : "probing_abandoned", idx);
   if (!e->local_init)
     {
       /* Do not switch straight back to something that just failed.  */
@@ -297,6 +317,7 @@ failed (gq_conn *c, int idx)
 
           c->prev_path = -1;
           c->cur_path = back;
+          conn_pmtu_switch (c, idx, back);
           c->dcid = c->paths[back].dcid;
           c->dcid_seq = c->paths[back].dcid_seq;
           free_entry (c, idx);
@@ -381,6 +402,42 @@ conn_path_dcid_changed (gq_conn *c)
   c->paths[c->cur_path].dcid_seq = c->dcid_seq;
 }
 
+/* The peer has retired connection IDs: no path may go on using one
+   (RFC 9000 section 5.1.2).  The current path follows the ID in use; any
+   other takes a fresh one, or shares the current one when the peer has
+   issued no more.  */
+void
+conn_path_cids_retired (gq_conn *c)
+{
+  int k, i;
+
+  for (k = 0; k < MAX_PATHS; k++)
+    {
+      pathinfo *e = &c->paths[k];
+      int live = 0;
+      pcid *f;
+
+      if (!e->used || e->dcid.len == 0 || k == c->cur_path)
+        continue;
+      for (i = 0; i < MAX_PCID; i++)
+        if (c->p[i].used && c->p[i].seq == e->dcid_seq && !c->p[i].retire)
+          live = 1;
+      if (live)
+        continue;
+      f = fresh_cid (c, -1);
+      if (f)
+        {
+          e->dcid = f->cid;
+          e->dcid_seq = f->seq;
+        }
+      else
+        {
+          e->dcid = c->dcid;
+          e->dcid_seq = c->dcid_seq;
+        }
+    }
+}
+
 void
 conn_path_after_packet (gq_conn *c, uint64_t now, int nonprobing, int highest)
 {
@@ -395,7 +452,7 @@ conn_path_after_packet (gq_conn *c, uint64_t now, int nonprobing, int highest)
     return;
   if (idx < 0)
     {
-      idx = path_add (c, &c->rx, 0, 0);
+      idx = path_add (c, &c->rx, 0, 0, -1);
       if (idx < 0)
         return;
     }
@@ -403,6 +460,13 @@ conn_path_after_packet (gq_conn *c, uint64_t now, int nonprobing, int highest)
       && !c->paths[idx].need_challenge)
     start_validation (c, &c->paths[idx], now);
   switch_to (c, idx);
+  /* What is in flight went to the old address and may never be
+     acknowledged, so the window the new path starts with can be full
+     before it has sent anything.  The challenge must still be the first
+     thing it gets (RFC 9000 section 9.3), and only an ack-eliciting
+     packet carries one: send a probe, which the window does not bar.  */
+  if (c->paths[idx].need_challenge && c->sp[SP_APP].probes == 0)
+    c->sp[SP_APP].probes = 1;
 }
 
 void
@@ -413,7 +477,7 @@ conn_path_on_challenge (gq_conn *c, const uint8_t *data)
 
   if (idx < 0)
     {
-      idx = path_add (c, &c->rx, 0, 0);
+      idx = path_add (c, &c->rx, 0, 0, -1);
       if (idx < 0)
         return;
       /* A path we have not seen: check it too.  */
@@ -575,8 +639,10 @@ gq_conn_get_path (const gq_conn *c, gq_path *path)
   return GQ_OK;
 }
 
-int
-gq_conn_probe_path (gq_conn *c, uint64_t now_us, const gq_path *path)
+/* As gq_conn_probe_path; if WANT is not negative, with the peer connection
+   ID of that sequence number.  */
+static int
+probe_path (gq_conn *c, uint64_t now_us, const gq_path *path, int64_t want)
 {
   int idx;
 
@@ -589,7 +655,7 @@ gq_conn_probe_path (gq_conn *c, uint64_t now_us, const gq_path *path)
     return GQ_ERR_INVAL;
   if (idx >= 0)
     return GQ_OK;		/* Already known: being validated, or done.  */
-  idx = path_add (c, path, 1, 1);
+  idx = path_add (c, path, 1, 1, want);
   if (idx < 0)
     return GQ_ERR_RANGE;
   start_validation (c, &c->paths[idx], now_us);
@@ -598,24 +664,52 @@ gq_conn_probe_path (gq_conn *c, uint64_t now_us, const gq_path *path)
 }
 
 int
-gq_conn_migrate (gq_conn *c, uint64_t now_us, const gq_path *path)
+gq_conn_probe_path (gq_conn *c, uint64_t now_us, const gq_path *path)
+{
+  return probe_path (c, now_us, path, -1);
+}
+
+/* Validate PATH and move to it, with the connection ID of sequence number
+   WANT if that is not negative.  */
+static int
+migrate (gq_conn *c, uint64_t now_us, const gq_path *path, int64_t want)
 {
   int idx, r;
 
-  if (c->role != GQ_ROLE_CLIENT
-      || (c->have_peer_tp
-          && gq_tp_has (&c->peer_tp, GQ_TP_DISABLE_ACTIVE_MIGRATION)))
-    return GQ_ERR_UNAVAILABLE;
-  r = gq_conn_probe_path (c, now_us, path);
+  r = probe_path (c, now_us, path, want);
   if (r != GQ_OK)
     return r;
   idx = find (c, path);
   if (idx < 0)
     return GQ_ERR_INVAL;
   if (c->paths[idx].validated)
-    switch_to (c, idx);
+    {
+      switch_to (c, idx);
+      ql_migration (c, "migration_complete", idx);
+    }
   else
     c->paths[idx].auto_switch = 1;
   conn_wake (c);
   return GQ_OK;
+}
+
+int
+gq_conn_migrate (gq_conn *c, uint64_t now_us, const gq_path *path)
+{
+  if (c->role != GQ_ROLE_CLIENT
+      || (c->have_peer_tp
+          && gq_tp_has (&c->peer_tp, GQ_TP_DISABLE_ACTIVE_MIGRATION)))
+    return GQ_ERR_UNAVAILABLE;
+  return migrate (c, now_us, path, -1);
+}
+
+/* The server's preferred address is the one move that a server which
+   forbids active migration allows (RFC 9000 section 18.2); its connection ID
+   goes with it.  */
+int
+gq_conn_migrate_preferred (gq_conn *c, uint64_t now_us, const gq_path *path)
+{
+  if (c->role != GQ_ROLE_CLIENT || !c->pref_offered)
+    return GQ_ERR_UNAVAILABLE;
+  return migrate (c, now_us, path, 1);
 }

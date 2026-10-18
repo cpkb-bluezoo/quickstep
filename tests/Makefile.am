@@ -3,16 +3,16 @@
 ## This file is part of quickstep.
 ##
 ## quickstep is free software: you can redistribute it and/or modify it
-## under the terms of the GNU Lesser General Public License as published
+## under the terms of the GNU General Public License as published
 ## by the Free Software Foundation, either version 3 of the License, or
 ## (at your option) any later version.
 ##
 ## quickstep is distributed in the hope that it will be useful, but
 ## WITHOUT ANY WARRANTY; without even the implied warranty of
 ## MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
-## Lesser General Public License for more details.
+## General Public License for more details.
 ##
-## You should have received a copy of the GNU Lesser General Public
+## You should have received a copy of the GNU General Public
 ## License along with this program.  If not, see
 ## <https://www.gnu.org/licenses/>.
 
@@ -21,37 +21,42 @@ AM_CFLAGS = $(STD_CFLAGS) $(WARN_CFLAGS) $(GNUTLS_CFLAGS)
 LDADD = $(top_builddir)/src/libquickstep.la $(GNUTLS_LIBS)
 
 UNIT_TESTS = test-varint test-frame test-crypto test-policy test-trust \
-  test-packet test-protect test-tparams test-kx test-sign \
+  test-packet test-protect test-tparams test-kx test-mlkem test-mldsa test-sign \
   test-tlsmsg test-keysched test-tls-client test-record test-tlsconn test-tls-server \
   test-resume test-tickets test-early test-tls12ks test-record12 test-tls12 \
-  test-tls12conn test-dtlsrec test-dtlshs test-dtls test-dtls12rec test-dtls12 test-ranges test-stream test-tlsauto test-dtlsauto test-quiclb test-conn test-token test-endpoint
+  test-tls12conn test-dtlsrec test-dtlshs test-dtls test-dtls12rec test-dtls12 test-ranges test-stream test-tlsauto test-dtlsauto test-quiclb test-conn test-conn-int test-cc test-qlog test-token test-endpoint
 
-# Interoperability against independent servers (skipped if none installed).
-if HAVE_GNUTLS
-INTEROP = interop.sh interop-quic.sh
-INTEROP_PROGS = interop-client interop-server interop-dtls interop-quic
-endif
+TESTS = $(UNIT_TESTS)
+check_PROGRAMS = $(UNIT_TESTS)
 
-# DTLS 1.3 against wolfSSL, if it is installed with DTLS 1.3.
-if HAVE_WOLFSSL
-if HAVE_GNUTLS
-INTEROP += interop-dtls.sh interop-dtls12.sh
-INTEROP_PROGS += wolf-dtls
-endif
-endif
+# It uses the library's own ML-DSA module, which a shared library does not
+# export.
+test_tlsconn_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/src
+test_tlsconn_LDFLAGS = -static
+test_dtls_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/src
+test_dtls_LDFLAGS = -static
+test_conn_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/src
+test_conn_LDFLAGS = -static
+test_tls_server_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/src
+test_tls_server_LDFLAGS = -static
+test_trust_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/src
+test_trust_LDFLAGS = -static
+test_sign_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/src
+test_sign_LDFLAGS = -static
+test_mldsa_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/src
+test_mldsa_LDFLAGS = -static
 
-TESTS = $(UNIT_TESTS) $(INTEROP)
-check_PROGRAMS = $(UNIT_TESTS) $(INTEROP_PROGS)
-TESTS_ENVIRONMENT = INTEROP_CLIENT=./interop-client; export INTEROP_CLIENT; \
-  INTEROP_SERVER=./interop-server; export INTEROP_SERVER; \
-  INTEROP_DTLS=./interop-dtls; export INTEROP_DTLS; \
-  INTEROP_QUIC=./interop-quic; export INTEROP_QUIC; \
-  WOLF_DTLS=./wolf-dtls; export WOLF_DTLS;
+# Calls libgcrypt's KEM interface directly to check it against the FIPS 203
+# vectors.
+test_mlkem_CFLAGS = $(AM_CFLAGS) $(LIBGCRYPT_CFLAGS)
+test_mlkem_LDADD = $(LDADD) $(LIBGCRYPT_LIBS)
 
-wolf_dtls_SOURCES = wolf-dtls.c
-interop_dtls_SOURCES = interop-dtls.c
-interop_quic_SOURCES = interop-quic.c
-wolf_dtls_CFLAGS = $(AM_CFLAGS) $(WOLFSSL_CFLAGS)
-wolf_dtls_LDADD = $(WOLFSSL_LIBS)
+# It uses the library's internals, which a shared library does not export.
+test_conn_int_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/src
+test_conn_int_LDFLAGS = -static
+test_cc_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/src
+test_cc_LDFLAGS = -static
+test_qlog_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/src
+test_qlog_LDFLAGS = -static
 
-EXTRA_DIST = interop-quic.sh interop-dtls.sh interop-dtls12.sh interop.sh interop-util.h tst-util.h tst-x509.h tst-fix12.h tst-tlspeer.h vectors.h vectors-tls.h vectors-resume.h
+EXTRA_DIST = tst-qkv.h tst-util.h tst-x509.h tst-fix12.h tst-tlspeer.h vectors.h vectors-tls.h vectors-resume.h vectors-mlkem.h vectors-mldsa.h tst-mldsa-cert.h tst-qlogcheck.h

@@ -3,16 +3,16 @@
    This file is part of quickstep.
 
    quickstep is free software: you can redistribute it and/or modify it
-   under the terms of the GNU Lesser General Public License as published
+   under the terms of the GNU General Public License as published
    by the Free Software Foundation, either version 3 of the License, or
    (at your option) any later version.
 
    quickstep is distributed in the hope that it will be useful, but
    WITHOUT ANY WARRANTY; without even the implied warranty of
    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
-   Lesser General Public License for more details.
+   General Public License for more details.
 
-   You should have received a copy of the GNU Lesser General Public
+   You should have received a copy of the GNU General Public
    License along with this program.  If not, see
    <https://www.gnu.org/licenses/>.  */
 
@@ -45,6 +45,7 @@ main (void)
 #else
 
 #include "tst-fix12.h"
+#include "tst-mldsa-cert.h"
 
 #define MAXQ 512
 
@@ -62,6 +63,7 @@ struct side
   char app[64][80];		/* Application messages received.  */
   int n_app;
   int sent;			/* Datagrams this side produced.  */
+  uint64_t connected_at;	/* When the handshake completed.  */
 };
 
 struct pkt
@@ -145,6 +147,7 @@ ev_connected (void *u, const gq_tls_info *i)
   struct side *s = u;
 
   s->connected = 1;
+  s->connected_at = s->net->now;
   s->info = *i;
   return 0;
 }
@@ -170,13 +173,27 @@ ev_closed (void *u, int error, int alert)
   s->close_alert = alert;
 }
 
+/* Any chain will do: the validation of one with an ML-DSA key in it is
+   GnuTLS's, and an older one cannot (tst_gnutls_validates_mldsa).  */
+static int
+accept_chain (void *u, const gq_slice *chain, size_t n, const char *name)
+{
+  (void) u; (void) chain; (void) n; (void) name;
+  return 0;
+}
+
 struct opts
 {
   struct ident *server_id;
+  const gq_slice *chain;	/* Its whole chain, if longer than one.  */
+  size_t n_chain;
+  int no_validate;		/* The client accepts any chain (a callback).  */
   const uint16_t *csuites;
   size_t n_csuites;
   const uint16_t *cgroups;
   size_t n_cgroups;
+  const uint16_t *sgroups;	/* The server's, and the listener's.  */
+  size_t n_sgroups;
   const gq_tls_session *resume;
   gq_ticket_keys *keys;
   enum gq_client_auth auth;
@@ -227,16 +244,21 @@ net_new (const struct opts *o)
       cc.client_key = o->client_id->key;
     }
   ev.user = &n->s[0];
+  if (o->no_validate)
+    ev.verify_peer = accept_chain;
   CHECK_EQ (gq_dtls_client_new (&n->s[0].d, &cc, &ev, &o->params), GQ_OK);
+  ev.verify_peer = NULL;
 
   if (!o->no_server)
     {
       memset (&sc, 0, sizeof sc);
       memset (&creds, 0, sizeof creds);
-      creds.chain = sid->chain;
-      creds.n_chain = 1;
+      creds.chain = o->chain ? o->chain : sid->chain;
+      creds.n_chain = o->chain ? o->n_chain : 1;
       creds.key = sid->key;
       sc.credentials = creds;
+      sc.groups = o->sgroups;
+      sc.n_groups = o->n_sgroups;
       sc.ticket_keys = o->keys;
       sc.client_auth = o->auth;
       sc.client_trust = fx_trust;
@@ -927,6 +949,174 @@ test_cookie_handshake (void)
     }
 }
 
+/* A pure ML-KEM group over DTLS 1.3: as a hybrid's, its share is too big for
+   a first hello a stateless server must judge, so the client sends none
+   and the retry asks for the group.  With the cookie listener in front the
+   client lists X25519 as well, whose small share is the first hello's
+   (a hello with no share at all is shorter than the retry that answers it,
+   and the listener never answers with more than it was sent); without the
+   listener a client with the pure group alone works.  */
+static void
+test_pure_groups (void)
+{
+  static const uint16_t pure[] = { GQ_GROUP_MLKEM512, GQ_GROUP_MLKEM768,
+                                   GQ_GROUP_MLKEM1024 };
+  size_t i;
+  int cookie;
+
+  for (i = 0; i < 3; i++)
+    for (cookie = 0; cookie < 2; cookie++)
+      {
+        struct opts o;
+        struct net *n;
+        uint16_t both[2] = { GQ_GROUP_X25519, pure[i] };
+
+        memset (&o, 0, sizeof o);
+        o.cookie = cookie;
+        o.cgroups = cookie ? both : pure + i;
+        o.n_cgroups = cookie ? 2 : 1;
+        o.sgroups = pure + i;
+        o.n_sgroups = 1;
+        o.server_id = &fx_rsa;
+        n = net_new (&o);
+        CHECK_EQ (gq_dtls_start (n->s[0].d, n->now), GQ_OK);
+        run (n, 20000);
+        if (cookie)
+          {
+            CHECK_EQ (n->replies, 1);
+            CHECK_EQ (n->accepts, 1);
+          }
+        CHECK (n->s[0].connected && n->s[1].connected);
+        expect_ok (n);
+        CHECK_EQ (n->s[0].info.hello_retry, 1);
+        CHECK_EQ (n->s[0].info.group, pure[i]);
+        CHECK_EQ (n->s[1].info.group, pure[i]);
+        exchange (n, 5, 1);
+        net_free (n);
+      }
+}
+
+/* ---- Large flights: ML-DSA's sizes ---- */
+
+struct lossy
+{
+  uint32_t st;
+  unsigned pct;
+};
+
+static int
+lose_seeded (struct net *n, int from, int index, void *u)
+{
+  struct lossy *l = u;
+
+  (void) n; (void) from; (void) index;
+  l->st = l->st * 1664525u + 1013904223u;
+  return (unsigned) ((l->st >> 12) % 100) < l->pct;
+}
+
+/* A DTLS 1.3 handshake whose server flight (two certificates of 4 to 15
+   KB, a CertificateVerify of up to 4.6 KB) takes ten to twenty datagrams
+   and is retransmitted as a whole, with the ACKs of RFC 9147 section 7:
+   clean, with loss, with reordering and with duplication, behind the
+   cookie listener and without.  The client accepts any chain by a
+   callback if VALIDATE is 0: the chain is the thing under test, not what
+   GnuTLS thinks of it.  */
+static void
+flights (int mode, int validate)
+{
+  static const unsigned schemes[] = { GQ_SIG_MLDSA44, GQ_SIG_MLDSA65,
+                                      GQ_SIG_MLDSA87 };
+  static struct tst_mlchain ch;
+  static struct ident id;
+  size_t i, k;
+  int cookie;
+  /* Loss percent, reorder, duplicate.  */
+  static const struct { unsigned loss; int reorder, dup; } modes[] = {
+    { 0, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 }, { 5, 0, 0 }, { 15, 0, 0 },
+    { 10, 1, 1 }
+  };
+
+  for (i = 0; i < 3; i++)
+    {
+      CHECK_EQ (tst_make_mldsa_chain (&ch, schemes[i], &fx_ca, "example.test",
+                                      mode), 0);
+      memset (&id, 0, sizeof id);
+      id.key = ch.key;
+      id.chain[0] = ch.chain[0];
+      for (cookie = 0; cookie < 2; cookie++)
+        for (k = 0; k < sizeof modes / sizeof modes[0]; k++)
+          {
+            unsigned seed;
+
+            for (seed = 1; seed <= (modes[k].loss ? 4u : 1u); seed++)
+              {
+                struct opts o;
+                struct net *n;
+                struct lossy l = { seed * 2654435761u, modes[k].loss };
+
+                memset (&o, 0, sizeof o);
+                o.server_id = &id;
+                o.chain = ch.chain;
+                o.n_chain = 2;
+                o.no_validate = !validate;
+                o.cookie = cookie;
+                o.params.max_retransmits = 12;	/* Loss, not death.  */
+                n = net_new (&o);
+                n->reorder = modes[k].reorder;
+                n->dup_all = modes[k].dup;
+                if (modes[k].loss)
+                  {
+                    n->lose = lose_seeded;
+                    n->lose_user = &l;
+                  }
+                if (!handshake (n, 600000))
+                  fprintf (stderr, "dtls flight: set %zu cookie %d loss %u%% "
+                           "reorder %d dup %d seed %u: no handshake\n", i,
+                           cookie, modes[k].loss, modes[k].reorder,
+                           modes[k].dup, seed);
+                n->lose = NULL;
+                if (n->s[0].connected && n->s[1].connected)
+                  {
+                    run (n, 20000);
+                    expect_ok (n);
+                    exchange (n, 3, !modes[k].reorder);
+                    /* A clean path needs no retransmission: the server's
+                       flight is more than ten datagrams.  */
+                    if (!modes[k].loss && !modes[k].reorder && !modes[k].dup)
+                      {
+                        CHECK (n->s[1].sent >= 10);
+                        /* The whole flight is within one round trip of
+                           20 ms (nothing paces or limits it, unlike
+                           QUIC), and the cookie costs one more.  */
+                        CHECK (n->s[0].connected_at - 1000
+                               <= (cookie ? 45u : 25u));
+                        CHECK (n->s[1].connected_at - 1000
+                               <= (cookie ? 55u : 35u));
+                      }
+                  }
+                else
+                  CHECK (0);
+                net_free (n);
+              }
+          }
+      tst_free_mldsa_chain (&ch);
+    }
+}
+
+static void
+test_mldsa_flights (void)
+{
+  int real = tst_mldsa_ready (tst_gnutls_validates_mldsa (),
+                              "the large flights with real ML-DSA keys");
+
+  flights (TST_CHAIN_CLASSIC, 1);	/* Any GnuTLS validates it.  */
+  flights (TST_CHAIN_CLASSIC, 0);
+  flights (TST_CHAIN_ML, 0);		/* A real key, accepted by a callback.  */
+  if (real)
+    flights (TST_CHAIN_ML, 1);
+}
+
+
 static void
 test_cookie_loss (void)
 {
@@ -1152,12 +1342,258 @@ test_listener (void)
   net_free (n);
 }
 
+/* ---- Cleartext records are unauthenticated: they must not hurt ---- */
+
+/* An epoch 0 handshake record: TYPE with a LENGTH byte message, fragment OFF
+   of FLEN bytes of 0xaa (or none, for a HelloRequest-like empty message).  */
+static size_t
+spoof_hs (uint8_t *out, unsigned type, unsigned length, unsigned msgseq,
+          unsigned off, unsigned flen, uint64_t recseq)
+{
+  size_t i = 0;
+  int k;
+
+  out[i++] = 22;
+  out[i++] = 0xfe;
+  out[i++] = 0xfd;
+  out[i++] = 0;
+  out[i++] = 0;
+  for (k = 5; k >= 0; k--)
+    out[i++] = (uint8_t) (recseq >> (8 * k));
+  out[i++] = 0;
+  out[i++] = (uint8_t) (12 + flen);
+  out[i++] = (uint8_t) type;
+  out[i++] = 0;
+  out[i++] = (uint8_t) (length >> 8);
+  out[i++] = (uint8_t) length;
+  out[i++] = (uint8_t) (msgseq >> 8);
+  out[i++] = (uint8_t) msgseq;
+  out[i++] = 0;
+  out[i++] = 0;
+  out[i++] = (uint8_t) off;
+  out[i++] = 0;
+  out[i++] = 0;
+  out[i++] = (uint8_t) flen;
+  memset (out + i, 0xaa, flen);
+  return i + flen;
+}
+
+/* After the handshake, anyone who can guess a message_seq can send a
+   cleartext handshake message: it is not for us, and must not end the
+   association.  */
+static void
+test_spoofed_cleartext_after_handshake (void)
+{
+  int cookie, target;
+
+  for (cookie = 0; cookie < 2; cookie++)
+    for (target = 0; target < 2; target++)
+      {
+        struct opts o;
+        struct net *n;
+        unsigned k;
+
+        memset (&o, 0, sizeof o);
+        o.cookie = cookie;
+        n = net_new (&o);
+        CHECK (handshake (n, 20000));
+        run (n, 20000);
+        expect_ok (n);
+        for (k = 0; k < 20; k++)
+          {
+            uint8_t d[64];
+            size_t l = spoof_hs (d, 0, 0, k, 0, 0, 5000 + k);
+
+            gq_dtls_receive (n->s[target].d, d, l, n->now);
+          }
+        CHECK_EQ (n->s[0].closed, 0);
+        CHECK_EQ (n->s[1].closed, 0);
+        exchange (n, 3, 1);
+        net_free (n);
+      }
+}
+
+/* Two cleartext fragments of the same message that disagree are an attack
+   or a corruption, not a reason to give up on the peer: the real message
+   follows.  */
+static void
+test_spoofed_fragments_mid_handshake (void)
+{
+  struct opts o;
+  struct net *n;
+  uint8_t d[200];
+  size_t l;
+
+  memset (&o, 0, sizeof o);
+  n = net_new (&o);
+  l = spoof_hs (d, 1, 100, 0, 0, 10, 0);
+  gq_dtls_receive (n->s[1].d, d, l, n->now);
+  l = spoof_hs (d, 1, 101, 0, 10, 10, 1);
+  gq_dtls_receive (n->s[1].d, d, l, n->now + 1);
+  CHECK_EQ (n->s[1].closed, 0);
+  /* A genuine handshake still completes: the poisoned message is dropped
+     and the client's retransmission starts afresh.  */
+  n->now += 100;
+  CHECK (handshake (n, 60000));
+  expect_ok (n);
+  net_free (n);
+}
+
+/* A cleartext ACK may only acknowledge cleartext records: otherwise a
+   forged one silences the retransmission of a protected flight.  */
+static void
+test_spoofed_cleartext_ack (void)
+{
+  struct opts o;
+  struct net *n;
+  uint8_t c[400];
+  size_t i, k, q, N = 20;
+  uint64_t before;
+
+  memset (&o, 0, sizeof o);
+  o.cgroups = x25519;
+  o.n_cgroups = 1;
+  n = net_new (&o);
+  CHECK_EQ (gq_dtls_start (n->s[0].d, n->now), GQ_OK);
+  for (q = 0; q < (size_t) n->nq; q++)
+    if (n->q[q].to == 1)
+      gq_dtls_receive (n->s[1].d, n->q[q].data, n->q[q].len, n->now);
+  before = gq_dtls_deadline (n->s[1].d);
+  CHECK (before != 0);
+  /* A plaintext ACK naming epoch 2 records 0..N-1 (and epoch 0 ones).  */
+  c[0] = 26;
+  c[1] = 0xfe;
+  c[2] = 0xfd;
+  memset (c + 3, 0, 8);
+  c[10] = 7;
+  c[11] = (uint8_t) ((2 + 16 * N) >> 8);
+  c[12] = (uint8_t) (2 + 16 * N);
+  c[13] = (uint8_t) ((16 * N) >> 8);
+  c[14] = (uint8_t) (16 * N);
+  for (k = 0, i = 15; k < N; k++)
+    {
+      memset (c + i, 0, 16);
+      c[i + 7] = (k < 4) ? 0 : 2;
+      c[i + 15] = (uint8_t) (k < 4 ? k : k - 4);
+      i += 16;
+    }
+  gq_dtls_receive (n->s[1].d, c, i, n->now + 5);
+  CHECK (gq_dtls_deadline (n->s[1].d) != 0);
+  net_free (n);
+}
+
+/* A cleartext alert record (epoch 0) of LEVEL and CODE.  */
+static size_t
+spoof_alert (uint8_t *out, unsigned level, unsigned code, uint64_t recseq)
+{
+  size_t i = 0;
+  int k;
+
+  out[i++] = 21;
+  out[i++] = 0xfe;
+  out[i++] = 0xfd;
+  out[i++] = 0;
+  out[i++] = 0;
+  for (k = 5; k >= 0; k--)
+    out[i++] = (uint8_t) (recseq >> (8 * k));
+  out[i++] = 0;
+  out[i++] = 2;
+  out[i++] = (uint8_t) level;
+  out[i++] = (uint8_t) code;
+  return i;
+}
+
+/* In DTLS 1.3, as in TLS 1.3, the level is implicit in the alert (RFC 8446
+   section 6): everything but close_notify and user_canceled is an error
+   even at warning level, and user_canceled, a closure alert that should
+   be followed by close_notify, does not end the association.  Cleartext
+   alerts are what is honoured before the keys exist.  */
+static void
+test_alerts_by_type (void)
+{
+  uint8_t d[32];
+  size_t l;
+  struct opts o;
+  struct net *n;
+  int target, level;
+
+  memset (&o, 0, sizeof o);
+  for (target = 0; target < 2; target++)
+    {
+      /* user_canceled, whatever its level: the handshake completes.  */
+      for (level = 1; level <= 2; level++)
+        {
+          n = net_new (&o);
+          if (target == 0)
+            CHECK_EQ (gq_dtls_start (n->s[0].d, n->now), GQ_OK);
+          l = spoof_alert (d, (unsigned) level, GQ_ALERT_USER_CANCELED, 10);
+          gq_dtls_receive (n->s[target].d, d, l, n->now);
+          CHECK_EQ (n->s[target].closed, 0);
+          if (target == 0)
+            run (n, 20000);
+          else
+            CHECK (handshake (n, 20000));
+          expect_ok (n);
+          exchange (n, 3, 1);
+          net_free (n);
+        }
+      /* Anything else ends it, warning level or not.  */
+      for (level = 1; level <= 2; level++)
+        {
+          n = net_new (&o);
+          if (target == 0)
+            CHECK_EQ (gq_dtls_start (n->s[0].d, n->now), GQ_OK);
+          l = spoof_alert (d, (unsigned) level, 112, 11);
+          gq_dtls_receive (n->s[target].d, d, l, n->now);
+          CHECK_EQ (n->s[target].closed, 1);
+          CHECK_EQ (n->s[target].close_alert, 112);
+          CHECK (n->s[target].close_err < 0);
+          net_free (n);
+        }
+    }
+}
+
+/* An empty write puts nothing on the wire, as for the stream transports:
+   the receiver drops a zero-length record unseen, so there is nothing to
+   deliver and a datagram (and a sequence number) would be wasted.  */
+static void
+test_empty_send (void)
+{
+  struct opts o;
+  struct net *n;
+  int side, sent, total;
+
+  memset (&o, 0, sizeof o);
+  n = net_new (&o);
+  CHECK (handshake (n, 20000));
+  run (n, 20000);
+  expect_ok (n);
+  for (side = 0; side < 2; side++)
+    {
+      sent = n->s[side].sent;
+      total = n->total;
+      CHECK_EQ (gq_dtls_send (n->s[side].d, NULL, 0), GQ_OK);
+      CHECK_EQ (gq_dtls_send (n->s[side].d, (const uint8_t *) "", 0), GQ_OK);
+      CHECK_EQ (n->s[side].sent, sent);
+      CHECK_EQ (n->total, total);
+      CHECK_EQ (n->nq, 0);
+    }
+  run (n, 5000);
+  CHECK_EQ (n->s[0].n_app + n->s[1].n_app, 0);
+  /* The association is unharmed and the next real message is the first.  */
+  exchange (n, 3, 1);
+  CHECK_EQ (n->s[0].closed + n->s[1].closed, 0);
+  net_free (n);
+}
+
 int
 main (void)
 {
   gq_crypto_init ();
   fx_setup ();
   test_cookie_handshake ();
+  test_pure_groups ();
+  test_mldsa_flights ();
   test_cookie_loss ();
   test_listener ();
   test_handshakes ();
@@ -1171,6 +1607,11 @@ main (void)
   test_client_auth ();
   test_key_update ();
   test_noise ();
+  test_spoofed_cleartext_after_handshake ();
+  test_spoofed_fragments_mid_handshake ();
+  test_spoofed_cleartext_ack ();
+  test_alerts_by_type ();
+  test_empty_send ();
   TST_DONE ();
 }
 

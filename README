@@ -38,7 +38,7 @@ Pre-alpha.  What exists today:
   tickets  stateless session ticket key ring; PSK resumption in the
            handshake engines (RFC 8448 section 4 reproduced)
   sign     private key loading and CertificateVerify signatures
-           (GnuTLS backend; ML-DSA needs a backend that has it)
+           (GnuTLS backend for the classical keys; ML-DSA is libgcrypt's)
   trust    trust anchors and certificate chain validation (GnuTLS
            backend behind a replaceable interface)
   policy   the closed set of versions, suites, groups and signature
@@ -92,17 +92,20 @@ Pre-alpha.  What exists today:
   conn     QUIC connection: handshake over CRYPTO frames, packet number
            spaces, ACKs, RTT, loss detection and probe timeouts,
            streams, flow control, connection IDs, key update, idle
-           timeout, close and stateless reset; NewReno congestion control
-           (RFC 9002 section 7); interoperating with quiche
+           timeout, close and stateless reset; CUBIC or NewReno congestion
+           control with HyStart++ and pacing (RFC 9002 section 7, RFC 9438,
+           RFC 9406); path MTU discovery (RFC 9000 section 14.3, RFC 8899); ECN
+           (RFC 9000 section 13.4, RFC 9002 section 7.1),
+           for an application that passes on the ECN field of datagrams;
+           qlog events as lines of text; interoperating with quiche
 
-Not yet written: pacing and ECN, the server's
-preferred_address, and the HTTP/3 and DoQ examples.  See the manual
+Not yet written: the HTTP/3 and DoQ examples.  See the manual
 (doc/quickstep.texi) for the design, security policy and roadmap.
 
 Building
 --------
 
-Requires libgcrypt >= 1.11 and, by default, GnuTLS >= 3.8.
+Requires libgcrypt >= 1.12 and, by default, GnuTLS >= 3.8.
 
   ./autogen.sh        # only when building from a repository checkout
   ./configure
@@ -121,9 +124,15 @@ Licence
 -------
 
 quickstep is free software: you can redistribute it and/or modify it under
-the terms of the GNU Lesser General Public License as published by the
-Free Software Foundation, either version 3 of the License, or (at your
-option) any later version.  See COPYING.LESSER and COPYING.
+the terms of the GNU General Public License as published by the Free
+Software Foundation, either version 3 of the License, or (at your option)
+any later version.  See COPYING.
+
+It is released under the GPL, not the LGPL: a program that links against
+libquickstep is a combined work and must itself be distributed under the
+GPL, or a licence compatible with it, when it is distributed.  The
+libraries it builds on, libgcrypt and GnuTLS, are LGPL version 2.1 or later
+and are compatible with this.
 
 Copyright is held by the authors until assigned to the Free Software
 Foundation.  Contributions will need a copyright assignment before they

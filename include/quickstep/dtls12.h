@@ -3,16 +3,16 @@
    This file is part of quickstep.
 
    quickstep is free software: you can redistribute it and/or modify it
-   under the terms of the GNU Lesser General Public License as published
+   under the terms of the GNU General Public License as published
    by the Free Software Foundation, either version 3 of the License, or
    (at your option) any later version.
 
    quickstep is distributed in the hope that it will be useful, but
    WITHOUT ANY WARRANTY; without even the implied warranty of
    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
-   Lesser General Public License for more details.
+   General Public License for more details.
 
-   You should have received a copy of the GNU Lesser General Public
+   You should have received a copy of the GNU General Public
    License along with this program.  If not, see
    <https://www.gnu.org/licenses/>.  */
 
@@ -26,7 +26,7 @@
    the handshake fragmentation and reassembly of dtlshs.h.
 
    The security profile is that of TLS 1.2 here (tls12.h): ECDHE on
-   secp256r1 with AEAD suites, mandatory extended master secret and secure
+   secp256r1 or x25519 with AEAD suites, mandatory extended master secret and secure
    renegotiation indication, RFC 5077 tickets only, no renegotiation.
    There is no rekeying in DTLS 1.2: an AES-GCM direction that reaches
    2^24 records closes the association.
@@ -104,7 +104,8 @@ int gq_dtls12_receive (gq_dtls12 *c, const uint8_t *dgram, size_t len,
                        uint64_t now);
 
 /* Send LEN bytes as one record; GQ_ERR_BUFSIZE if more than
-   gq_dtls12_max_payload.  Only after the connected event.  */
+   gq_dtls12_max_payload.  An empty write sends nothing.  Only after the
+   connected event.  */
 int gq_dtls12_send (gq_dtls12 *c, const uint8_t *data, size_t len);
 size_t gq_dtls12_max_payload (const gq_dtls12 *c);
 

@@ -3,16 +3,16 @@
    This file is part of quickstep.
 
    quickstep is free software: you can redistribute it and/or modify it
-   under the terms of the GNU Lesser General Public License as published
+   under the terms of the GNU General Public License as published
    by the Free Software Foundation, either version 3 of the License, or
    (at your option) any later version.
 
    quickstep is distributed in the hope that it will be useful, but
    WITHOUT ANY WARRANTY; without even the implied warranty of
    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
-   Lesser General Public License for more details.
+   General Public License for more details.
 
-   You should have received a copy of the GNU Lesser General Public
+   You should have received a copy of the GNU General Public
    License along with this program.  If not, see
    <https://www.gnu.org/licenses/>.  */
 
@@ -28,6 +28,7 @@
 #include <quickstep/endpoint.h>
 
 #include "tst-util.h"
+#include "tst-qlogcheck.h"
 
 #ifndef HAVE_GNUTLS
 
@@ -58,6 +59,7 @@ struct capp
   size_t out_total[4], out_done[4];
   int stream_used[4];
   int connected, closed, done, mig;
+  int pref_events, pref_take;	/* Offers of a preferred address; take up.  */
   gq_conn_close_info ci;
   gq_tls_session sess;
   int have_sess, early_bytes, early_result;
@@ -77,6 +79,105 @@ struct node
   uint64_t now_hook;
 };
 
+/* What an endpoint's qlog callback is given.  One callback serves every
+   connection of the endpoint, so it is told which by the connection; events
+   of no connection arrive without one.  */
+struct esink
+{
+  unsigned long events;
+  int bad_event, bad_first, bad_null, bad_order;
+  uint64_t last_t;
+  const gq_conn *seen[512];
+  size_t nseen;
+  struct
+  {
+    char name[48];
+    char *fields;
+  } nul[64];
+  size_t nnul;
+};
+
+static unsigned long g_seen[64];
+
+static void
+esink_cb (void *user, const gq_conn *conn, uint64_t t, const char *name,
+          const char *fields, size_t len)
+{
+  struct esink *k = user;
+  char where[200];
+  const char *err;
+  size_t i;
+
+  k->events++;
+  for (i = 0; qc_events[i]; i++)
+    if (!strcmp (name + 5, qc_events[i]))
+      g_seen[i]++;
+  if (t < k->last_t)
+    k->bad_order++;
+  k->last_t = t;
+  err = qc_check (name, fields, len, where, sizeof where);
+  if (err)
+    {
+      fprintf (stderr, "qlog event not as the draft says (%s: %s): %s %s\n",
+               err, where, name, fields);
+      k->bad_event++;
+    }
+  if (conn == NULL)
+    {
+      /* Only what belongs to no connection.  */
+      if (strcmp (name, "quic:server_listening")
+          && strcmp (name, "quic:udp_datagrams_received")
+          && strcmp (name, "quic:udp_datagrams_sent")
+          && strcmp (name, "quic:packet_dropped")
+          && strcmp (name, "quic:packet_sent"))
+        {
+          fprintf (stderr, "%s without a connection\n", name);
+          k->bad_null++;
+        }
+      if (k->nnul < 64)
+        {
+          snprintf (k->nul[k->nnul].name, sizeof k->nul[0].name, "%s", name);
+          k->nul[k->nnul].fields = strdup (fields);
+          k->nnul++;
+        }
+      return;
+    }
+  for (i = 0; i < k->nseen; i++)
+    if (k->seen[i] == conn)
+      return;
+  /* The first event of a connection.  */
+  if (strcmp (name, "quic:connection_started") != 0)
+    {
+      fprintf (stderr, "connection begins with %s\n", name);
+      k->bad_first++;
+    }
+  if (k->nseen < 512)
+    k->seen[k->nseen++] = conn;
+}
+
+static void
+esink_free (struct esink *k)
+{
+  size_t i;
+
+  for (i = 0; i < k->nnul; i++)
+    free (k->nul[i].fields);
+  memset (k, 0, sizeof *k);
+}
+
+/* The events without a connection called NAME, containing TEXT.  */
+static size_t
+esink_null (const struct esink *k, const char *name, const char *text)
+{
+  size_t i, c = 0;
+
+  for (i = 0; i < k->nnul; i++)
+    if (!strcmp (k->nul[i].name, name)
+        && (text == NULL || strstr (k->nul[i].fields, text)))
+      c++;
+  return c;
+}
+
 struct pkt
 {
   int to;
@@ -84,6 +185,7 @@ struct pkt
   gq_path from;
   size_t len;
   uint8_t d[2048];
+  int ecn;			/* The ECN field it arrives with.  */
 };
 
 struct net
@@ -95,6 +197,19 @@ struct net
   unsigned loss_pct;
   struct node node[MAXNODES];
   int retries, resets, dropped, total;
+  /* The first long header datagram a client sends once it has been given
+     the server's connection ID (its DCID differs from the first one's).  */
+  uint8_t first_dcid[GQ_MAX_CID_LEN];
+  size_t first_dcid_len;
+  uint8_t late[2048];
+  size_t late_len;
+  struct esink qs[MAXNODES];	/* What each node's endpoint logged.  */
+  /* A client's 0-RTT packet that comes coalesced after its Initial is sent
+     ahead of it in a datagram of its own, with the Initial's datagram
+     emptied of it.  */
+  int early_first, early_split;
+  gq_addr addr2;		/* The server's preferred address.  */
+  uint64_t bytes_addr2;		/* Sent to it.  */
 };
 
 static uint8_t
@@ -170,6 +285,22 @@ ev_migrated (void *u, const gq_path *p)
 }
 
 static void
+ev_preferred (void *u, const gq_preferred_address *pa)
+{
+  struct capp *a = u;
+  gq_path np;
+
+  (void) pa;
+  a->pref_events++;
+  if (!a->pref_take)
+    return;
+  np.local = a->node->addr;
+  np.remote = a->node->net->addr2;
+  a->pref_take = gq_conn_migrate_preferred (a->c, a->node->net->now, &np)
+                 == GQ_OK ? 0 : -1;
+}
+
+static void
 ev_ticket (void *u, const gq_tls_ticket *t, uint32_t version)
 {
   struct capp *a = u;
@@ -198,6 +329,7 @@ fill_events (gq_conn_events *e, struct capp *a)
   e->stream_data = ev_data;
   e->closed = ev_closed;
   e->migrated = ev_migrated;
+  e->preferred_address = ev_preferred;
   e->ticket = ev_ticket;
   e->early_data_result = ev_early_result;
 }
@@ -285,6 +417,8 @@ node_by_addr (struct net *net, const gq_addr *a)
 {
   int i;
 
+  if (net->addr2.len && same (&net->addr2, a))
+    return &net->node[0];
   for (i = 0; i < MAXNODES; i++)
     if (net->node[i].ep && same (&net->node[i].ext, a))
       return &net->node[i];
@@ -296,7 +430,7 @@ node_by_addr (struct net *net, const gq_addr *a)
 
 static void
 enqueue (struct net *net, struct node *from, const uint8_t *d, size_t len,
-         const gq_path *to)
+         const gq_path *to, int ecn)
 {
   struct node *dest = node_by_addr (net, &to->remote);
   struct pkt *p;
@@ -305,19 +439,84 @@ enqueue (struct net *net, struct node *from, const uint8_t *d, size_t len,
   (void) index;
   if (from == &net->node[0] && (d[0] & 0xf0) == 0xf0)
     net->retries++;
+  if (from != &net->node[0] && (d[0] & 0x80) && len >= 1200 && len <= 2048
+      && net->late_len == 0 && d[5] <= GQ_MAX_CID_LEN)
+    {
+      if (net->first_dcid_len == 0)
+        {
+          net->first_dcid_len = d[5];
+          memcpy (net->first_dcid, d + 6, d[5]);
+        }
+      else if (d[5] != net->first_dcid_len
+               || memcmp (net->first_dcid, d + 6, d[5]) != 0)
+        {
+          net->late_len = len;
+          memcpy (net->late, d, len);
+        }
+    }
   if (dest == NULL || (net->loss_pct && rnd (net) % 100 < net->loss_pct))
     {
       net->dropped++;
       return;
+    }
+  if (net->early_first && from != &net->node[0] && (d[0] & 0x80)
+      && len >= 1200)
+    {
+      gq_long_header h;
+
+      /* Initial, then a 0-RTT packet: the 0-RTT one goes first, alone.  */
+      if (gq_long_header_parse (d, len, &h) == GQ_OK && h.packet_len < len
+          && (d[h.packet_len] & 0xb0) == 0x90)	/* Long, QUIC v1 0-RTT.  */
+        {
+          uint8_t rest[2048];
+          size_t rl = len - h.packet_len;
+
+          memcpy (rest, d + h.packet_len, rl);
+          int ahead_of_all = net->early_first == 2;
+
+          net->early_first = 0;
+          net->early_split++;
+          enqueue (net, from, rest, rl, to, ecn);
+          if (ahead_of_all)
+            {
+              /* Not just ahead of this Initial but of the first: it comes
+                 before the server has a connection at all.  */
+              struct pkt last = net->q[net->nq - 1];
+              int first = 0;
+
+              while (first < net->nq - 1 && net->q[first].to != 0)
+                first++;
+              memmove (&net->q[first + 1], &net->q[first],
+                       (size_t) (net->nq - 1 - first) * sizeof net->q[0]);
+              net->q[first] = last;
+            }
+          {
+            uint8_t head[2048];
+
+            memcpy (head, d, len);
+            memset (head + h.packet_len, 0, rl);
+            enqueue (net, from, head, len, to, ecn);
+          }
+          return;
+        }
     }
   CHECK (net->nq < MAXQ);
   p = &net->q[net->nq++];
   p->to = (int) (dest - net->node);
   p->at = net->now + net->latency;
   p->len = len;
+  p->ecn = ecn;
   memcpy (p->d, d, len);
   p->from.local = dest->addr;
   p->from.remote = from->ext;	/* What the receiver sees.  */
+  /* By the server's second address, to it or from it.  */
+  if (net->addr2.len && same (&net->addr2, &to->remote))
+    {
+      p->from.local = net->addr2;
+      net->bytes_addr2 += len;
+    }
+  if (from == &net->node[0] && net->addr2.len && same (&net->addr2, &to->local))
+    p->from.remote = net->addr2;
 }
 
 static void
@@ -376,7 +575,7 @@ flush (struct net *net)
       uint8_t buf[2048];
       size_t len;
       gq_path to;
-      int guard = 0;
+      int guard = 0, ecn;
 
       if (n->ep == NULL)
         continue;
@@ -384,11 +583,13 @@ flush (struct net *net)
       while (guard++ < 500)
         {
           memset (&to, 0, sizeof to);
-          CHECK_EQ (gq_endpoint_send (n->ep, net->now, buf, sizeof buf, &len,
-                                      &to), GQ_OK);
+          ecn = -1;
+          CHECK_EQ (gq_endpoint_send_ecn (n->ep, net->now, buf, sizeof buf,
+                                          &len, &to, &ecn), GQ_OK);
           if (len == 0)
             break;
-          enqueue (net, n, buf, len, &to);
+          CHECK (ecn >= GQ_ECN_NOT_ECT && ecn <= GQ_ECN_CE);
+          enqueue (net, n, buf, len, &to, ecn);
         }
     }
 }
@@ -436,8 +637,8 @@ run (struct net *net, int (*done) (struct net *), uint64_t budget)
                    (size_t) (net->nq - best - 1) * sizeof net->q[0]);
           net->nq--;
           if (net->node[p.to].ep)
-            gq_endpoint_recv (net->node[p.to].ep, net->now, &p.from, p.d,
-                              p.len);
+            gq_endpoint_recv_ecn (net->node[p.to].ep, net->now, &p.from,
+                                  p.ecn, p.d, p.len);
           continue;
         }
       for (i = 0; i < MAXNODES; i++)
@@ -492,6 +693,7 @@ net_new (const gq_endpoint_config *server_cfg, uint32_t seed,
   net->rng = seed;
   net->node[0].net = net->node[1].net = net->node[2].net = net;
   net->node[0].addr = net->node[0].ext = mkaddr ("SRV:443");
+  net->addr2 = mkaddr ("SRV2:443");
   net->node[1].addr = net->node[1].ext = mkaddr ("CLI-1");
   net->node[2].addr = net->node[2].ext = mkaddr ("CLI-2");
   net->node[0].respond = net->node[1].respond = net->node[2].respond = 20000;
@@ -501,6 +703,8 @@ net_new (const gq_endpoint_config *server_cfg, uint32_t seed,
   sc.server = &scfg;
   sc.conn.wall_seconds = sim_wall;
   sc.conn.wall_user = net;
+  sc.conn.qlog = esink_cb;
+  sc.conn.qlog_user = &net->qs[0];
   memset (&se, 0, sizeof se);
   se.user = &net->node[0];
   se.accept = accept ? accept : ep_accept;
@@ -510,11 +714,14 @@ net_new (const gq_endpoint_config *server_cfg, uint32_t seed,
   memset (&cc, 0, sizeof cc);
   cc.conn.wall_seconds = sim_wall;
   cc.conn.wall_user = net;
+  cc.conn.qlog = esink_cb;
+  cc.conn.qlog_user = &net->qs[1];
   memset (&ce, 0, sizeof ce);
   ce.user = &net->node[1];
   ce.done = ep_done;
   CHECK_EQ (gq_endpoint_new (&net->node[1].ep, &cc, &ce), GQ_OK);
   ce.user = &net->node[2];
+  cc.conn.qlog_user = &net->qs[2];
   CHECK_EQ (gq_endpoint_new (&net->node[2].ep, &cc, &ce), GQ_OK);
   return net;
 }
@@ -525,7 +732,18 @@ net_free (struct net *net)
   int i;
 
   for (i = 0; i < MAXNODES; i++)
-    gq_endpoint_free (net->node[i].ep);
+    {
+      struct esink *k = &net->qs[i];
+
+      gq_endpoint_free (net->node[i].ep);
+      /* Everything logged was as the draft says, in order, and every
+         connection began with its connection_started.  */
+      CHECK_EQ (k->bad_event, 0);
+      CHECK_EQ (k->bad_first, 0);
+      CHECK_EQ (k->bad_null, 0);
+      CHECK_EQ (k->bad_order, 0);
+      esink_free (k);
+    }
   free (net);
 }
 
@@ -540,10 +758,22 @@ client_conn (struct net *net, int node, const gq_conn_config *cfg)
   gq_path path;
   int r;
 
+  gq_conn_config own;
+
   fill_events (&ev, a);
   memset (&path, 0, sizeof path);
   path.local = n->addr;
   path.remote = net->node[0].addr;
+  if (cfg)
+    {
+      own = *cfg;
+      if (own.qlog == NULL)
+        {
+          own.qlog = esink_cb;
+          own.qlog_user = &net->qs[node];
+        }
+      cfg = &own;
+    }
   r = gq_endpoint_connect (n->ep, net->now, &ccfg, cfg, &path, &ev, &a->c);
   CHECK_EQ (r, GQ_OK);
   return a;
@@ -604,7 +834,7 @@ all_clients_done (struct net *net)
    arrives in the first flight and the server endpoint sees it as early
    data.  */
 static void
-test_early_data (void)
+run_early_data (int reorder, int limit, int expect_early)
 {
   gq_endpoint_config sc;
   gq_conn_config cc;
@@ -618,6 +848,7 @@ test_early_data (void)
   memset (&sc, 0, sizeof sc);
   sc.tickets = 1;
   sc.early_data = 1;
+  sc.conn.max_buffered_packets = limit;
   memset (&cc, 0, sizeof cc);
   cc.version = GQ_VERSION_1;
   sc.conn.version = GQ_VERSION_1;
@@ -637,6 +868,7 @@ test_early_data (void)
   memset (&path, 0, sizeof path);
   path.local = net->node[1].addr;
   path.remote = net->node[0].addr;
+  net->early_first = reorder;
   CHECK_EQ (gq_endpoint_connect (net->node[1].ep, net->now, &tls2, &cc, &path,
                                  &ev, &b->c), GQ_OK);
   {
@@ -656,10 +888,28 @@ test_early_data (void)
 
     for (k = 0; k < net->node[0].napp; k++)
       early += net->node[0].app[k].early_bytes;
-    CHECK_EQ (early, 40);		/* Two requests of 20 bytes.  */
+    CHECK_EQ (early, expect_early);
   }
   CHECK (b->got[0] == net->node[0].respond && b->got[1] == net->node[0].respond);
+  if (reorder)
+    CHECK_EQ (net->early_split, 1);
   net_free (net);
+}
+
+static void
+test_early_data (void)
+{
+  run_early_data (0, 0, 40);		/* Two requests of 20 bytes.  */
+  /* The 0-RTT packet arrives ahead of the Initial that makes the
+     connection: it is held, and the early data is accepted as it would
+     have been; with no buffering it is lost and the requests are made
+     again after the handshake.  */
+  run_early_data (1, 0, 40);
+  run_early_data (1, -1, 0);
+  /* Ahead of every packet of the client's, so that there is no connection
+     for it to be held by but the endpoint's own care.  */
+  run_early_data (2, 0, 40);
+  run_early_data (2, -1, 0);
 }
 
 static void
@@ -687,6 +937,134 @@ test_many_connections (void)
   net_free (net);
 }
 
+/* The endpoint passes the ECN field of what arrives to the connection and
+   that of what the connection sends on: both ends validate, and the server's
+   connection and the client's count what the other marked.  */
+static void
+test_ecn (void)
+{
+  struct net *net = net_new (NULL, 5, NULL);
+  struct capp *a;
+  gq_conn_stats st;
+
+  a = client_conn (net, 1, NULL);
+  CHECK (run (net, all_clients_done, 60000000));
+  gq_conn_get_stats (a->c, &st);
+  CHECK_EQ (st.ecn_state, GQ_ECN_CAPABLE);
+  CHECK (st.ecn_marked_sent > 0);
+  CHECK (st.ecn_ect0_received > 0);
+  CHECK_EQ (st.ecn_ce_received, 0);
+  net_free (net);
+}
+
+/* The server's offer, made to the first client only.  */
+static gq_addr g_pref_for;
+static unsigned g_pref_calls;
+
+static int
+pref_hook (void *u, const gq_path *client, gq_preferred_address *out)
+{
+  (void) u;
+  g_pref_calls++;
+  if (!same (&client->remote, &g_pref_for))
+    return 0;
+  memset (out, 0, sizeof *out);
+  memset (out->ipv4, 0x0a, 4);
+  out->ipv4_port = 443;
+  return 1;
+}
+
+/* An endpoint offers a preferred address to the clients it chooses, routes
+   what comes to the connection ID that goes with it, and answers for it with
+   a stateless reset when it has lost the connection.  */
+static void
+test_preferred_address (void)
+{
+  gq_endpoint_config sc;
+  gq_endpoint_events se;
+  struct net *net;
+  struct capp *a, *b;
+  gq_path cur;
+  uint64_t before;
+  gq_endpoint *old;
+  static const uint8_t k[32] = { 7, 8, 9 };
+  int i;
+
+  memset (&sc, 0, sizeof sc);
+  memcpy (sc.reset_key, k, 32);
+  sc.have_reset_key = 1;
+  sc.conn.preferred_address = pref_hook;
+  net = net_new (&sc, 9, NULL);
+  g_pref_for = net->node[1].ext;
+  g_pref_calls = 0;
+  a = client_conn (net, 1, NULL);		/* Offered, and takes it up.  */
+  a->pref_take = 1;
+  b = client_conn (net, 2, NULL);		/* Not offered.  */
+  CHECK (run (net, all_clients_done, 60000000));
+  CHECK_EQ (g_pref_calls, 2);			/* Once for each connection.  */
+  CHECK_EQ (a->pref_events, 1);
+  CHECK_EQ (a->pref_take, 0);
+  CHECK_EQ (b->pref_events, 0);
+  CHECK_EQ (gq_conn_get_path (a->c, &cur), GQ_OK);
+  CHECK (same (&cur.remote, &net->addr2));
+  CHECK_EQ (gq_conn_get_path (b->c, &cur), GQ_OK);
+  CHECK (same (&cur.remote, &net->node[0].addr));
+  CHECK_EQ (a->mig, 1);
+  CHECK_EQ (b->mig, 0);
+  CHECK_EQ (a->closed + b->closed, 0);
+  CHECK (net->bytes_addr2 > 0);
+  CHECK_EQ (gq_endpoint_connections (net->node[0].ep), 2);
+  /* More goes by the second address and none of it is lost.  */
+  before = net->bytes_addr2;
+  {
+    uint64_t id;
+
+    uint8_t d[5];
+    size_t j;
+
+    CHECK_EQ (gq_conn_stream_open (a->c, 1, &id), GQ_OK);
+    for (j = 0; j < sizeof d; j++)
+      d[j] = pat (id, j);
+    gq_conn_stream_write (a->c, id, d, sizeof d);
+    run (net, NULL, 1000000);
+    CHECK (net->bytes_addr2 > before);
+    CHECK_EQ (a->closed, 0);
+  }
+  /* The server forgets everything and starts again with the same reset
+     key: the client's next packet, to the second address and the connection
+     ID that came with it, draws a stateless reset whose token is the one it
+     was given with the address.  */
+  old = net->node[0].ep;
+  memset (&se, 0, sizeof se);
+  se.user = &net->node[0];
+  se.accept = ep_refuse;
+  sc.server = &scfg;
+  sc.conn.preferred_address = NULL;
+  sc.conn.wall_seconds = sim_wall;
+  sc.conn.wall_user = net;
+  sc.conn.qlog = esink_cb;
+  sc.conn.qlog_user = &net->qs[0];
+  net->node[0].ep = NULL;
+  gq_endpoint_free (old);
+  CHECK_EQ (gq_endpoint_new (&net->node[0].ep, &sc, &se), GQ_OK);
+  {
+    uint64_t id;
+
+    uint8_t d[5];
+    size_t j;
+
+    CHECK_EQ (gq_conn_stream_open (a->c, 1, &id), GQ_OK);
+    for (j = 0; j < sizeof d; j++)
+      d[j] = pat (id, j);
+    gq_conn_stream_write (a->c, id, d, sizeof d);
+    for (i = 0; i < 20 && !a->closed; i++)
+      run (net, NULL, 500000);
+  }
+  CHECK_EQ (a->closed, 1);
+  CHECK (a->ci.source == GQ_CLOSE_RESET);
+  net_free (net);
+}
+
 static void
 test_retry (void)
 {
@@ -702,6 +1080,16 @@ test_retry (void)
   CHECK (run (net, all_clients_done, 60000000));
   CHECK (net->retries >= 4);
   CHECK_EQ (net->node[0].accepted, 4);
+  /* The endpoint says it is listening, and that it asks for a Retry; the
+     Retry packets it sent belong to no connection.  */
+  CHECK_EQ (esink_null (&net->qs[0], "quic:server_listening",
+                        "retry_required=true"), 1);
+  CHECK (esink_null (&net->qs[0], "quic:packet_sent",
+                     "header.packet_type=retry") >= 4);
+  CHECK (esink_null (&net->qs[0], "quic:packet_sent",
+                     "header.token.raw.length=") >= 4);
+  CHECK (esink_null (&net->qs[0], "quic:packet_dropped", "trigger=rejected")
+         >= 4);
   net_free (net);
 
   /* Retry only when busy: the first two connections skip it.  */
@@ -715,6 +1103,9 @@ test_retry (void)
   client_conn (net, 2, NULL);
   CHECK (run (net, all_clients_done, 60000000));
   CHECK (net->retries >= 1);
+  CHECK_EQ (esink_null (&net->qs[0], "quic:server_listening", NULL), 1);
+  CHECK_EQ (esink_null (&net->qs[0], "quic:server_listening",
+                        "retry_required"), 0);
   net_free (net);
 }
 
@@ -745,6 +1136,16 @@ test_version_negotiation (void)
   CHECK_EQ (b->closed, 1);
   CHECK (b->ci.error == GQ_QERR_VERSION_NEGOTIATION && !b->connected);
   CHECK_EQ (net->node[0].accepted, 1);
+  /* The server's answers: Version Negotiation with the versions it speaks,
+     for an Initial it can not read.  */
+  CHECK (esink_null (&net->qs[0], "quic:packet_sent",
+                     "header.packet_type=version_negotiation") >= 1);
+  CHECK (esink_null (&net->qs[0], "quic:packet_sent",
+                     "supported_versions=00000001") >= 1);
+  CHECK (esink_null (&net->qs[0], "quic:packet_dropped",
+                     "trigger=unsupported") >= 1);
+  /* The client logged receiving it, and the choice it made.  */
+  CHECK (net->qs[1].events > 0);
   net_free (net);
 }
 
@@ -777,6 +1178,8 @@ test_stateless_reset (void)
   sc.server = &scfg;
   sc.conn.wall_seconds = sim_wall;
   sc.conn.wall_user = net;
+  sc.conn.qlog = esink_cb;
+  sc.conn.qlog_user = &net->qs[0];
   net->node[0].ep = NULL;
   gq_endpoint_free (old);
   CHECK_EQ (gq_endpoint_new (&net->node[0].ep, &sc, &se), GQ_OK);
@@ -792,6 +1195,16 @@ test_stateless_reset (void)
   }
   CHECK_EQ (a->closed, 1);
   CHECK (a->ci.source == GQ_CLOSE_RESET);
+  /* The reset the new server sent, and the datagram that drew it, for a
+     connection it does not have.  */
+  CHECK (esink_null (&net->qs[0], "quic:packet_sent",
+                     "header.packet_type=stateless_reset") >= 1);
+  CHECK (esink_null (&net->qs[0], "quic:packet_sent",
+                     "stateless_reset_token=") >= 1);
+  CHECK (esink_null (&net->qs[0], "quic:packet_dropped",
+                     "trigger=connection_unknown") >= 1);
+  /* The client's side of it: the connection closed by the reset.  */
+  CHECK (net->qs[1].events > 0);
   net_free (net);
 
   /* Rate limit: unknown short packets draw at most the configured number
@@ -821,6 +1234,11 @@ test_stateless_reset (void)
         n++;
       }
     CHECK_EQ (n, 3);
+    /* All ten drew a dropped-packet event; only three were answered.  */
+    CHECK_EQ (esink_null (&net->qs[0], "quic:packet_dropped",
+                          "trigger=connection_unknown"), 10);
+    CHECK_EQ (esink_null (&net->qs[0], "quic:packet_sent",
+                          "header.packet_type=stateless_reset"), 3);
     /* The window moves on.  */
     net->now += 1500000;
     gq_endpoint_recv (net->node[0].ep, net->now, &from, pkt, sizeof pkt);
@@ -897,6 +1315,37 @@ test_idle_timeouts (void)
   net_free (net);
 }
 
+/* An Initial for a connection ID the server chose for a connection that has
+   since gone is a late packet of that connection, not a new client: taking
+   it for one would make a connection that can never decrypt it, claiming
+   the old ID, until it idled out.  */
+static void
+test_late_initial (void)
+{
+  struct net *net = net_new (NULL, 13, NULL);
+  struct capp *a;
+  gq_path from;
+  int accepted, i;
+
+  a = client_conn (net, 1, NULL);
+  CHECK (run (net, all_clients_done, 60000000));
+  CHECK (net->late_len >= 1200);
+  CHECK_EQ (net->node[0].accepted, 1);
+  gq_conn_close (a->c, net->now, 1, 0, "done");
+  for (i = 0; i < 20 && gq_endpoint_connections (net->node[0].ep); i++)
+    run (net, NULL, 500000);
+  CHECK_EQ (gq_endpoint_connections (net->node[0].ep), 0);
+  accepted = net->node[0].accepted;
+  memset (&from, 0, sizeof from);
+  from.local = net->node[0].addr;
+  from.remote = net->node[1].ext;
+  gq_endpoint_recv (net->node[0].ep, net->now, &from, net->late,
+                    net->late_len);
+  CHECK_EQ (net->node[0].accepted, accepted);
+  CHECK_EQ (gq_endpoint_connections (net->node[0].ep), 0);
+  net_free (net);
+}
+
 /* The client's address changes (a NAT rebinding): the server endpoint finds
    the connection by ID, not address, and the connection follows.  */
 static void
@@ -952,12 +1401,22 @@ main (void)
   setup_tls ();
   test_many_connections ();
   test_early_data ();
+  test_ecn ();
+  test_preferred_address ();
   test_retry ();
   test_version_negotiation ();
   test_stateless_reset ();
   test_limits_and_refusal ();
   test_idle_timeouts ();
   test_rebinding_through_endpoint ();
+  test_late_initial ();
+  if (getenv ("QLOG_STATS"))
+    {
+      size_t k;
+
+      for (k = 0; qc_events[k]; k++)
+        fprintf (stderr, "  %-36s %lu\n", qc_events[k], g_seen[k]);
+    }
   TST_DONE ();
 }
 

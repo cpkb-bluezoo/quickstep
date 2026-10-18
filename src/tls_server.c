@@ -3,16 +3,16 @@
    This file is part of quickstep.
 
    quickstep is free software: you can redistribute it and/or modify it
-   under the terms of the GNU Lesser General Public License as published
+   under the terms of the GNU General Public License as published
    by the Free Software Foundation, either version 3 of the License, or
    (at your option) any later version.
 
    quickstep is distributed in the hope that it will be useful, but
    WITHOUT ANY WARRANTY; without even the implied warranty of
    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
-   Lesser General Public License for more details.
+   General Public License for more details.
 
-   You should have received a copy of the GNU Lesser General Public
+   You should have received a copy of the GNU General Public
    License along with this program.  If not, see
    <https://www.gnu.org/licenses/>.  */
 
@@ -84,6 +84,8 @@ gq_tls_server_new (gq_tls **out, const gq_tls_server_config *cfg,
   t->cfg.transport_params_len = cfg->transport_params_len;
   t->cfg.trust = cfg->client_trust;
   t->cfg.hooks = cfg->hooks;
+  t->cfg.keylog = cfg->keylog;
+  t->cfg.keylog_user = cfg->keylog_user;
   t->cfg.max_message_len = cfg->max_message_len ? cfg->max_message_len : 65536;
 
   gqi_filter_lists (t, cfg->suites, cfg->n_suites, cfg->groups, cfg->n_groups,
@@ -159,11 +161,13 @@ struct choice
   const uint8_t *binders_start;
 };
 
+/* A group with an ML-KEM part, hybrid or pure.  */
 static int
-is_hybrid_group (unsigned g)
+is_pq_group (unsigned g)
 {
   return g == GQ_GROUP_SECP256R1_MLKEM768 || g == GQ_GROUP_X25519_MLKEM768
-    || g == GQ_GROUP_SECP384R1_MLKEM1024;
+    || g == GQ_GROUP_SECP384R1_MLKEM1024 || g == GQ_GROUP_MLKEM512
+    || g == GQ_GROUP_MLKEM768 || g == GQ_GROUP_MLKEM1024;
 }
 
 /* Check each key_share entry: group must be one the client says it
@@ -406,6 +410,8 @@ send_flight (gq_tls *t, unsigned group, gq_slice kx)
               gq_build_certificate_verify (&w, t->sign_scheme,
                                            (gq_slice) { sig, siglen });
               r = send_at (t, GQ_LEVEL_HANDSHAKE, &w);
+              if (r == GQ_OK)
+                t->info.sig_scheme = t->sign_scheme;
             }
         }
     }
@@ -930,7 +936,7 @@ on_client_hello (gq_tls *t, gq_slice msg, gq_slice body)
           if (t->dtls)
             for (i = 0; i < t->n_groups; i++)
               if (gq_u16_contains (c.groups, t->groups[i])
-                  && !is_hybrid_group (t->groups[i]))
+                  && !is_pq_group (t->groups[i]))
                 return send_hrr (t, t->groups[i]);
           for (i = 0; i < t->n_groups; i++)
             if (gq_u16_contains (c.groups, t->groups[i]))
@@ -1041,6 +1047,7 @@ on_client_certificate_verify (gq_tls *t, gq_slice msg, gq_slice body)
   if (gqi_tr_update (t, msg) != GQ_OK)
     return gqi_fail (t, GQ_ALERT_INTERNAL_ERROR, GQ_ERR_CRYPTO);
   t->client_verified = 1;
+  t->info.client_sig_scheme = scheme;
   t->st = ST_S_WAIT_FIN;
   return GQ_OK;
 }

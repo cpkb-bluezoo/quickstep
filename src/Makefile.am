@@ -3,22 +3,27 @@
 ## This file is part of quickstep.
 ##
 ## quickstep is free software: you can redistribute it and/or modify it
-## under the terms of the GNU Lesser General Public License as published
+## under the terms of the GNU General Public License as published
 ## by the Free Software Foundation, either version 3 of the License, or
 ## (at your option) any later version.
 ##
 ## quickstep is distributed in the hope that it will be useful, but
 ## WITHOUT ANY WARRANTY; without even the implied warranty of
 ## MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
-## Lesser General Public License for more details.
+## General Public License for more details.
 ##
-## You should have received a copy of the GNU Lesser General Public
+## You should have received a copy of the GNU General Public
 ## License along with this program.  If not, see
 ## <https://www.gnu.org/licenses/>.
 
 lib_LTLIBRARIES = libquickstep.la
 
 libquickstep_la_SOURCES = \
+  cc.c \
+  cc.h \
+  qlog.c \
+  conn_qlog.c \
+  qlog.h \
   crypto.c \
   dtls.c \
   endpoint.c \
@@ -40,11 +45,15 @@ libquickstep_la_SOURCES = \
   policy.c \
   protect.c \
   listen.c \
+  mldsa.c \
+  mldsa.h \
   ranges.c \
   conn.c \
   conn_datagram.c \
+  conn_ecn.c \
   conn_loss.c \
   conn_path.c \
+  conn_pmtu.c \
   conn_recv.c \
   conn_send.c \
   conn_stream.c \
@@ -99,6 +108,7 @@ quickstepinclude_HEADERS = \
   $(top_srcdir)/include/quickstep/packet.h \
   $(top_srcdir)/include/quickstep/policy.h \
   $(top_srcdir)/include/quickstep/protect.h \
+  $(top_srcdir)/include/quickstep/qlog.h \
   $(top_srcdir)/include/quickstep/conn.h \
   $(top_srcdir)/include/quickstep/endpoint.h \
   $(top_srcdir)/include/quickstep/listen.h \
