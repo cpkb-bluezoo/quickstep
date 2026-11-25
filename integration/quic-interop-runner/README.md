@@ -199,6 +199,38 @@ inputs narrow or change a run:
 | `congestion_control` | `cubic` (the default) or `newreno`: the controller the quickstep endpoint runs. It is chosen when the image is built (`--build-arg CONGESTION_CONTROL=...`), because the runner gives a container only its own environment variables; the entrypoint passes it to the endpoint as `QUICKSTEP_CC`. Run the workflow once with each to compare them |
 | `ref` | Builds the endpoint from another quickstep commit, branch or tag (a full commit SHA, not `sha^`) while the workflow itself stays at the commit it was dispatched from |
 
+## Publishing the image
+
+`.github/workflows/publish-interop-image.yml` builds the same image for
+`linux/amd64` and pushes it to the GitHub Container Registry as
+`ghcr.io/cpkb-bluezoo/quickstep-interop`, as the gumdrop repository does for
+its own endpoint. Before anything is pushed the image is checked: the endpoint
+must start from the image's own libraries and exit 127 for an unknown test
+case (what the runner probes for), and the controller recorded in the image
+must be the one asked for.
+
+```
+ghcr.io/cpkb-bluezoo/quickstep-interop:latest        newest release
+ghcr.io/cpkb-bluezoo/quickstep-interop:0.0.3         that release
+ghcr.io/cpkb-bluezoo/quickstep-interop:edge          a manual test build
+ghcr.io/cpkb-bluezoo/quickstep-interop:edge-newreno  the same, running NewReno
+```
+
+Publishing a release pushes its version (without the `v`) and `latest`,
+built with the default controller. A manual run from the Actions tab pushes
+only the one tag it is given:
+
+| Input | Effect |
+|-------|--------|
+| `tag` | The tag to push, `edge` by default. It moves `latest` only if `latest` is what you give it |
+| `ref` | Builds from another quickstep commit, branch or tag, as in the interop workflow |
+| `congestion_control` | `cubic` or `newreno`. It is built into the image, so a NewReno image gets a `-newreno` suffix on its tag |
+
+The first push creates the package as private. To let the runner pull it, make
+it public once under the package's settings on GitHub; a runner
+`implementations_quic.json` entry then names
+`ghcr.io/cpkb-bluezoo/quickstep-interop:latest` as its `image`.
+
 ## What gets logged
 
 Each direction of each peer leaves, in the uploaded `quic-interop-<peer>`
