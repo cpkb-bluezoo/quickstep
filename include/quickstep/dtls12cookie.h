@@ -29,10 +29,11 @@
                             the association with gq_dtls12_server_new
                             (..., PRIME) and give it this datagram.
 
-   The cookie is HMAC-SHA256 over the address binding and the parts of
-   the ClientHello that must not change between the two hellos (random,
-   session ID and cipher suites), keyed by the rotating secrets of
-   dtlscookie.h (whose gq_dtls_cookies is used here too).  So nothing is
+   The cookie is the time of issue and a truncated HMAC-SHA256 over it,
+   the address binding and the parts of the ClientHello that must not
+   change between the two hellos (random, session ID and cipher suites),
+   keyed by the rotating secrets of dtlscookie.h (whose gq_dtls_cookies is
+   used here too).  It expires as described there.  So nothing is
    stored, a cookie is useless from another address, and the reply is
    smaller than the request.  As RFC 6347 requires, the HelloVerifyRequest
    uses the record sequence number of the ClientHello.

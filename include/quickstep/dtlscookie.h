@@ -36,9 +36,9 @@
 
    The cookie is 16 bytes of HMAC-SHA256 over the address binding and its
    own contents, which hold the selected suite and group, the hash of
-   ClientHello1 (which the transcript needs) and a check that ClientHello2
-   repeats what ClientHello1 offered.  Two secrets are kept so that
-   cookies survive one rotation.  The reply is always smaller than the
+   ClientHello1 (which the transcript needs), a check that ClientHello2
+   repeats what ClientHello1 offered and the time of issue.  Two secrets
+   are kept so that cookies survive one rotation.  The reply is always smaller than the
    ClientHello that provoked it, so the server is no amplifier.
 
    Limits, both consequences of statelessness: ClientHello1 must arrive in
@@ -67,8 +67,9 @@ int gq_dtls_cookies_new (gq_dtls_cookies **out);
 void gq_dtls_cookies_free (gq_dtls_cookies *ck);
 
 /* Start using a new random secret; the previous one still verifies.  Call
-   it every minute or so.  Cookies carry an issuance time and expire after
-   about two rotation intervals even if the MAC still verifies.  Datagrams
+   it every minute or so.  Cookies carry the time of issue, read from the
+   system clock, and expire two minutes after it even if the MAC still
+   verifies; one from a clock up to a minute ahead is accepted.  Datagrams
    from an address that already has an association belong to that
    association, not to the listener.  */
 int gq_dtls_cookies_rotate (gq_dtls_cookies *ck);

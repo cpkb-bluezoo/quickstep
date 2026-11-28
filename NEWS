@@ -1,6 +1,6 @@
 quickstep NEWS - history of user-visible changes.
 
-* Noteworthy changes in release ?.? (????-??-??) [?]
+* Noteworthy changes in release 0.0.4 (2026-11-28)
 
 ** Security review.  Changes that need an application to adapt come first
 (those marked API), then those that only make the library stricter or safer.
@@ -27,15 +27,34 @@ returns GQ_ERR_INVAL for require_retry without token keys.
 longer than that is refused instead of cut short, which could hide a forged
 Version Negotiation packet.  Configured flow control windows and stream
 counts are clamped to what the protocol can carry.
+** API: a client binds a stored session to the name it verified: call
+gq_tls_session_bind_server_name after gq_tls_session_store.  A session is
+offered only when that name equals gq_tls_config.server_name, so a client
+that sets server_name and leaves out the call runs a full handshake every
+time.  Saved sessions are written in a new form; those saved by an earlier
+release still load but carry no name.  A server resumes a session, and
+accepts early data, only if the ClientHello names the same server as the
+original one did, or neither named one.
+** API: gq_tls_application_data tells the TLS engine that application data
+has passed (see the limit on KeyUpdate below).  The connection layers do it
+themselves; only an application that drives the engine with its own record
+layer calls it.
 ** qlog: stateless reset tokens, which are secrets, are logged only when
 qlog_raw is nonzero.
-** libgcrypt: when gq_crypto_init does the initialising it turns off the
-warning about insecure memory, so the library never writes to stderr.
+** libgcrypt: when gq_crypto_init does the initialising it asks for a 32 KiB
+pool of secure memory, and turns off the warning that memory is insecure, so
+the library never writes to stderr where that memory cannot be locked.
 Initialise libgcrypt before creating threads.
+** Certificates: a server or client certificate with a keyUsage extension
+that lacks digitalSignature is refused.
 ** TLS 1.3: a KeyUpdate must end its record (RFC 8446 section 5.1), as any
 message that changes the keys.  A client that sent early data and is told it
 was accepted refuses a suite or ALPN protocol other than the ticket's.  A
-server looks at no more than 8 PSK identities of a ClientHello.  A QUIC
+server looks at no more than 8 PSK identities of a ClientHello.  A peer
+may send at most 16 KeyUpdates, in TLS or DTLS 1.3, with no application data
+passing either way between them; the next ends the connection.  A server
+that declines early data skips as much of it as the ticket allowed
+(gq_tls_early_skip_bytes), where it skipped two records.  A QUIC
 server refuses a ClientHello with a session ID (RFC 9001 section 8.4); a
 HelloRetryRequest is checked for its legacy_version; a ChangeCipherSpec
 before the first hello is refused.
@@ -48,6 +67,9 @@ CONNECTION_CLOSE 0x1d in an Initial or Handshake packet, are
 PROTOCOL_VIOLATIONs.  Failed 0-RTT packets
 count towards the AEAD integrity limit.  The first datagram a client
 receives, if nothing in it is accepted, does not set the server's address.
+Before a client's address is validated, only datagrams from that address
+count towards the three times a server may send, and a server commits to a
+version and starts TLS only once an Initial has been authenticated.
 ** QUIC: a frame type in a longer encoding than it needs (a PING as 0x4001)
 is refused, as RFC 9000 section 12.4 says; it was taken for the frame.
 ** QUIC endpoint: a connection whose first datagram held no packet that
@@ -56,13 +78,20 @@ timer heap no longer grows with every packet.
 ** QUIC streams: data lost, or acknowledged, in more separate pieces than
 the bookkeeping holds is no longer forgotten (a stream could stall); some
 data may be sent again instead.
-** DTLS: a cleartext handshake message or ACK is ignored once protected
-records can be read, a cleartext alert is believed only if it is fatal, is
-not close_notify, and comes before the peer has gone past the first exchange,
-and a client takes no cleartext ACK for its ClientHello.  Anyone who knew the
-addresses could end a handshake, or draw a whole flight, with one small
-datagram.  A ClientHello with more than 256 cipher suites no longer makes
-gq_dtls_listen fail.
+** DTLS: what arrives in the clear counts for much less, since anyone who
+knew the addresses could end a handshake, or draw a whole flight, with one
+small datagram.  Cleartext alerts are ignored, so a refusal sent in the clear
+is learned from the retransmission timer, and so are cleartext ACKs.  Once
+protected records can be read, cleartext handshake messages are ignored too.
+Until then a damaged one is dropped, though one that the TLS engine refuses
+still fails the handshake.  DTLS 1.2 ignores a cleartext record numbered more
+than 64 beyond the last.  A ClientHello with more than 256 cipher suites no
+longer makes gq_dtls_listen fail.
+** DTLS cookies expire two minutes after they were issued, by the system
+clock, which may be up to a minute behind that of a server that shares the
+secrets.  The cookies have changed: one from an earlier release is not
+accepted by the DTLS 1.2 listener, nor one from this release by an earlier
+one.
 ** API: gq_random_key fills a buffer with libgcrypt's strongest level of
 randomness, as long-term keys ask for; token, ticket, cookie and reset keys
 use it.
@@ -77,6 +106,11 @@ remote client could use to exhaust a server's memory; the 0-RTT replay cache
 searched its whole table after enough tickets had come and gone; a
 connection ID longer than 20 bytes could overflow gq_token_make; secrets in
 a few places were cleared in a way the compiler may remove.
+** New: gq_conn_stream_hold withholds the receive credit of one stream, so
+that an application that cannot take more of it stops the peer on that
+stream while the others carry on.
+** New: gq_sha512 and gq_cmac_aes128 (RFC 4493), for callers that need them
+and would otherwise use libgcrypt themselves.  No protocol here uses them.
 ** QUIC: max_udp_payload_size is now sent as a transport parameter, with the
 value of gq_conn_config.max_udp_payload.  It was never sent, so a peer assumed
 65527 and its path MTU probes could outgrow a path that carries our
@@ -143,11 +177,20 @@ the key schedule), and the polls were two fifths of its CPU time with
 libgcrypt's own random number generator: a handshake between two
 connections takes 1.3 milliseconds instead of 1.6.  Nothing is kept between
 calls.
+** A client that offers X25519MLKEM768 and a plain X25519 share beside it
+now makes one X25519 key for both, as the hybrid groups allow (new:
+gq_kx_classical_of), which saves a scalar multiplication.  Wiping secrets is
+faster too.
+** A client QUIC endpoint no longer asks libgcrypt for its strongest
+randomness for keys it has no need of, which cost about 10 milliseconds of
+CPU in each new process.
 ** QUIC streams: acknowledging data no longer shifts the rest of the send
 buffer down, which copied a whole buffer for every acknowledged frame (256
 KiB by default) and was most of the time of a transfer.  A chunk that
 gq_sstream_next returns ends where the buffer wraps, and may be shorter than
 asked for.
+** The quic-interop-runner endpoint is published as
+ghcr.io/cpkb-bluezoo/quickstep-interop.  Report bugs to dog@gnu.org.
 
 * Noteworthy changes in release 0.0.3 (2026-10-18)
 

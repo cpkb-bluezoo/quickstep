@@ -211,7 +211,7 @@ must be the one asked for.
 
 ```
 ghcr.io/cpkb-bluezoo/quickstep-interop:latest        newest release
-ghcr.io/cpkb-bluezoo/quickstep-interop:0.0.3         that release
+ghcr.io/cpkb-bluezoo/quickstep-interop:0.0.4         that release
 ghcr.io/cpkb-bluezoo/quickstep-interop:edge          a manual test build
 ghcr.io/cpkb-bluezoo/quickstep-interop:edge-newreno  the same, running NewReno
 ```

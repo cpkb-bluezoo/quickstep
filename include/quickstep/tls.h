@@ -195,7 +195,11 @@ typedef struct gq_tls_session
 /* Copy TICKET (as delivered by the ticket callback) into S.  Returns
    GQ_ERR_BUFSIZE if the server's ticket is larger than GQ_TICKET_MAX.  */
 int gq_tls_session_store (gq_tls_session *s, const gq_tls_ticket *ticket);
-/* Record the name the client verified for this session (call after store).  */
+/* Record the name the client verified for this session (call after store).
+   A session is offered only when this name equals the server_name of the
+   configuration that resumes it, so a client that sets a server_name and
+   does not call this never resumes.  NULL or "" records that no name was
+   given.  */
 int gq_tls_session_bind_server_name (gq_tls_session *s, const char *name);
 void gq_tls_session_wipe (gq_tls_session *s);
 

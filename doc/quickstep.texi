@@ -253,7 +253,8 @@ RFC 9525 name matching) can replace it without touching the engines.
 
 The validation policy is fixed.  SHA-1 and MD5 signature chains fail,
 RSA keys under 2048 bits fail, dates are always checked, and the leaf must
-be usable for the stated purpose (TLS server or client authentication).
+be usable for the stated purpose (TLS server or client authentication); if
+it has a keyUsage extension, that must include digitalSignature.
 
 @cindex host name check
 The host name checked is @code{gq_tls_config.server_name}, which is also the
@@ -652,9 +653,10 @@ same mask construction as QUIC header protection.  The nonce uses the
 Records carry a 16-bit sequence number and an explicit length; records
 with a connection ID are not ours (connection IDs are not implemented).
 A record that fails authentication or is replayed is dropped silently,
-never answered, and a plaintext alert is honoured only while nothing has
-been protected yet, so nothing that can be forged from outside kills an
-association.
+never answered.  Plaintext alerts and ACKs are ignored, and so is a
+plaintext handshake message once protected records can be read, so that
+what can be forged from outside has little to work with.  A refusal sent in
+the clear is therefore learned from the retransmission timer.
 
 @item
 Handshake messages are fragmented to the datagram size and reassembled,
@@ -684,7 +686,8 @@ reply is always smaller than the request.  The client therefore sends a
 small first ClientHello (one classical key share, or none when only
 post-quantum groups are configured) and puts the cookie first in the second;
 the server's retry then asks for its preferred group, so post-quantum
-groups are still used.  A hello with no key share at all is shorter than
+groups are still used.  A cookie expires two minutes after it was issued
+(@ref{Application responsibilities}).  A hello with no key share at all is shorter than
 the retry that would answer it, which the listener never sends, so a
 client behind the listener lists a plain-curve group as well as the
 post-quantum ones.
@@ -736,12 +739,14 @@ its timer until the engine answers the peer, even after part of the
 peer's reply has arrived, because the rest of that reply can still be
 lost.  The handshake's final flight has no reply, so it is kept without
 a timer and only answers repetitions.  A ChangeCipherSpec that overtakes
-the message before it waits until the engine can take it.
+the message before it waits until the engine can take it.  Alerts in the
+clear are ignored.
 
 @item
 Address validation is the HelloVerifyRequest.  @code{gq_dtls12_listen}
 answers a first ClientHello with a cookie that is an HMAC over the
-address and the parts of the hello that must not change, so nothing is
+address and the parts of the hello that must not change, with the time it
+was issued (it expires after two minutes), so nothing is
 remembered, and the reply reuses the ClientHello's record number as the
 RFC requires.  The client answers a HelloVerifyRequest itself and the
 transcript excludes the first hello and the request.
@@ -936,9 +941,10 @@ Call @code{gq_crypto_init}, or initialise libgcrypt yourself, before any
 thread is created.  libgcrypt's own initialisation cannot be run by two
 threads at once, and the constructors of the library call
 @code{gq_crypto_init} on first use.  When the library does the
-initialising it turns off libgcrypt's warning about insecure memory (the
-library never writes to stderr); initialise libgcrypt first to configure
-its secure memory or keep the warning.  One connection is used by one thread
+initialising it asks for a 32 KiB pool of secure memory and turns off
+libgcrypt's warning about insecure memory (the library never writes to
+stderr); initialise libgcrypt first to configure its secure memory or keep
+the warning.  One connection is used by one thread
 at a time.
 
 @heading Authenticating the server
@@ -964,13 +970,22 @@ Tokens (Retry and NEW_TOKEN), session tickets, DTLS cookies and the stateless
 reset key are all derived from keys the application owns.  Rotate them.
 Tokens and tickets are sealed under a random 96 bit nonce, which is safe for
 no more than about 2^32 of them per key, so rotate far sooner than that.  A
-DTLS cookie carries no time, and one that was captured can be replayed until
-two rotations have passed: rotate every minute or so, and route a datagram
-from an address that already has an association to it, not to the
-listener.  Servers behind one address that share a reset key can be made to
+DTLS cookie expires two minutes after it was issued, or earlier once two
+rotations have passed, and until then one that was captured can be
+replayed: rotate every minute or so, and route a datagram from an address
+that already has an association to it, not to the listener.  The time is the
+system clock's, not that of the library's clock hooks, so servers that share
+cookie secrets must have clocks within a minute of each other.  Servers behind one address that share a reset key can be made to
 reset each other's connections (RFC 9000 section 21.11) unless the
 connection IDs say which server they belong to, as the load balancer
 encoding of @file{quiclb.h} does.
+
+@heading Resuming a session
+Store a ticket with @code{gq_tls_session_store}, then record the name that
+was verified with @code{gq_tls_session_bind_server_name}.  The session is
+offered only to a connection whose @code{server_name} is that name, so a
+client that leaves out the second call and sets a name never resumes.  The
+stored form holds secrets.
 
 @heading Early data
 0-RTT data can be replayed.  A single process uses
