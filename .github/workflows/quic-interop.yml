@@ -154,28 +154,27 @@ jobs:
         run: sudo modprobe ip6table_filter
 
       # The runner reads the traces with TShark, and what it makes of them
-      # decides verdicts.  The nightly PPA publishes a new build every day or
-      # two and keeps only the current one in its index, so installing from it
-      # gives results that drift between runs (neqo's retry changed verdict with
-      # the same packets).  This is the build the 2026-10-17 run used, fetched by
-      # name and checked; apt installs it from the files, with the rest from
-      # Ubuntu.  Moving to another build is a deliberate change: new names and
-      # sums.  If Launchpad drops the files, this step fails instead of
-      # quietly using something else.
+      # decides verdicts, so one build is fetched by name and checked; apt
+      # installs it from the files, with the rest from Ubuntu.  It is a release
+      # from the stable PPA: installing whatever the nightly one holds gives
+      # results that drift between runs (neqo's retry changed verdict with the
+      # same packets), and a nightly build is soon removed.  Moving to another
+      # build is a deliberate change: new names and sums.  Launchpad also
+      # removes a stable build some time after a newer one supersedes it; this
+      # step then fails instead of quietly using something else.
       - name: Install Wireshark
         timeout-minutes: 10
         run: |
-          base=https://launchpad.net/~wireshark-dev/+archive/ubuntu/nightly/+files
+          base=https://launchpad.net/~wireshark-dev/+archive/ubuntu/stable/+files
           mkdir -p "$RUNNER_TEMP/wireshark"
           cd "$RUNNER_TEMP/wireshark"
           cat > SHA256SUMS <<'EOF'
-          8af08d1bf0bc8438e3a8b2164ad05c46b7d4ee59319a60fa30f8a73560172fb0  libuiqt-plugin0_5.1.0-0~202610161048~ubuntu24.04.1_amd64.deb
-          84d33140a4720d584fc2888ca14dca56d998c0514aae3cb9c34258d8d394b906  libwireshark-data_5.1.0-0~202610161048~ubuntu24.04.1_all.deb
-          858d821feb3ea061d997f3b25f68493ca768206852c81f7d98194dbe2b1070c7  libwireshark0_5.1.0-0~202610161048~ubuntu24.04.1_amd64.deb
-          b1852bbfce917eac723255c489f5e96f4724cd88f5ec10874cc5fc4399da8f01  libwiretap0_5.1.0-0~202610161048~ubuntu24.04.1_amd64.deb
-          613c2c06e5f80ad05a4dcdaea7bf50a08f2e0cce21c154769c737d81ef77666d  libwsutil0_5.1.0-0~202610161048~ubuntu24.04.1_amd64.deb
-          784748b006fc8bc45d217e46f3b766f4641ad933c08218721dc0bbf78b62d698  tshark_5.1.0-0~202610161048~ubuntu24.04.1_amd64.deb
-          efbffa9f20a31484dd09404301fe6440ec2c804cf0bca54bb7369b8e52ba3bea  wireshark-common_5.1.0-0~202610161048~ubuntu24.04.1_amd64.deb
+          187cf9ac5753f4a91f3980948ed3fbb2feef0f4ac5a13895cb0b62df61681118  libwireshark-data_4.6.9-1~ubuntu24.04.0~ppa1_all.deb
+          21794bd0e73c57baa67f664235d4b23d5feb5fcf2f774a2892744a9a4b5b3492  libwireshark19_4.6.9-1~ubuntu24.04.0~ppa1_amd64.deb
+          e5648ea04631ba9414ab0b12f8e9384d987c00268763b123ccedf0874d2f0af6  libwiretap16_4.6.9-1~ubuntu24.04.0~ppa1_amd64.deb
+          a97f88f43f1f2a32605491f6b46517ae2fada7a82df13d63c38412eead10c1a3  libwsutil17_4.6.9-1~ubuntu24.04.0~ppa1_amd64.deb
+          d03542b43901e69792b1b85d4ee0770bfdc425f9eda3635ef33afe25cf1f9718  tshark_4.6.9-1~ubuntu24.04.0~ppa1_amd64.deb
+          4fc6794928720b333261f14c3861401383a5dac732129b362d3022e8d0b0d8f1  wireshark-common_4.6.9-1~ubuntu24.04.0~ppa1_amd64.deb
           EOF
           # Launchpad's file server is slow (a minute or two for these) and can
           # stall: bound each attempt and try again.
