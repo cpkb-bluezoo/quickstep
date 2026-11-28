@@ -95,7 +95,7 @@ quickstep is written in ISO C99 and is built with @option{-std=c99}
 system is expected to keep it that way.
 
 Please report bugs, including documentation bugs, to
-@email{bug-quickstep@@gnu.org}.
+@email{dog@@gnu.org}.
 
 @node Design
 @chapter Design
@@ -988,7 +988,7 @@ into bug reports.
 
 @heading Reporting a problem
 Report security problems, privately if you like, to
-@email{bug-quickstep@@gnu.org}.
+@email{dog@@gnu.org}.
 
 @node Early data
 @chapter Early data (0-RTT)
