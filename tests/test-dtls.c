@@ -31,6 +31,9 @@
 #include <quickstep/dtlscookie.h>
 #include <quickstep/dtlshs.h>
 #include <quickstep/tlsmsg.h>
+#include <quickstep/crypto.h>
+
+#include <time.h>
 
 #include "tst-util.h"
 
@@ -1794,6 +1797,87 @@ test_empty_send (void)
   net_free (n);
 }
 
+/* A cookie is good for two minutes after it was issued, and one from a
+   server whose clock is up to a minute ahead is good too.  The cookies here
+   are the listener's own with the time of issue moved and the tag made
+   again, under a secret the test chose.  The margins are wide enough that
+   the second in which the listener reads the clock makes no difference.  */
+static void
+test_cookie_age (void)
+{
+  static const struct { int offset, good; } cases[] = {
+    { 0, 1 }, { 30, 1 }, { 90, 0 }, { -60, 1 }, { -180, 0 }
+  };
+  static const uint8_t bind1[] = "10.0.0.1:1111";
+  uint8_t ch1[1500], ch2[1500], reply[GQ_DTLS_LISTEN_REPLY_MAX];
+  uint8_t secret[32], cookie[128];
+  size_t ch1_len, ch2_len, rl, clen, cpos = 0, i, k;
+  gq_tls_dtls_prime prime;
+  gq_tls_server_config sc;
+  gq_server_hello sh;
+  gq_slice v, c = { NULL, 0 };
+  gq_dtls_cookies *ck;
+  struct opts o;
+  struct net *n;
+
+  memset (&o, 0, sizeof o);
+  o.no_server = 1;
+  o.cgroups = x25519;
+  o.n_cgroups = 1;
+  n = net_new (&o);
+  memset (&sc, 0, sizeof sc);
+  sc.credentials.chain = fx_ec.chain;
+  sc.credentials.n_chain = 1;
+  sc.credentials.key = fx_ec.key;
+  memset (secret, 0x5c, sizeof secret);
+  CHECK_EQ (gq_dtls_cookies_new (&ck), GQ_OK);
+  CHECK_EQ (gq_dtls_cookies_set (ck, secret, NULL), GQ_OK);
+
+  CHECK_EQ (gq_dtls_start (n->s[0].d, n->now), GQ_OK);
+  ch1_len = take_dgram (n, ch1);
+  CHECK_EQ (gq_dtls_listen (ck, &sc, bind1, sizeof bind1, ch1, ch1_len, reply,
+                            sizeof reply, &rl, &prime), GQ_DTLS_LISTEN_REPLY);
+  CHECK_EQ (gq_server_hello_parse ((gq_slice) { reply + 13 + 12, rl - 13 - 12 },
+                                   &sh), GQ_OK);
+  CHECK (gq_ext_find (sh.extensions, GQ_EXT_COOKIE, &v));
+  CHECK_EQ (gq_ext_cookie (v, &c), GQ_OK);
+  CHECK (c.len > 60 && c.len <= sizeof cookie);
+  clen = c.len;
+  memcpy (cookie, c.data, clen);	/* REPLY is reused.  */
+  CHECK_EQ (gq_dtls_receive (n->s[0].d, reply, rl, n->now), GQ_OK);
+  ch2_len = take_dgram (n, ch2);
+  for (i = 0; i + clen <= ch2_len; i++)
+    if (memcmp (ch2 + i, cookie, clen) == 0)
+      cpos = i;
+  CHECK (cpos > 0);
+
+  /* The cookie ends with the time of issue (8 bytes, milliseconds) and the
+     tag (16 bytes of HMAC-SHA256 over the binding and what precedes).  */
+  for (i = 0; cpos > 0 && i < sizeof cases / sizeof cases[0]; i++)
+    {
+      uint8_t in[sizeof bind1 + sizeof cookie], mac[32];
+      uint8_t *at = ch2 + cpos;
+      size_t body = clen - 16;
+      uint64_t issued = (uint64_t) (time (NULL) + cases[i].offset) * 1000;
+      int r;
+
+      for (k = 0; k < 8; k++)
+        at[body - 8 + k] = (uint8_t) (issued >> (8 * (7 - k)));
+      memcpy (in, bind1, sizeof bind1);
+      memcpy (in + sizeof bind1, at, body);
+      CHECK_EQ (gq_hmac (GQ_HASH_SHA256, secret, sizeof secret, in,
+                         sizeof bind1 + body, mac, sizeof mac), GQ_OK);
+      memcpy (at + body, mac, 16);
+      r = gq_dtls_listen (ck, &sc, bind1, sizeof bind1, ch2, ch2_len, reply,
+                          sizeof reply, &rl, &prime);
+      if ((r == GQ_DTLS_LISTEN_ACCEPT) != cases[i].good)
+        fprintf (stderr, "cookie issued %+d s from now\n", cases[i].offset);
+      CHECK_EQ (r == GQ_DTLS_LISTEN_ACCEPT, cases[i].good);
+    }
+  gq_dtls_cookies_free (ck);
+  net_free (n);
+}
+
 int
 main (void)
 {
@@ -1804,6 +1888,7 @@ main (void)
   test_mldsa_flights ();
   test_cookie_loss ();
   test_listener ();
+  test_cookie_age ();
   test_handshakes ();
   test_single_loss ();
   test_random_loss ();

@@ -43,6 +43,7 @@
 #define COOKIE_VERSION_LEGACY 1
 #define COOKIE_ISSUED_LEN 8
 #define COOKIE_MAX_AGE_MS 120000ULL
+#define COOKIE_MAX_AHEAD_MS 60000ULL
 
 int
 gq_dtls_cookies_new (gq_dtls_cookies **out)
@@ -121,8 +122,8 @@ cookie_age_ok (uint64_t issued_ms)
 {
   uint64_t now = cookie_now_ms ();
 
-  if (issued_ms > now + 60000)
-    return 0;
+  if (issued_ms > now)		/* From a clock ahead of ours.  */
+    return issued_ms - now <= COOKIE_MAX_AHEAD_MS;
   return now - issued_ms <= COOKIE_MAX_AGE_MS;
 }
 

@@ -276,12 +276,37 @@ test_integrity_limit (void)
   for (i = 0; i < 3; i++)
     forge (c, s, p->net.now, NULL, &f, 1, 1);
   CHECK (s->state < GQ_CONN_CLOSING);
-  s->aead_failed_sp[SP_APP] = limit - 1;
+  s->aead_failed = limit - 1;
   forge (c, s, p->net.now, NULL, &f, 1, 1);
   CHECK (s->state >= GQ_CONN_CLOSING);
   run (&p->net, NULL, 3000000);
   CHECK_EQ (p->srv.closed, 1);
   CHECK_EQ (p->srv.ci.error, GQ_QERR_AEAD_LIMIT);
+  pair_free (p);
+}
+
+/* The count is one for the connection, across all keys.  */
+static void
+test_integrity_limit_across_keys (void)
+{
+  struct pair *p = settled_pair (NULL, NULL);
+  gq_conn *c = p->cli.c, *s = p->srv.c;
+  gq_frame f;
+  uint64_t limit = s->sp[SP_APP].rk.aead == GQ_AEAD_CHACHA20_POLY1305
+    ? (uint64_t) 1 << 36 : (uint64_t) 1 << 52;
+
+  memset (&f, 0, sizeof f);
+  f.type = GQ_FRAME_PING;
+  /* All but one of the failures the limit allows, under the current keys.  */
+  s->aead_failed = limit - 2;
+  forge (c, s, p->net.now, NULL, &f, 1, 1);
+  CHECK (s->state < GQ_CONN_CLOSING);
+  /* The last is a packet of the next key phase, tried with other keys.  */
+  CHECK (s->have_rk_next);
+  c->w_phase ^= 1;
+  forge (c, s, p->net.now, NULL, &f, 1, 1);
+  CHECK (s->state >= GQ_CONN_CLOSING);
+  c->w_phase ^= 1;
   pair_free (p);
 }
 
@@ -975,13 +1000,10 @@ test_early_failures_are_counted (void)
     {
       for (k = 0; k < (size_t) idx; k++)
         gq_conn_recv (p->srv.c, p->net.now, d[k], dl[k]);
-      CHECK_EQ (p->srv.c->aead_failed_early, 0);
+      CHECK_EQ (p->srv.c->aead_failed, 0);
       d[idx][dl[idx] - 1] ^= 1;		/* The tag of the 0-RTT packet.  */
       gq_conn_recv (p->srv.c, p->net.now, d[idx], dl[idx]);
-      /* Counted against the early keys, not the 1-RTT ones (RFC 9001
-         section 6.6: per key).  */
-      CHECK_EQ (p->srv.c->aead_failed_early, 1);
-      CHECK_EQ (p->srv.c->aead_failed_sp[SP_APP], 0);
+      CHECK_EQ (p->srv.c->aead_failed, 1);
     }
   pair_free (p);
   g_early_server = 0;
@@ -4019,6 +4041,7 @@ main (void)
   test_blackout_is_not_persistent_congestion ();
   test_previous_keys_expire ();
   test_integrity_limit ();
+  test_integrity_limit_across_keys ();
   test_confidentiality_limit ();
   test_huge_ack_delay ();
   test_amplification_ignores_wrong_source ();
