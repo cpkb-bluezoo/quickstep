@@ -107,6 +107,9 @@ start_server ()
   attempt=0
   while [ $attempt -lt 5 ]; do
     port=$(free_port)
+    # The background child truncates its log only once it is scheduled, so
+    # empty it here: the wait below must not see the last server's line.
+    : >server.log
     case $kind in
       ours) "$OURS" server "$port" $VF "$@" >server.log 2>&1 & ;;
       wolf) "$WOLF" server "$port" --dtls12 "$@" >server.log 2>&1 & ;;
