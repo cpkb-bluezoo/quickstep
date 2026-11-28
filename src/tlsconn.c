@@ -398,6 +398,8 @@ on_record (void *u, unsigned type, const uint8_t *data, size_t len)
           finish (c, GQ_ERR_PROTOCOL, GQ_ALERT_UNEXPECTED_MESSAGE);
           return 1;
         }
+      if (len)
+        gq_tls_application_data (c->tls);
       if (len && c->ev.data (c->ev.user, data, len))
         {
           finish (c, GQ_ERR_HANDLER, -1);
@@ -530,6 +532,7 @@ gq_tlsconn_send (gq_tlsconn *c, const uint8_t *data, size_t len)
           finish (c, r, -1);
           return r;
         }
+      gq_tls_application_data (c->tls);
       data += n;
       len -= n;
     }

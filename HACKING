@@ -74,6 +74,8 @@ runs and make check never touches:
   quic-interop-runner/smoke.sh
                       the quic-interop-runner endpoint against itself
   integ-files         key loading from a file, the system trust store
+  integ-stderr        nothing is written to stderr when memory cannot be
+                      locked
 
 Each skips itself (exit 77) when what it needs is missing.  Set
 GQ_NO_INTEROP=1 to skip the interop scripts, or OPENSSL / GNUTLS_SERV to

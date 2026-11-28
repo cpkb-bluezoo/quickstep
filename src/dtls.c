@@ -1007,9 +1007,12 @@ on_record (void *u, const gq_drec *rec)
           break;
         case GQ_DTLS_CT_APPLICATION_DATA:
           /* Not before the peer's Finished has been verified.  */
-          if (c->connected && e->epoch >= 3 && len > 0
-              && c->ev.data (c->ev.user, pt.data, pt.len))
-            fail (c, GQ_ERR_HANDLER, -1);
+          if (c->connected && e->epoch >= 3 && len > 0)
+            {
+              gq_tls_application_data (c->tls);
+              if (c->ev.data (c->ev.user, pt.data, pt.len))
+                fail (c, GQ_ERR_HANDLER, -1);
+            }
           break;
         case GQ_DTLS_CT_ALERT:
           handle_alert (c, pt);
@@ -1146,7 +1149,9 @@ gq_dtls_send (gq_dtls *c, const uint8_t *data, size_t len)
   r = put_record (c, c->wr_app, GQ_DTLS_CT_APPLICATION_DATA, data, len, NULL);
   if (r == GQ_OK)
     r = flush_dgram (c);
-  if (r != GQ_OK)
+  if (r == GQ_OK)
+    gq_tls_application_data (c->tls);
+  else
     {
       if (r == GQ_ERR_RANGE)
         send_alert (c, 1, GQ_ALERT_CLOSE_NOTIFY);

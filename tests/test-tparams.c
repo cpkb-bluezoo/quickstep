@@ -153,7 +153,11 @@ test_rejects (void)
   CHECK_EQ (decode_hex ("0e0102", GQ_ROLE_CLIENT), GQ_OK);
   CHECK_EQ (decode_hex ("030244b0", GQ_ROLE_CLIENT), GQ_OK);		/* 1200 */
   CHECK_EQ (decode_hex ("0302" "44af", GQ_ROLE_CLIENT), GQ_ERR_ENCODING);
-  CHECK_EQ (decode_hex ("2007", GQ_ROLE_CLIENT), GQ_ERR_ENCODING);	/* datagram < 8 */
+  /* max_datagram_frame_size has no minimum (RFC 9221 section 3): 0, the
+     default, says DATAGRAM frames are not supported.  */
+  CHECK_EQ (decode_hex ("200100", GQ_ROLE_CLIENT), GQ_OK);
+  CHECK_EQ (decode_hex ("200101", GQ_ROLE_CLIENT), GQ_OK);
+  CHECK_EQ (decode_hex ("200107", GQ_ROLE_SERVER), GQ_OK);
   CHECK_EQ (decode_hex ("0c00", GQ_ROLE_CLIENT), GQ_OK);
   CHECK_EQ (decode_hex ("0c0100", GQ_ROLE_CLIENT), GQ_ERR_ENCODING);
   CHECK_EQ (decode_hex ("0f15" "000000000000000000000000000000000000000000",

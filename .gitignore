@@ -65,6 +65,7 @@ Makefile
 /integration/qlog-lint
 /integration/wolf-dtls
 /integration/integ-files
+/integration/integ-stderr
 .dirstamp
 
 # Manual: built by "make info", "make pdf", "make html"

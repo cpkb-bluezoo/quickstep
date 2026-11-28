@@ -168,6 +168,7 @@ struct net
   unsigned mtu_drops;
   unsigned ce_every[2], ce_count[2];
   int hold;			/* Stash datagrams to EXT-0 instead of sending.  */
+  int cross;			/* What is sent to L[2] arrives on L[0].  */
   struct pkt *held[8];
   int n_held;
   /* Server admission (NULL keys: the server exists from the start).  */
@@ -615,6 +616,8 @@ enqueue (struct net *n, int from, const uint8_t *d, size_t len,
               return;
             }
           src.local = n->L[n->m[j].local];
+          if (n->cross && n->m[j].local == 2)
+            src.local = n->L[0];
           src.remote = n->S;
           if (n->S2.len && addr_same (&n->S2, &to->local))
             {
@@ -3322,6 +3325,35 @@ test_probe (void)
   pair_free (p);
 }
 
+/* RFC 9000 section 8.2.3: a PATH_RESPONSE received on any path validates
+   the path on which the PATH_CHALLENGE was sent.  */
+static void
+test_probe_answered_elsewhere (void)
+{
+  gq_conn_config cfg;
+  struct pair *p;
+  gq_path np, cur;
+
+  memset (&cfg, 0, sizeof cfg);
+  p = pair_new_paths (&cfg, &cfg, 109);
+  settle (p);
+  p->net.cross = 1;
+  np.local = p->net.L[2];
+  np.remote = p->net.S;
+  CHECK_EQ (gq_conn_probe_path (p->cli.c, p->net.now, &np), GQ_OK);
+  run (&p->net, NULL, 300000);
+  CHECK_EQ (p->cli.pv, 1);
+  CHECK_EQ (p->cli.pf, 0);
+  /* It was the probed path that was validated: moving there is immediate,
+     and the path in use has not changed until then.  */
+  CHECK_EQ (gq_conn_get_path (p->cli.c, &cur), GQ_OK);
+  CHECK (addr_same (&cur.local, &p->net.L[0]));
+  CHECK_EQ (gq_conn_migrate (p->cli.c, p->net.now, &np), GQ_OK);
+  CHECK_EQ (p->cli.mig, 1);
+  CHECK_EQ (p->cli.closed + p->srv.closed, 0);
+  pair_free (p);
+}
+
 static void
 test_probe_failure (void)
 {
@@ -3885,6 +3917,7 @@ main (void)
   test_active_migration ();
   test_old_path_traffic ();
   test_probe ();
+  test_probe_answered_elsewhere ();
   test_probe_failure ();
   test_migration_failure ();
   test_migration_limits ();

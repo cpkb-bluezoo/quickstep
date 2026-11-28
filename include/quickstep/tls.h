@@ -491,6 +491,14 @@ int gq_tls_alert (const gq_tls *tls);
    its keys too.  The new write secret is delivered through the sink.  */
 int gq_tls_key_update (gq_tls *tls, int request_peer);
 
+/* Tell the engine that application data was received from the peer or sent
+   to it.  The engine takes at most 16 KeyUpdates of the peer's with no such
+   data between them, so that a peer cannot keep it deriving keys for
+   nothing; the next one fails the connection with unexpected_message.  The
+   connection layers (tlsconn.h, dtls.h) do this themselves: only an
+   application that drives the engine with its own record layer calls it.  */
+void gq_tls_application_data (gq_tls *tls);
+
 /* Keying material exporter (RFC 8446 section 7.5, RFC 5705).  Valid once
    the handshake is complete.  */
 int gq_tls_export (const gq_tls *tls, const char *label,

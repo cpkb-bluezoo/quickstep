@@ -61,7 +61,8 @@ struct gq_tls
   int ku_busy;			/* DTLS: a KeyUpdate of ours is unacknowledged.  */
   int read_rekeyed;		/* The message being handled changed the read
 				   keys (a KeyUpdate).  */
-  unsigned peer_key_updates;	/* Inbound KeyUpdate messages accepted.  */
+  unsigned peer_key_updates;	/* KeyUpdates of the peer's accepted since
+				   application data last passed.  */
 
   /* Negotiable parameters after policy filtering.  */
   uint16_t suites[MAX_SUITES];

@@ -685,6 +685,77 @@ test_coalesced_key_updates (void)
   side_free (s);
 }
 
+/* The peer updates its sending keys: a KeyUpdate under the old ones, asking
+   for nothing back.  */
+static void
+peer_key_update (struct side *s)
+{
+  static const uint8_t msg[5] = { GQ_HS_KEY_UPDATE, 0, 0, 1, 0 };
+  uint8_t next[48];
+
+  peer_write (s, GQ_CT_HANDSHAKE, msg, sizeof msg);
+  gq_traffic_secret_update (s->peer.hash, s->peer.sas, next);
+  memcpy (s->peer.sas, next, s->peer.hlen);
+  CHECK_EQ (gq_record_set_keys (&s->rout, GQ_DIR_WRITE, s->peer.aead,
+                                s->peer.sas, s->peer.hlen), GQ_OK);
+}
+
+/* A peer may update its keys any number of times over the life of a
+   connection that carries data (RFC 8446 section 4.6.3 sets no limit).  What
+   is bounded is a run of updates with no data between them.  */
+static void
+test_many_key_updates (void)
+{
+  struct side *s;
+  static const uint8_t d[3] = { 'a', 'b', 'c' };
+  int i;
+
+  /* Data from the peer between its updates.  */
+  s = side_new ();
+  handshake (s, 0, 1);
+  for (i = 0; i < 40 && !s->ev.closed; i++)
+    {
+      peer_key_update (s);
+      peer_write (s, GQ_CT_APPLICATION_DATA, d, sizeof d);
+      deliver (s, 0);
+    }
+  CHECK_EQ (s->ev.closed, 0);
+  CHECK_EQ (s->ev.app.n, 40 * sizeof d);
+  side_free (s);
+
+  /* Data only the other way, as when we send and the peer just listens.  */
+  s = side_new ();
+  handshake (s, 0, 1);
+  for (i = 0; i < 40 && !s->ev.closed; i++)
+    {
+      peer_key_update (s);
+      deliver (s, 0);
+      if (!s->ev.closed)
+        CHECK_EQ (gq_tlsconn_send (s->conn, d, sizeof d), GQ_OK);
+      CHECK_EQ (peer_read_client (s), GQ_OK);
+    }
+  CHECK_EQ (s->ev.closed, 0);
+  CHECK_EQ (s->app_in.n, 40 * sizeof d);
+  side_free (s);
+
+  /* No data at all: sixteen are taken, the next ends the connection.  An
+     empty record is not data.  */
+  s = side_new ();
+  handshake (s, 0, 1);
+  for (i = 0; i < 16; i++)
+    {
+      peer_key_update (s);
+      peer_write (s, GQ_CT_APPLICATION_DATA, d, 0);
+      deliver (s, 0);
+    }
+  CHECK_EQ (s->ev.closed, 0);
+  peer_key_update (s);
+  deliver (s, 0);
+  CHECK_EQ (s->ev.closed, 1);
+  CHECK_EQ (s->ev.close_alert, GQ_ALERT_UNEXPECTED_MESSAGE);
+  side_free (s);
+}
+
 /* End of file on the transport is not the end of the data unless the peer
    said so with close_notify (RFC 8446 section 6.1): whoever can inject a FIN
    or a reset would otherwise cut what is read off, undetected.  */
@@ -905,6 +976,7 @@ main (void)
   test_rekey_by_count ();
   test_flights_over_tcp ();
   test_coalesced_key_updates ();
+  test_many_key_updates ();
   test_ccs_before_the_hello ();
   test_transport_eof ();
   test_failures ();

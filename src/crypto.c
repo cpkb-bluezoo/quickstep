@@ -66,9 +66,12 @@ gq_crypto_init (void)
   if (!gcry_check_version (GQ_MIN_GCRYPT))
     return GQ_ERR_CRYPTO;
   /* Try for a secure-memory pool before secrets are allocated.  If the
-     platform cannot provide one, libgcrypt falls back to ordinary memory;
-     an application that needs stronger guarantees initialises libgcrypt
-     itself before the first call here.  */
+     platform cannot provide one (a container, an exhausted RLIMIT_MEMLOCK),
+     libgcrypt falls back to ordinary memory, and would say so on stderr,
+     which this library never writes to (status.h): the warning is turned
+     off first.  An application that needs stronger guarantees, or wants the
+     warning, initialises libgcrypt itself before the first call here.  */
+  gcry_control (GCRYCTL_DISABLE_SECMEM_WARN);
   (void) gcry_control (GCRYCTL_INIT_SECMEM, 32768, 0);
   gcry_control (GCRYCTL_INITIALIZATION_FINISHED, 0);
   return GQ_OK;

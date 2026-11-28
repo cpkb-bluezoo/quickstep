@@ -852,6 +852,38 @@ test_key_update (void)
   net_free (n);
 }
 
+/* Many KeyUpdates over one association are fine while it carries data,
+   whichever way the data goes.  */
+static void
+test_many_key_updates (void)
+{
+  struct opts o;
+  struct net *n;
+  int sender, i;
+
+  for (sender = 0; sender < 2; sender++)
+    {
+      memset (&o, 0, sizeof o);
+      o.cgroups = x25519;
+      o.n_cgroups = 1;
+      n = net_new (&o);
+      CHECK (handshake (n, 20000));
+      run (n, 20000);
+      for (i = 0; i < 40 && !n->s[1].closed; i++)
+        {
+          CHECK_EQ (gq_dtls_key_update (n->s[0].d, 0), GQ_OK);
+          run (n, 10000);
+          if (!n->s[1].closed)
+            CHECK_EQ (gq_dtls_send (n->s[sender].d, (const uint8_t *) "d", 1),
+                      GQ_OK);
+          run (n, 1000);
+        }
+      CHECK_EQ (n->s[0].closed + n->s[1].closed, 0);
+      CHECK_EQ (n->s[1 - sender].n_app, 40);
+      net_free (n);
+    }
+}
+
 /* Datagrams full of nonsense, and real ones with damage: nothing crashes,
    nothing closes, and the connection still works after.  */
 static void
@@ -1782,6 +1814,7 @@ main (void)
   test_ticket_loss ();
   test_client_auth ();
   test_key_update ();
+  test_many_key_updates ();
   test_noise ();
   test_spoofed_cleartext_after_handshake ();
   test_spoofed_duplicate_draws_no_flight ();

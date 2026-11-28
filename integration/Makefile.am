@@ -29,8 +29,8 @@ AM_CPPFLAGS = -I$(top_srcdir)/include
 AM_CFLAGS = $(STD_CFLAGS) $(WARN_CFLAGS) $(GNUTLS_CFLAGS)
 LDADD = $(top_builddir)/src/libquickstep.la $(GNUTLS_LIBS)
 
-INTEGRATION_PROGS =
-INTEGRATION_TESTS =
+INTEGRATION_PROGS = integ-stderr
+INTEGRATION_TESTS = integ-stderr
 
 ## Against OpenSSL, GnuTLS and quiche, and the quic-interop-runner endpoint
 ## (quic-interop-runner/README.md) against itself.
@@ -60,6 +60,8 @@ interop_probe_SOURCES = interop-probe.c
 quic_interop_endpoint_SOURCES = quic-interop-runner/endpoint.c
 qlog_lint_SOURCES = quic-interop-runner/qlog_lint.c
 qlog_lint_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/tests
+integ_stderr_SOURCES = integ-stderr.c
+integ_stderr_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/tests
 integ_files_SOURCES = integ-files.c
 integ_files_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/tests
 wolf_dtls_SOURCES = wolf-dtls.c

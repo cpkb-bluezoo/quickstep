@@ -1461,6 +1461,10 @@ rekey_write (gq_tls *t)
                           write_secret (t));
 }
 
+/* How many KeyUpdates of the peer's are taken with no application data
+   between them.  */
+#define MAX_IDLE_KEY_UPDATES 16
+
 int
 gqi_on_key_update (gq_tls *t, gq_slice body)
 {
@@ -1470,7 +1474,7 @@ gqi_on_key_update (gq_tls *t, gq_slice body)
 
   if (t->quic)		/* RFC 9001 section 6: QUIC has its own.  */
     return gqi_fail (t, GQ_ALERT_UNEXPECTED_MESSAGE, GQ_ERR_PROTOCOL);
-  if (++t->peer_key_updates > 16)
+  if (++t->peer_key_updates > MAX_IDLE_KEY_UPDATES)
     return gqi_fail (t, GQ_ALERT_UNEXPECTED_MESSAGE, GQ_ERR_PROTOCOL);
   r = gq_key_update_parse (body, &request);
   if (r != GQ_OK)
@@ -1507,6 +1511,13 @@ gq_tls_key_update (gq_tls *t, int request_peer)
   gq_build_key_update (&w, request_peer);
   TRY (gqi_emit (t, GQ_LEVEL_APPLICATION, msg, w.len));
   return rekey_write (t);
+}
+
+void
+gq_tls_application_data (gq_tls *t)
+{
+  if (t != NULL)
+    t->peer_key_updates = 0;
 }
 
 /* ------------------------------------------------------------------ */

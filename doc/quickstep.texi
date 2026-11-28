@@ -905,6 +905,14 @@ AEAD usage limits (RFC 8446 section 5.5, RFC 9001 section 6.6) trigger
 rekeying or close.
 
 @item
+A TLS 1.3 or DTLS 1.3 peer may update its keys any number of times while
+application data passes either way, but at most 16 times with none: a
+KeyUpdate costs the receiver key derivations, and may ask for one in
+return.  The next closes the connection with @code{unexpected_message}.
+An application that drives @file{tls.h} with its own record layer says
+that data has passed with @code{gq_tls_application_data}.
+
+@item
 OCSP stapling is not part of the handshake engines.  Revocation is a
 policy question for the embedding application, which receives the peer's
 chain.
@@ -1555,7 +1563,8 @@ A path is validated by a PATH_CHALLENGE and the matching PATH_RESPONSE
 (section 8.2): up to three challenges with fresh data over a timeout of at
 least three probe timeouts, in datagrams padded to 1200 bytes when the
 amplification limit allows.  The peer's challenges are answered on the
-path they arrived on.
+path they arrived on.  A response to ours is accepted on whichever path it
+arrives, and validates the one the challenge was sent on (section 8.2.3).
 
 @heading Peer migration
 A packet that carries a non-probing frame, has the highest packet number

@@ -568,20 +568,25 @@ conn_path_on_challenge (gq_conn *c, const uint8_t *data)
 void
 conn_path_on_response (gq_conn *c, const uint8_t *data, uint64_t now)
 {
-  int idx;
+  int i;
   unsigned k;
-  pathinfo *e;
 
   (void) now;
-  idx = rx_index (c);
-  if (idx < 0)
-    return;
-  e = &c->paths[idx];
-  if (!e->used || e->validated)
-    return;
-  for (k = 0; k < e->n_chal; k++)
-    if (gq_ct_equal (e->chal[k], data, 8))
-      validated (c, idx);
+  /* The response may arrive on any path; the one it validates is the one
+     the challenge was sent on (RFC 9000 section 8.2.3).  */
+  for (i = 0; i < MAX_PATHS; i++)
+    {
+      pathinfo *e = &c->paths[i];
+
+      if (!e->used || e->validated)
+        continue;
+      for (k = 0; k < e->n_chal; k++)
+        if (gq_ct_equal (e->chal[k], data, 8))
+          {
+            validated (c, i);
+            return;
+          }
+    }
 }
 
 /* ---- Sending ---- */
