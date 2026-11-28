@@ -29,7 +29,10 @@
 
    All functions return a gq_status.  Output buffers are exact-size; no
    function allocates.  Call gq_crypto_init once, before creating
-   threads, or let the first use do it.  */
+   threads.  Every constructor in the library calls it too, but libgcrypt's
+   own initialisation cannot be run by two threads at once, so a program
+   whose threads may create the first connection or listener concurrently
+   must have called it, or initialised libgcrypt itself, beforehand.  */
 
 #ifndef QUICKSTEP_CRYPTO_H
 #define QUICKSTEP_CRYPTO_H
@@ -42,11 +45,21 @@ extern "C" {
 #endif
 
 /* Initialize libgcrypt if the application has not already done so.
-   Idempotent.  Returns GQ_OK or GQ_ERR_CRYPTO (library too old).  */
+   Idempotent, but not safe to run from two threads at once the first time.
+   When it does the initialising it turns off libgcrypt's warning about
+   insecure memory, since the library never writes to stderr; initialise
+   libgcrypt yourself first to configure its secure memory or keep the
+   warning.  Returns GQ_OK or GQ_ERR_CRYPTO (library too old).  */
 int gq_crypto_init (void);
 
 /* Fill BUF with LEN cryptographically strong random bytes.  */
 int gq_random (void *buf, size_t len);
+
+/* The same for keys that are kept: a token, ticket or cookie key, the
+   stateless reset key.  libgcrypt asks its strongest level for long-term keys
+   (it may wait for entropy, once); gq_random is for nonces, connection IDs
+   and the like.  */
+int gq_random_key (void *buf, size_t len);
 
 /* Constant-time comparison of two N-byte buffers: 1 if equal, else 0.
    Use for every comparison involving a MAC, tag or token.  */
@@ -73,6 +86,22 @@ int gq_hash_compute (enum gq_hash alg, const void *data, size_t len,
 /* HMAC of DATA under KEY into OUT (exactly gq_hash_size (ALG) bytes).  */
 int gq_hmac (enum gq_hash alg, const void *key, size_t keylen,
              const void *data, size_t len, uint8_t *out, size_t outlen);
+
+/* SHA-512 of DATA into OUT (64 bytes), in one call.  This is a primitive for
+   callers, such as SMB 3.1.1 pre-authentication integrity.  It is not an
+   enum gq_hash value: no suite the library negotiates uses SHA-512, and the
+   transcript and key schedule treat that enum as SHA-256 and SHA-384 only.
+   Returns GQ_ERR_INVAL if OUT is NULL or DATA is NULL with LEN above zero,
+   and GQ_ERR_CRYPTO if libgcrypt cannot compute it.  */
+int gq_sha512 (const void *data, size_t len, uint8_t out[64]);
+
+/* AES-128-CMAC (NIST SP 800-38B, RFC 4493) of DATA under the 16-byte KEY into
+   OUT (the 16-byte tag), in one call.  This computes the tag; the caller
+   compares it, with gq_ct_equal.  There is no AES-256-CMAC.  Returns
+   GQ_ERR_INVAL if KEY or OUT is NULL or DATA is NULL with LEN above zero,
+   and GQ_ERR_CRYPTO if libgcrypt fails.  */
+int gq_cmac_aes128 (const uint8_t key[16], const void *data, size_t len,
+                    uint8_t out[16]);
 
 /* ---- HKDF ---- */
 

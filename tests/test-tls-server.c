@@ -26,6 +26,9 @@
 #include <quickstep/tls.h>
 #include <quickstep/tlsmsg.h>
 
+#ifdef __GLIBC__
+# include <malloc.h>		/* mallinfo2.  */
+#endif
 #include "tst-util.h"
 
 #ifndef HAVE_GNUTLS
@@ -155,6 +158,8 @@ struct end
   uint8_t peer_tp[64];
   size_t peer_tp_len;
   gq_tls_session session;		/* Last ticket received.  */
+  const char *const *dialled;	/* Name a client connected to (if a client): a
+				   stored session is bound to it.  */
   int n_tickets;
   unsigned hs_seq[8];		/* Handshake-level message types sent.  */
   int n_hs;
@@ -213,7 +218,11 @@ e_ticket (void *u, const gq_tls_ticket *t)
   struct end *e = u;
 
   e->n_tickets++;
-  return gq_tls_session_store (&e->session, t) == GQ_OK ? 0 : 1;
+  if (gq_tls_session_store (&e->session, t) != GQ_OK)
+    return 1;
+  return gq_tls_session_bind_server_name (&e->session,
+                                          e->dialled ? *e->dialled : NULL)
+    == GQ_OK ? 0 : 1;
 }
 
 static int
@@ -270,6 +279,7 @@ pair_new (void)
   p->sc.hooks.now_ms = clock_of;
   p->sc.hooks.user = &p->snow;
   p->cc.server_name = "example.test";
+  p->c.dialled = &p->cc.server_name;
   p->cc.trust = client_trust;
   p->sc.credentials = ec_creds;
   p->csink = sink_for (&p->c);
@@ -832,6 +842,41 @@ by_name (void *u, const char *name)
 }
 
 static void
+test_nameless_ticket_not_rebound (void)
+{
+  gq_ticket_keys *keys;
+  gq_tls_session sess;
+  struct pair *p;
+
+  CHECK_EQ (gq_ticket_keys_new (&keys), GQ_OK);
+  p = pair_new ();
+  p->sc.ticket_keys = keys;
+  p->cc.server_name = NULL;
+  p->cc.trust = client_trust;
+  p->cc.no_name_check = 1;
+  pair_create (p);
+  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (pump (p, 0), GQ_OK);
+  check_success (p);
+  CHECK_EQ (p->s.info.server_name_len, 0);
+  sess = p->c.session;
+  pair_free (p);
+
+  p = pair_new ();
+  p->sc.ticket_keys = keys;
+  p->cc.server_name = "example.test";
+  p->cc.resume = &sess;
+  pair_create (p);
+  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (pump (p, 0), GQ_OK);
+  check_success (p);
+  CHECK_EQ (p->c.info.resumed, 0);
+  CHECK_EQ (p->s.info.resumed, 0);
+  pair_free (p);
+  gq_ticket_keys_free (keys);
+}
+
+static void
 test_sni_credentials (void)
 {
   struct pair *p;
@@ -868,8 +913,10 @@ test_sni_credentials (void)
   p->cc.trust = NULL;
   p->csink.verify_peer = NULL;
   {
-    /* Without a name the client cannot check host names; trust the CA.  */
+    /* Without a name the client cannot check host names; trust the CA, and
+       say so (it is refused otherwise).  */
     p->cc.trust = client_trust;
+    p->cc.no_name_check = 1;
   }
   pair_create (p);
   CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
@@ -1787,6 +1834,448 @@ test_resumption_basic (void)
   gq_ticket_keys_free (keys);
 }
 
+/* RFC 9001 section 8.4: a client does not ask for the middlebox
+   compatibility mode over QUIC, and a server treats a ClientHello with a
+   session ID as an error rather than echoing it.  */
+static void
+test_quic_server_refuses_session_id (void)
+{
+  struct pair *p;
+  uint8_t ch[8192];
+  size_t n, k;
+  int r;
+
+  for (k = 0; k < 2; k++)
+    {
+      p = pair_new ();
+      p->calpn[0] = (gq_slice) { (const uint8_t *) "h3", 2 };
+      p->salpn[0] = (gq_slice) { (const uint8_t *) "h3", 2 };
+      p->cc.alpn = p->calpn;
+      p->cc.n_alpn = 1;
+      p->cc.transport_params = p->ctp;
+      p->cc.transport_params_len = sizeof p->ctp;
+      p->cc.quic = 1;
+      p->sc.alpn = p->salpn;
+      p->sc.n_alpn = 1;
+      p->sc.transport_params = p->stp;
+      p->sc.transport_params_len = sizeof p->stp;
+      p->sc.quic = 1;
+      pair_create (p);
+      n = client_hello (p, ch);
+      CHECK (n > 4 + 2 + 32 + 1 && ch[4 + 2 + 32] == 0);
+      if (k && n > 4 + 2 + 32 + 1 && n + 32 <= sizeof ch)
+        {
+          /* A session ID of 32 bytes put in.  */
+          memmove (ch + 4 + 2 + 32 + 1 + 32, ch + 4 + 2 + 32 + 1,
+                   n - (4 + 2 + 32 + 1));
+          ch[4 + 2 + 32] = 32;
+          memset (ch + 4 + 2 + 32 + 1, 0x99, 32);
+          n += 32;
+          ch[1] = (uint8_t) ((n - 4) >> 16);
+          ch[2] = (uint8_t) ((n - 4) >> 8);
+          ch[3] = (uint8_t) (n - 4);
+        }
+      r = feed_end (&p->s, GQ_LEVEL_INITIAL, ch, n, 0);
+      if (k)
+        {
+          CHECK_EQ (r, GQ_ERR_PROTOCOL);
+          CHECK_EQ (p->s.alert, GQ_ALERT_ILLEGAL_PARAMETER);
+        }
+      else
+        CHECK_EQ (r, GQ_OK);		/* Control: as the client made it.  */
+      pair_free (p);
+    }
+}
+
+/* RFC 8446 section 4.1.3: a HelloRetryRequest is a ServerHello and its
+   legacy_version is 0x0303 as well.  */
+static void
+test_hrr_legacy_version (void)
+{
+  int variant;
+
+  for (variant = 0; variant < 2; variant++)
+    {
+      struct pair *p = pair_new ();
+      static const uint16_t only_p384[] = { GQ_GROUP_SECP384R1 };
+      uint8_t ch[8192], hrr[8192];
+      size_t n, hn;
+      int r;
+
+      p->sc.groups = only_p384;
+      p->sc.n_groups = 1;
+      pair_create (p);
+      n = client_hello (p, ch);
+      CHECK_EQ (feed_end (&p->s, GQ_LEVEL_INITIAL, ch, n, 0), GQ_OK);
+      hn = p->s.sent_len[GQ_LEVEL_INITIAL];
+      memcpy (hrr, p->s.sent[GQ_LEVEL_INITIAL], hn);
+      p->s.sent_len[GQ_LEVEL_INITIAL] = 0;
+      CHECK (hrr[0] == GQ_HS_SERVER_HELLO && hrr[4] == 3 && hrr[5] == 3);
+      if (variant)
+        hrr[5] = 4;			/* 0x0304.  */
+      r = feed_end (&p->c, GQ_LEVEL_INITIAL, hrr, hn, 0);
+      if (variant)
+        {
+          CHECK_EQ (r, GQ_ERR_PROTOCOL);
+          CHECK_EQ (p->c.alert, GQ_ALERT_ILLEGAL_PARAMETER);
+        }
+      else
+        CHECK_EQ (r, GQ_OK);
+      pair_free (p);
+    }
+}
+
+/* Servers behind one address share ticket keys and their clocks differ a
+   little: a ticket another one issued a few seconds "in the future" is
+   good, one far in the future is not.  */
+static void
+test_ticket_from_a_clock_slightly_ahead (void)
+{
+  gq_ticket_keys *keys;
+  static gq_tls_session sess;
+  static const int64_t behind_ms[] = { 30000, 120000 };
+  size_t i;
+
+  CHECK_EQ (gq_ticket_keys_new (&keys), GQ_OK);
+  first_connection (keys, &sess, NULL);
+  for (i = 0; i < 2; i++)
+    {
+      struct pair *p = pair_new ();
+
+      p->sc.ticket_keys = keys;
+      p->cc.resume = &sess;
+      p->cnow += 5000;			/* The client's clock goes on.  */
+      p->snow -= (uint64_t) behind_ms[i];	/* This server's is behind.  */
+      pair_create (p);
+      CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+      CHECK_EQ (pump (p, 0), GQ_OK);
+      check_success (p);
+      CHECK_EQ (p->s.info.resumed, (int) (i == 0));
+      pair_free (p);
+    }
+  gq_ticket_keys_free (keys);
+}
+
+static int g_lookups;
+
+static int
+counting_lookup (void *u, const uint8_t *id, size_t n, gq_session_state *st)
+{
+  (void) u;
+  (void) id;
+  (void) n;
+  (void) st;
+  g_lookups++;
+  return 1;			/* Not one of ours.  */
+}
+
+/* A ClientHello is up to 64 KB, which holds more than a thousand PSK
+   identities.  Each is looked up (the ticket opened or the application's
+   callback, often a database) before anything about the client has been
+   shown to be true, so a bounded number are tried.  Rewrites the
+   pre_shared_key extension of the hello in CH (LEN bytes, a handshake
+   message) to carry N bogus identities and their binders; returns the new
+   length.  */
+static size_t
+many_identities (uint8_t *ch, size_t len, size_t cap, unsigned n,
+                 unsigned n_bind)
+{
+  size_t pos = 4 + 2 + 32, ext_off, ext_end, psk_off = 0, i;
+  unsigned k;
+  size_t ids_len = n * (2 + 16 + 4), bind_len = n_bind * (1 + 32), ext_len;
+
+  pos += 1 + ch[pos];				/* Session ID.  */
+  pos += 2 + (((size_t) ch[pos] << 8) | ch[pos + 1]);	/* Suites.  */
+  pos += 1 + ch[pos];				/* Compression.  */
+  ext_off = pos;
+  ext_end = pos + 2 + (((size_t) ch[pos] << 8) | ch[pos + 1]);
+  CHECK_EQ (ext_end, len);
+  for (i = ext_off + 2; i < ext_end;)
+    {
+      size_t l = ((size_t) ch[i + 2] << 8) | ch[i + 3];
+
+      if (ch[i] == 0x00 && ch[i + 1] == 0x29)
+        psk_off = i;
+      i += 4 + l;
+    }
+  CHECK (psk_off != 0);
+  ext_len = 2 + ids_len + 2 + bind_len;
+  CHECK (psk_off + 4 + ext_len <= cap);
+  ch[psk_off + 2] = (uint8_t) (ext_len >> 8);
+  ch[psk_off + 3] = (uint8_t) ext_len;
+  i = psk_off + 4;
+  ch[i++] = (uint8_t) (ids_len >> 8);
+  ch[i++] = (uint8_t) ids_len;
+  for (k = 0; k < n; k++)
+    {
+      ch[i++] = 0;
+      ch[i++] = 16;
+      memset (ch + i, (int) (0x10 + k), 16);
+      i += 16;
+      memset (ch + i, 0, 4);		/* Obfuscated age.  */
+      i += 4;
+    }
+  ch[i++] = (uint8_t) (bind_len >> 8);
+  ch[i++] = (uint8_t) bind_len;
+  for (k = 0; k < n_bind; k++)
+    {
+      ch[i++] = 32;
+      memset (ch + i, 0x77, 32);
+      i += 32;
+    }
+  /* Extensions block and handshake message lengths.  */
+  ch[ext_off] = (uint8_t) ((i - ext_off - 2) >> 8);
+  ch[ext_off + 1] = (uint8_t) (i - ext_off - 2);
+  ch[1] = (uint8_t) ((i - 4) >> 16);
+  ch[2] = (uint8_t) ((i - 4) >> 8);
+  ch[3] = (uint8_t) (i - 4);
+  return i;
+}
+
+/* The pre_shared_key extension is held to its rules (RFC 8446 section
+   4.2.11): last in the hello, one binder for each identity, and only with
+   psk_key_exchange_modes; with psk_ke alone (which is not supported) the
+   ticket is not looked at and the handshake is a full one.  */
+static void
+test_psk_extension_rules (void)
+{
+  gq_ticket_keys *keys;
+  static gq_tls_session sess;
+  int variant;
+
+  CHECK_EQ (gq_ticket_keys_new (&keys), GQ_OK);
+  first_connection (keys, &sess, NULL);
+  for (variant = 0; variant < 5; variant++)
+    {
+      struct pair *p = pair_new ();
+      uint8_t ch[16384];
+      size_t n;
+      int r;
+
+      p->cc.resume = &sess;
+      p->sc.psk_lookup = counting_lookup;
+      p->cnow = p->snow += 5000;
+      pair_create (p);
+      CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+      n = p->c.sent_len[GQ_LEVEL_INITIAL];
+      memcpy (ch, p->c.sent[GQ_LEVEL_INITIAL], n);
+      switch (variant)
+        {
+        case 1:			/* Another extension after it.  */
+          CHECK (n + 4 <= sizeof ch);
+          {
+            size_t ext_off = 4 + 2 + 32, e;
+
+            ext_off += 1 + ch[ext_off];
+            ext_off += 2 + (((size_t) ch[ext_off] << 8) | ch[ext_off + 1]);
+            ext_off += 1 + ch[ext_off];
+            e = ((size_t) ch[ext_off] << 8 | ch[ext_off + 1]) + 4;
+            ch[ext_off] = (uint8_t) (e >> 8);
+            ch[ext_off + 1] = (uint8_t) e;
+            ch[n] = 0x0a;		/* A GREASE extension, empty.  */
+            ch[n + 1] = 0x0a;
+            ch[n + 2] = 0;
+            ch[n + 3] = 0;
+            n += 4;
+            ch[1] = (uint8_t) ((n - 4) >> 16);
+            ch[2] = (uint8_t) ((n - 4) >> 8);
+            ch[3] = (uint8_t) (n - 4);
+          }
+          break;
+        case 2:			/* Two identities, one binder.  */
+          n = many_identities (ch, n, sizeof ch, 2, 1);
+          break;
+        case 3:			/* No psk_key_exchange_modes.  */
+          CHECK (rename_ext (ch, n, GQ_EXT_PSK_KEY_EXCHANGE_MODES, 0x0fff));
+          break;
+        case 4:			/* psk_ke only.  */
+          {
+            gq_client_hello c;
+            gq_slice v;
+
+            CHECK_EQ (gq_client_hello_parse ((gq_slice) { ch + 4, n - 4 }, &c),
+                      GQ_OK);
+            CHECK (gq_ext_find (c.extensions, GQ_EXT_PSK_KEY_EXCHANGE_MODES,
+                                &v));
+            CHECK (v.len == 2 && v.data[0] == 1);
+            ch[(size_t) (v.data - ch) + 1] = 0;
+          }
+          break;
+        default:
+          break;
+        }
+      g_lookups = 0;
+      r = feed_end (&p->s, GQ_LEVEL_INITIAL, ch, n, 0);
+      if (variant == 0 || variant == 4)
+        {
+          CHECK_EQ (r, GQ_OK);
+          /* The control looks the ticket up; without psk_dhe_ke it is not
+             used at all.  */
+          CHECK_EQ (g_lookups, variant == 0 ? 1 : 0);
+          CHECK_EQ (p->s.alert, -1);
+        }
+      else
+        {
+          CHECK (r != GQ_OK);
+          CHECK (p->s.alert == GQ_ALERT_ILLEGAL_PARAMETER
+                 || p->s.alert == GQ_ALERT_MISSING_EXTENSION
+                 || p->s.alert == GQ_ALERT_DECODE_ERROR);
+          CHECK_EQ (g_lookups, 0);
+        }
+      pair_free (p);
+    }
+  gq_ticket_keys_free (keys);
+}
+
+static void
+test_psk_identities_are_capped (void)
+{
+  gq_ticket_keys *keys;
+  static gq_tls_session sess;
+  struct pair *p;
+  uint8_t ch[16384];
+  size_t n;
+
+  CHECK_EQ (gq_ticket_keys_new (&keys), GQ_OK);
+  first_connection (keys, &sess, NULL);
+  p = pair_new ();
+  p->cc.resume = &sess;
+  p->sc.psk_lookup = counting_lookup;
+  p->cnow = p->snow += 5000;
+  pair_create (p);
+  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  n = p->c.sent_len[GQ_LEVEL_INITIAL];
+  CHECK (n > 4 && n < sizeof ch);
+  memcpy (ch, p->c.sent[GQ_LEVEL_INITIAL], n);
+  /* Control: the hello as the client made it is looked up once.  */
+  g_lookups = 0;
+  CHECK_EQ (feed_end (&p->s, GQ_LEVEL_INITIAL, ch, n, 0), GQ_OK);
+  CHECK_EQ (g_lookups, 1);
+  pair_free (p);
+
+  p = pair_new ();
+  p->cc.resume = &sess;
+  p->sc.psk_lookup = counting_lookup;
+  p->cnow = p->snow += 5000;
+  pair_create (p);
+  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  n = p->c.sent_len[GQ_LEVEL_INITIAL];
+  memcpy (ch, p->c.sent[GQ_LEVEL_INITIAL], n);
+  n = many_identities (ch, n, sizeof ch, 150, 150);
+  g_lookups = 0;
+  feed_end (&p->s, GQ_LEVEL_INITIAL, ch, n, 0);
+  CHECK (g_lookups >= 1 && g_lookups <= 8);
+  pair_free (p);
+  gq_ticket_keys_free (keys);
+}
+
+static int
+always_fresh (void *u, const uint8_t id[32], uint64_t expires_ms,
+              uint64_t now_ms)
+{
+  (void) u;
+  (void) id;
+  (void) expires_ms;
+  (void) now_ms;
+  return 1;
+}
+
+/* RFC 8446 section 4.2.10: a client that sent early data and is told it was
+   accepted must abort if the server chose another ALPN protocol than the
+   one the ticket came with: what went early was meant for that protocol.
+   The server never does this itself; it is checked against one that does.  */
+static void
+test_client_checks_early_data_acceptance (void)
+{
+  gq_ticket_keys *keys;
+  static gq_tls_session sess;
+  struct pair *p;
+  int mutate;
+
+  CHECK_EQ (gq_ticket_keys_new (&keys), GQ_OK);
+
+  /* A session whose connection used h2, from a server allowing early data.  */
+  p = pair_new ();
+  p->calpn[0] = (gq_slice) { (const uint8_t *) "h2", 2 };
+  p->cc.alpn = p->calpn;
+  p->cc.n_alpn = 1;
+  p->salpn[0] = (gq_slice) { (const uint8_t *) "h2", 2 };
+  p->salpn[1] = (gq_slice) { (const uint8_t *) "h3", 2 };
+  p->sc.alpn = p->salpn;
+  p->sc.n_alpn = 2;
+  p->sc.ticket_keys = keys;
+  p->sc.max_early_data = 16384;
+  p->sc.replay_check = always_fresh;
+  pair_create (p);
+  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (pump (p, 0), GQ_OK);
+  check_success (p);
+  CHECK (p->c.session.max_early_data > 0);
+  sess = p->c.session;
+  pair_free (p);
+
+  for (mutate = 0; mutate < 2; mutate++)
+    {
+      size_t i, n;
+      int r;
+
+      p = pair_new ();
+      p->calpn[0] = (gq_slice) { (const uint8_t *) "h2", 2 };
+      p->calpn[1] = (gq_slice) { (const uint8_t *) "h3", 2 };
+      p->cc.alpn = p->calpn;
+      p->cc.n_alpn = 2;
+      p->cc.resume = &sess;
+      p->cc.early_data = 1;
+      p->salpn[0] = (gq_slice) { (const uint8_t *) "h2", 2 };
+      p->salpn[1] = (gq_slice) { (const uint8_t *) "h3", 2 };
+      p->sc.alpn = p->salpn;
+      p->sc.n_alpn = 2;
+      p->sc.ticket_keys = keys;
+      p->sc.max_early_data = 16384;
+      p->sc.replay_check = always_fresh;
+      p->cnow = p->snow += 5000;
+      pair_create (p);
+      CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+      if (!mutate)
+        {
+          /* Control: honestly accepted.  */
+          CHECK_EQ (pump (p, 0), GQ_OK);
+          check_success (p);
+          CHECK_EQ (p->c.info.early_data_accepted, 1);
+          pair_free (p);
+          continue;
+        }
+      /* The server's first flight, with the protocol it names changed to
+         another the client offered.  */
+      CHECK_EQ (feed_end (&p->s, GQ_LEVEL_INITIAL,
+                          p->c.sent[GQ_LEVEL_INITIAL],
+                          p->c.sent_len[GQ_LEVEL_INITIAL], 0), GQ_OK);
+      p->c.sent_len[GQ_LEVEL_INITIAL] = 0;
+      CHECK_EQ (feed_end (&p->c, GQ_LEVEL_INITIAL,
+                          p->s.sent[GQ_LEVEL_INITIAL],
+                          p->s.sent_len[GQ_LEVEL_INITIAL], 0), GQ_OK);
+      p->s.sent_len[GQ_LEVEL_INITIAL] = 0;
+      n = p->s.sent_len[GQ_LEVEL_HANDSHAKE];
+      for (i = 0; i + 3 < n; i++)
+        if (p->s.sent[GQ_LEVEL_HANDSHAKE][i] == 2
+            && p->s.sent[GQ_LEVEL_HANDSHAKE][i + 1] == 'h'
+            && p->s.sent[GQ_LEVEL_HANDSHAKE][i + 2] == '2')
+          {
+            p->s.sent[GQ_LEVEL_HANDSHAKE][i + 2] = '3';
+            break;
+          }
+      CHECK (i + 3 < n);
+      r = feed_end (&p->c, GQ_LEVEL_HANDSHAKE, p->s.sent[GQ_LEVEL_HANDSHAKE],
+                    n, 0);
+      CHECK (r != GQ_OK);
+      /* Refused for what it is, not for the transcript that no longer
+         matches (decrypt_error, 51, at Finished).  */
+      CHECK_EQ (p->c.alert, GQ_ALERT_ILLEGAL_PARAMETER);
+      pair_free (p);
+    }
+  gq_ticket_keys_free (keys);
+}
+
 /* Whatever makes the server (or client) decline the ticket, the
    handshake still succeeds as a full one.  */
 static void
@@ -2099,10 +2588,59 @@ test_resumption_mutations (int iterations)
   gq_ticket_keys_free (keys);
 }
 
+#ifdef __GLIBC__
+/* Bytes of heap in use now.  */
+static size_t
+heap_in_use (void)
+{
+  return mallinfo2 ().uordblks;
+}
+
+/* Everything an engine allocates is released by gq_tls_free: a server that
+   leaked a little for every ClientHello, before it had authenticated
+   anything, could be run out of memory by anyone.  Heap use must not grow
+   with the number of handshakes, whether they finish or are abandoned once
+   the server has seen the ClientHello.  */
+static void
+test_no_leak_per_handshake (void)
+{
+  enum { WARM = 5, RUNS = 100 };
+  size_t before = 0, after;
+  int i;
+
+  for (i = 0; i < WARM + RUNS; i++)
+    {
+      struct pair *p = pair_new ();
+
+      if (i == WARM)
+        before = heap_in_use ();
+      pair_create (p);
+      CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+      if (i % 2)
+        CHECK_EQ (pump (p, 0), GQ_OK);
+      else
+        {
+          /* Abandoned: the server sees the ClientHello and no more.  */
+          CHECK_EQ (feed_end (&p->s, GQ_LEVEL_INITIAL,
+                              p->c.sent[GQ_LEVEL_INITIAL],
+                              p->c.sent_len[GQ_LEVEL_INITIAL], 0), GQ_OK);
+        }
+      pair_free (p);
+    }
+  after = heap_in_use ();
+  /* A leaked transcript alone is over 100 bytes a handshake.  Allow for
+     allocator and library caches settling.  */
+  CHECK (after < before + 4096);
+}
+#endif
+
 int
 main (void)
 {
   setup_fixtures ();
+#ifdef __GLIBC__
+  test_no_leak_per_handshake ();
+#endif
   test_basic (0);
   test_basic (1);
   test_basic (17);
@@ -2115,6 +2653,7 @@ main (void)
   test_pure_groups_opt_in ();
   test_pure_groups_order ();
   test_pure_groups_wrong_length ();
+  test_nameless_ticket_not_rebound ();
   test_sni_credentials ();
   test_alpn_and_quic ();
   test_client_auth ();
@@ -2126,6 +2665,12 @@ main (void)
   test_finished_failures ();
   test_mutations (1200);
   test_resumption_basic ();
+  test_client_checks_early_data_acceptance ();
+  test_ticket_from_a_clock_slightly_ahead ();
+  test_psk_extension_rules ();
+  test_psk_identities_are_capped ();
+  test_quic_server_refuses_session_id ();
+  test_hrr_legacy_version ();
   test_resumption_fallbacks ();
   test_resumption_policy ();
   test_resumption_client_auth ();

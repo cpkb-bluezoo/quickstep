@@ -24,6 +24,9 @@
 # include <config.h>
 #endif
 
+#include <pthread.h>
+#include <stdio.h>
+
 #include <quickstep/status.h>
 #include <quickstep/tlsauto.h>
 #include <quickstep/tls12conn.h>
@@ -72,6 +75,8 @@ struct peer
   gq_tlsconn_events ev;
   struct bytes out, app;
   int connected, closed, error;
+  int vcalls, vresult, vok;	/* verify_peer: calls, answer, args as expected.  */
+  size_t vn;
 };
 
 static int
@@ -428,6 +433,7 @@ test_big_hello_fallback (void)
   sess.psk_len = 32;
   sess.lifetime = 7200;
   sess.received_ms = TEST_NOW_MS;
+  CHECK_EQ (gq_tls_session_bind_server_name (&sess, cfg.server_name), GQ_OK);
   for (i = 0; i < 12; i++)
     {
       memset (names[i], 'a' + (int) i, 40);
@@ -552,6 +558,228 @@ test_garbage (void)
   peer_free (&s);
 }
 
+/* End of file without close_notify is truncation, in whichever protocol the
+   connection turned out to speak, or before it did.  */
+static void
+test_transport_eof (void)
+{
+  struct peer c, s;
+
+  make_client (&c, KAUTO, 0);
+  make_auto_server (&s, 0);
+  pump (&c, &s, 100000);
+  CHECK (c.connected && s.connected);
+  CHECK_EQ (gq_tlsauto_eof (c.ca), GQ_ERR_PROTOCOL);
+  CHECK_EQ (c.closed, 1);
+  CHECK_EQ (c.error, GQ_ERR_PROTOCOL);
+  CHECK_EQ (gq_tlsauto_eof (c.ca), GQ_ERR_PROTOCOL);
+  peer_free (&c);
+  peer_free (&s);
+
+  /* A server that has not yet decided which protocol the client speaks.  */
+  make_auto_server (&s, 0);
+  CHECK_EQ (gq_tlsauto_eof (s.ca), GQ_ERR_PROTOCOL);
+  CHECK_EQ (s.closed, 1);
+  CHECK_EQ (s.error, GQ_ERR_PROTOCOL);
+  CHECK_EQ (gq_tlsauto_eof (s.ca), GQ_ERR_PROTOCOL);
+  CHECK_EQ (s.closed, 1);
+  peer_free (&s);
+}
+
+/* The largest hello the engine will make is 16 KB, which one record holds
+   (the engine refuses to make more).  The TLS 1.2 engine that continues from
+   it needs all of it; check one close to the limit.  */
+static void
+test_hello_over_one_record (void)
+{
+  static char names[70][201];
+  static gq_slice alpn[70];
+  gq_tls_config cfg = client_cfg ();
+  struct peer c, s;
+  size_t i, k;
+
+  for (i = 0; i < 70; i++)
+    {
+      memset (names[i], 'a' + (int) (i % 26), 200);
+      names[i][0] = (char) ('A' + (int) (i % 26));
+      names[i][1] = (char) ('0' + (int) (i / 10 % 10));
+      names[i][2] = (char) ('0' + (int) (i % 10));
+      alpn[i].data = (const uint8_t *) names[i];
+      alpn[i].len = 200;
+    }
+  cfg.alpn = alpn;
+  cfg.n_alpn = 70;
+  for (k = 0; k < 2; k++)
+    {
+      peer_init (&c, KAUTO);
+      make_server (&s, k ? S_BARE12 : S_AUTO12);
+      CHECK_EQ (gq_tlsauto_client_new (&c.ca, &cfg, &c.ev, 0), GQ_OK);
+      CHECK_EQ (gq_tlsauto_start (c.ca), GQ_OK);
+      CHECK (c.out.n > 12000);
+      pump (&c, &s, 100000);
+      CHECK (c.connected && s.connected);
+      CHECK_EQ (gq_tlsauto_version (c.ca), 0x0303);
+      peer_free (&c);
+      peer_free (&s);
+    }
+}
+
+/* The code that decides which protocol a peer speaks looks at the first
+   flight before there is an engine, and it must not need a big stack to do
+   so: a thread of a program may have 64 KB.  */
+struct small_stack
+{
+  int kind;			/* 0 server, 1 client.  */
+  int done;
+};
+
+static void *
+small_stack_run (void *arg)
+{
+  struct small_stack *w = arg;
+  struct peer p;
+  /* The start of a hello, then of a server hello: the record is declared
+     bigger than what has arrived, so the decision waits for more.  */
+  static const uint8_t partial[] = { 22, 3, 1, 0x20, 0, 1, 0, 0x1f, 0xf0,
+                                     3, 3, 0, 0, 0, 0, 0, 0 };
+
+  if (w->kind == 0)
+    make_auto_server (&p, 0);
+  else
+    make_client (&p, KAUTO, 0);
+  peer_recv (&p, partial, sizeof partial);
+  peer_free (&p);
+  w->done = 1;
+  return NULL;
+}
+
+static void
+test_small_stack (void)
+{
+  int kind;
+
+  for (kind = 0; kind < 2; kind++)
+    {
+      pthread_t th;
+      pthread_attr_t at;
+      struct small_stack w;
+
+      w.kind = kind;
+      w.done = 0;
+      pthread_attr_init (&at);
+      pthread_attr_setstacksize (&at, 64 * 1024);
+      CHECK_EQ (pthread_create (&th, &at, small_stack_run, &w), 0);
+      pthread_join (th, NULL);
+      pthread_attr_destroy (&at);
+      CHECK_EQ (w.done, 1);
+    }
+}
+
+/* ---- verify_peer replaces the trust store ---- */
+
+static int
+ev_verify (void *u, const gq_slice *chain, size_t n, const char *name)
+{
+  struct peer *p = u;
+
+  p->vcalls++;
+  p->vn = n;
+  p->vok = n == 1 && chain[0].len == fx_ec.der_len
+           && memcmp (chain[0].data, fx_ec.der, fx_ec.der_len) == 0
+           && name != NULL && strcmp (name, "example.test") == 0;
+  return p->vresult;
+}
+
+/* A client whose trust store is EMPTY, or absent when a callback is given
+   (VERIFY: 0 none, 1 accepts, 2 refuses).  */
+static void
+make_vp_client (struct peer *p, enum kind k, unsigned auto_versions,
+                int verify, gq_trust *empty)
+{
+  gq_tls_config cfg = client_cfg ();
+
+  cfg.trust = verify == 1 ? NULL : empty;
+  peer_init (p, k);
+  if (verify)
+    {
+      p->ev.verify_peer = ev_verify;
+      p->vresult = verify == 2;
+    }
+  switch (k)
+    {
+    case K13:
+      CHECK_EQ (gq_tlsconn_client_new (&p->c13, &cfg, &p->ev), GQ_OK);
+      CHECK_EQ (gq_tlsconn_start (p->c13), GQ_OK);
+      break;
+    case K12:
+      CHECK_EQ (gq_tls12conn_client_new (&p->c12, &cfg, &p->ev), GQ_OK);
+      CHECK_EQ (gq_tls12conn_start (p->c12), GQ_OK);
+      break;
+    default:
+      CHECK_EQ (gq_tlsauto_client_new (&p->ca, &cfg, &p->ev, auto_versions),
+                GQ_OK);
+      CHECK_EQ (gq_tlsauto_start (p->ca), GQ_OK);
+      break;
+    }
+}
+
+static void
+verify_run (enum kind ck, unsigned versions, enum srvkind sk, unsigned want,
+            gq_trust *empty)
+{
+  int verify;
+
+  for (verify = 0; verify <= 2; verify++)
+    {
+      struct peer c, s;
+      static const uint8_t hello[] = "hello, server";
+
+      make_vp_client (&c, ck, versions, verify, empty);
+      make_server (&s, sk);
+      pump (&c, &s, 100000);
+      if (verify == 1)
+        {
+          CHECK (c.connected && s.connected);
+          CHECK_EQ (c.vcalls, 1);
+          CHECK_EQ (c.vn, 1);
+          CHECK (c.vok);
+          if (ck == KAUTO)
+            CHECK_EQ (gq_tlsauto_version (c.ca), want);
+          CHECK_EQ (peer_send (&c, hello, sizeof hello), GQ_OK);
+          pump (&c, &s, 100000);
+          CHECK (s.app.n == sizeof hello);
+        }
+      else
+        {
+          /* Refused by the callback, or by the empty store.  */
+          CHECK (!c.connected && !s.connected);
+          CHECK (c.closed);
+          CHECK_EQ (c.error, GQ_ERR_CERT);
+          CHECK_EQ (c.vcalls, verify == 2 ? 1 : 0);
+        }
+      peer_free (&c);
+      peer_free (&s);
+    }
+}
+
+static void
+test_verify_peer (void)
+{
+  gq_trust *empty;
+
+  CHECK_EQ (gq_trust_new (&empty), GQ_OK);
+  verify_run (K13, 0, S_BARE13, 0x0304, empty);
+  verify_run (K12, 0, S_BARE12, 0x0303, empty);
+  verify_run (KAUTO, 0, S_AUTO, 0x0304, empty);
+  verify_run (KAUTO, 0, S_AUTO13, 0x0304, empty);
+  /* A server that selects TLS 1.2 is verified the same way.  */
+  verify_run (KAUTO, 0, S_AUTO12, 0x0303, empty);
+  verify_run (KAUTO, 0, S_BARE12, 0x0303, empty);
+  verify_run (KAUTO, GQ_TLSAUTO_TLS12, S_AUTO, 0x0303, empty);
+  verify_run (KAUTO, GQ_TLSAUTO_TLS13, S_AUTO, 0x0304, empty);
+  gq_trust_free (empty);
+}
+
 int
 main (void)
 {
@@ -562,6 +790,10 @@ main (void)
   test_client ();
   test_fragmented_hello ();
   test_garbage ();
+  test_transport_eof ();
+  test_hello_over_one_record ();
+  test_small_stack ();
+  test_verify_peer ();
   TST_DONE ();
 }
 

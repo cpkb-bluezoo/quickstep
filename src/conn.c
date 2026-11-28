@@ -67,6 +67,14 @@ conn_pto_base (const gq_conn *c, int sp)
   return v;
 }
 
+/* Milliseconds to microseconds, stopping at the largest value: a peer may
+   send up to 2^62 - 1 and the product would wrap round to something tiny.  */
+static uint64_t
+ms_to_us (uint64_t ms)
+{
+  return ms > UINT64_MAX / 1000 ? UINT64_MAX : ms * 1000;
+}
+
 void
 conn_recompute_idle (gq_conn *c, uint64_t now)
 {
@@ -79,7 +87,7 @@ conn_recompute_idle (gq_conn *c, uint64_t now)
     }
   /* At least three probe timeouts, so a lossy path does not kill us.  */
   t = umax (t, 3 * conn_pto_base (c, SP_APP));
-  c->idle_deadline = now + t;
+  c->idle_deadline = t > UINT64_MAX - now ? UINT64_MAX : now + t;
 }
 
 /* ---- Connection IDs ---- */
@@ -125,6 +133,7 @@ new_lcid (gq_conn *c, int announced, const gq_cid *fixed)
   if (c->cfg.reset_token)
     c->cfg.reset_token (c->cfg.reset_user, l->cid.data, l->cid.len, l->token);
   l->announced = (uint8_t) announced;
+  l->sent = (uint8_t) announced;
   l->need_send = !announced;
   if (c->ev.cid_issued)
     c->ev.cid_issued (c->ev.user, l->cid.data, l->cid.len, l->token);
@@ -153,15 +162,46 @@ conn_peer_token (gq_conn *c, const uint8_t *token)
     c->router.peer_token (c->router.user, c, token);
 }
 
-void
-gq_conn_stateless_reset (gq_conn *c, uint64_t now_us)
+/* Is TOKEN the stateless reset token of a peer connection ID we are using?
+   RFC 9000 section 10.3.1: an endpoint MUST NOT check for tokens of IDs it
+   has not used, or has retired.  Used: the one in use, and those assigned to
+   paths.  */
+int
+conn_reset_token_live (const gq_conn *c, const uint8_t *token)
+{
+  size_t i;
+  int k;
+
+  for (i = 0; i < MAX_PCID; i++)
+    {
+      const pcid *q = &c->p[i];
+      int in_use;
+
+      if (!q->used || !q->has_token || q->retire)
+        continue;
+      in_use = q->seq == c->dcid_seq;
+      for (k = 0; k < MAX_PATHS && !in_use; k++)
+        in_use = c->paths[k].used && c->paths[k].dcid.len
+                 && c->paths[k].dcid_seq == q->seq;
+      if (in_use && gq_ct_equal (q->token, token, GQ_RESET_TOKEN_LEN))
+        return 1;
+    }
+  return 0;
+}
+
+int
+gq_conn_stateless_reset (gq_conn *c, uint64_t now_us,
+                         const uint8_t token[GQ_RESET_TOKEN_LEN])
 {
   gq_conn_close_info info;
 
+  if (token == NULL || !conn_reset_token_live (c, token))
+    return 0;
   c->now = now_us;
   memset (&info, 0, sizeof info);
   info.source = GQ_CLOSE_RESET;
   conn_enter_closing (c, &info, 1);
+  return 1;
 }
 
 void
@@ -417,19 +457,36 @@ conn_discard_space (gq_conn *c, int sp)
 void
 conn_maybe_confirm (gq_conn *c)
 {
-  if (c->handshake_confirmed)
-    return;
-  c->handshake_confirmed = 1;
-  ql_state (c, "handshake_confirmed", 1);
-  conn_discard_space (c, SP_HANDSHAKE);
-  /* The server's preferred address can be taken up now (RFC 9000 section
-     9.6.2).  */
-  if (c->pref_pending)
+  if (!c->handshake_confirmed)
     {
-      c->pref_pending = 0;
-      if (c->ev.preferred_address)
-        c->ev.preferred_address (c->ev.user, &c->peer_pref);
+      c->handshake_confirmed = 1;
+      ql_state (c, "handshake_confirmed", 1);
+      /* The server's preferred address can be taken up now (RFC 9000
+         section 9.6.2).  */
+      if (c->pref_pending)
+        {
+          c->pref_pending = 0;
+          if (c->ev.preferred_address)
+            c->ev.preferred_address (c->ev.user, &c->peer_pref);
+        }
     }
+  /* A server keeps its Handshake keys until HANDSHAKE_DONE is
+     acknowledged: a client that lost the frame goes on sending at the
+     Handshake level, and from a new address that is the only authenticated
+     packet the server will see (RFC 9001 section 4.9.2, held back).
+     It does not send at that level any more.  The peer discards its
+     Handshake keys when it receives HANDSHAKE_DONE, so a packet sent
+     afterwards cannot be read.  */
+  if (c->role == GQ_ROLE_SERVER && !c->handshake_done_acked)
+    {
+      space *s = &c->sp[SP_HANDSHAKE];
+
+      s->ack_pending = s->ack_now = 0;
+      s->ack_deadline = 0;
+      s->probes = 0;
+      return;
+    }
+  conn_discard_space (c, SP_HANDSHAKE);
 }
 
 void
@@ -560,6 +617,11 @@ local_params (gq_conn *c, gq_transport_params *tp)
     tp->n_available_versions = n;
   }
   gq_tp_set_present (tp, GQ_TP_VERSION_INFORMATION);
+  /* What we receive: without it the peer assumes 65527 and its path MTU
+     probes outgrow a path that carries our datagrams inside another
+     tunnel.  */
+  tp->max_udp_payload_size = g->max_udp_payload;
+  gq_tp_set_present (tp, GQ_TP_MAX_UDP_PAYLOAD_SIZE);
   if (g->max_datagram_frame_size)
     {
       tp->max_datagram_frame_size = g->max_datagram_frame_size;
@@ -629,6 +691,8 @@ store_preferred_address (gq_conn *c)
   c->pref_offered = c->pref_pending = 1;
 }
 
+static void conn_issue_cids (gq_conn *c);
+
 int
 conn_apply_peer_params (gq_conn *c)
 {
@@ -661,24 +725,66 @@ conn_apply_peer_params (gq_conn *c)
       c->p[0].has_token = 1;
       conn_peer_token (c, c->p[0].token);
     }
-  idle = p->max_idle_timeout * 1000;
+  idle = ms_to_us (p->max_idle_timeout);
   if (idle && (c->idle_timeout_us == 0 || idle < c->idle_timeout_us))
     c->idle_timeout_us = idle;
   streams_apply_peer_params (c);
   store_preferred_address (c);
-  /* Offer the peer spare connection IDs, up to what it will keep.  */
-  while (1)
-    {
-      size_t active = 0, i;
-
-      for (i = 0; i < MAX_LCID; i++)
-        active += c->l[i].used;
-      if (active >= c->peer_cid_limit || active >= MAX_LCID)
-        break;
-      if (conn_new_lcid (c, 0) != GQ_OK)
-        break;
-    }
+  conn_issue_cids (c);
   return GQ_OK;
+}
+
+/* IDs the peer is still to keep: retire_prior_to does not cover them.  */
+static size_t
+local_cids_active (const gq_conn *c)
+{
+  size_t i, n = 0;
+
+  for (i = 0; i < MAX_LCID; i++)
+    if (c->l[i].used && c->l[i].seq >= c->our_retire_prior)
+      n++;
+  return n;
+}
+
+/* Issue spares up to the peer's active_connection_id_limit.  */
+static void
+conn_issue_cids (gq_conn *c)
+{
+  if (c->peer_cid_limit == 0)
+    return;
+  while (local_cids_active (c) < c->peer_cid_limit
+         && local_cids_active (c) < MAX_LCID)
+    if (conn_new_lcid (c, 0) != GQ_OK)
+      break;
+}
+
+/* The peer has addressed us with one of our connection IDs.  When that is
+   not the oldest and the peer is already at its limit, retire the ones it
+   has moved on from and issue a replacement (RFC 9000 section 5.1.2).  A
+   peer that retires IDs itself is left alone: this runs only at the limit.  */
+void
+conn_cid_peer_using (gq_conn *c, const uint8_t *cid, size_t len)
+{
+  size_t i;
+  uint64_t seq = UINT64_MAX;
+
+  if (!c->handshake_confirmed || cid == NULL || len == 0)
+    return;
+  if (c->role == GQ_ROLE_SERVER && !conn_path_rx_changed (c))
+    return;
+  for (i = 0; i < MAX_LCID; i++)
+    if (c->l[i].used && c->l[i].cid.len == len
+        && memcmp (c->l[i].cid.data, cid, len) == 0)
+      {
+        seq = c->l[i].seq;
+        break;
+      }
+  if (seq == UINT64_MAX || seq <= c->our_retire_prior)
+    return;
+  if (local_cids_active (c) < c->peer_cid_limit)
+    return;
+  c->our_retire_prior = seq;
+  conn_issue_cids (c);
 }
 
 /* ---- TLS sink ---- */
@@ -902,6 +1008,14 @@ sink_alert (void *user, unsigned code)
   return 0;
 }
 
+static int
+sink_verify (void *user, const gq_slice *chain, size_t n, const char *name)
+{
+  gq_conn *c = user;
+
+  return c->ev.verify_peer (c->ev.user, chain, n, name);
+}
+
 static void
 make_sink (gq_conn *c, gq_tls_sink *k)
 {
@@ -914,6 +1028,9 @@ make_sink (gq_conn *c, gq_tls_sink *k)
   k->early_data = sink_early_data;
   k->complete = sink_complete;
   k->alert = sink_alert;
+  /* Only a client verifies a certificate chain here.  */
+  if (c->role == GQ_ROLE_CLIENT && c->ev.verify_peer)
+    k->verify_peer = sink_verify;
 }
 
 /* ---- Creation ---- */
@@ -931,6 +1048,16 @@ fill_defaults (gq_conn_config *g)
     g->initial_max_streams_bidi = DEFAULT_STREAMS;
   if (g->initial_max_streams_uni == 0)
     g->initial_max_streams_uni = DEFAULT_STREAMS;
+  /* Limits are sent as varints (62 bits) and stream counts cannot pass 2^60
+     (RFC 9000 sections 4.6 and 16): a bigger setting means "no limit".  */
+  if (g->initial_max_data > ((uint64_t) 1 << 62) - 1)
+    g->initial_max_data = ((uint64_t) 1 << 62) - 1;
+  if (g->initial_max_stream_data > ((uint64_t) 1 << 62) - 1)
+    g->initial_max_stream_data = ((uint64_t) 1 << 62) - 1;
+  if (g->initial_max_streams_bidi > (uint64_t) 1 << 60)
+    g->initial_max_streams_bidi = (uint64_t) 1 << 60;
+  if (g->initial_max_streams_uni > (uint64_t) 1 << 60)
+    g->initial_max_streams_uni = (uint64_t) 1 << 60;
   if (g->datagram_queue == 0)
     g->datagram_queue = 64u << 10;
   if (g->send_buffer == 0)
@@ -1016,7 +1143,7 @@ conn_alloc (enum gq_role role, const gq_conn_config *config,
   c->rttvar = CONN_INITIAL_RTT (c) / 2;
   c->peer_max_ack_delay_us = 25000;
   c->peer_ack_delay_exp = 3;
-  c->idle_timeout_us = c->cfg.idle_timeout_ms * 1000;
+  c->idle_timeout_us = ms_to_us (c->cfg.idle_timeout_ms);
   c->max_data_local = c->max_data_sent = c->cfg.initial_max_data;
   c->max_streams_local[1] = c->max_streams_local_sent[1]
     = c->cfg.initial_max_streams_bidi;
@@ -1268,6 +1395,38 @@ gq_conn_server_new (gq_conn **out, const gq_conn_config *config,
   return gq_conn_server_accept (out, config, tls, events, now_us, NULL);
 }
 
+/* Server: trial Initial keys before the packet is authenticated.  */
+int
+conn_server_initial_keys (gq_conn *c, uint32_t version, const uint8_t *odcid,
+                          size_t odcid_len)
+{
+  gq_packet_keys ck, sk;
+
+  if (c->got_first_initial || c->role != GQ_ROLE_SERVER)
+    return GQ_ERR_INVAL;
+  if (gq_packet_keys_initial (version, odcid, odcid_len, &ck, &sk) != GQ_OK)
+    return GQ_ERR_CRYPTO;
+  c->sp[SP_INITIAL].rk = ck;
+  c->sp[SP_INITIAL].wk = sk;
+  c->sp[SP_INITIAL].have_rk = c->sp[SP_INITIAL].have_wk = 1;
+  return GQ_OK;
+}
+
+void
+conn_server_initial_abort (gq_conn *c)
+{
+  space *s;
+
+  if (c->got_first_initial)
+    return;
+  s = &c->sp[SP_INITIAL];
+  if (s->have_rk)
+    gq_packet_keys_wipe (&s->rk);
+  if (s->have_wk)
+    gq_packet_keys_wipe (&s->wk);
+  s->have_rk = s->have_wk = 0;
+}
+
 /* Server: the first Initial arrived.  Derive its keys and start TLS.  */
 int
 conn_server_start (gq_conn *c, const uint8_t *odcid, size_t odcid_len,
@@ -1290,12 +1449,15 @@ conn_server_start (gq_conn *c, const uint8_t *odcid, size_t odcid_len,
                           c->version);
   ql_alpn_information (c, NULL, 0, c->stls.alpn, c->stls.n_alpn, NULL, 0);
   ql_recovery_parameters (c);
-  r = gq_packet_keys_initial (c->version, odcid, odcid_len, &ck, &sk);
-  if (r != GQ_OK)
-    return r;
-  c->sp[SP_INITIAL].rk = ck;
-  c->sp[SP_INITIAL].wk = sk;
-  c->sp[SP_INITIAL].have_rk = c->sp[SP_INITIAL].have_wk = 1;
+  if (!c->sp[SP_INITIAL].have_rk)
+    {
+      r = gq_packet_keys_initial (c->version, odcid, odcid_len, &ck, &sk);
+      if (r != GQ_OK)
+        return r;
+      c->sp[SP_INITIAL].rk = ck;
+      c->sp[SP_INITIAL].wk = sk;
+      c->sp[SP_INITIAL].have_rk = c->sp[SP_INITIAL].have_wk = 1;
+    }
   ql_key_updated (c, GQ_LEVEL_INITIAL, GQ_DIR_READ, "tls");
   ql_key_updated (c, GQ_LEVEL_INITIAL, GQ_DIR_WRITE, "tls");
   make_offer (c);
@@ -1443,6 +1605,7 @@ recv_datagram (gq_conn *c, uint64_t now_us, const gq_path *from, int ecn,
                uint8_t *data, size_t len)
 {
   int r;
+  uint64_t accepted;
 
   c->now = now_us;
   if (c->state == GQ_CONN_DONE || c->state == GQ_CONN_DRAINING)
@@ -1454,8 +1617,10 @@ recv_datagram (gq_conn *c, uint64_t now_us, const gq_path *from, int ecn,
       return GQ_OK;
     }
   c->rx_ecn = (int8_t) ecn;
+  accepted = c->st.packets_received;
   r = conn_receive_datagram (c, now_us, data, len);
   c->rx_ecn = -1;
+  conn_path_rx_done (c, c->st.packets_received != accepted);
   conn_path_rx_end (c);
   /* The keys this datagram brought open what came ahead of them.  */
   conn_replay_held (c);

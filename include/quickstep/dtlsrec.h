@@ -74,6 +74,10 @@ enum gq_dtls_ct
 #define GQ_DTLS_SEQ_LIMIT (UINT64_C (1) << 24)
 #define GQ_DTLS_REKEY_ADVISED (UINT64_C (1) << 22)
 
+/* Records that may fail authentication under one key (RFC 9147 section
+   4.5.3, for the AEADs here).  */
+#define GQ_DTLS_INTEGRITY_LIMIT (UINT64_C (1) << 36)
+
 /* ---- Decoding: datagram in, record events out ---- */
 
 enum gq_drec_kind
@@ -105,12 +109,19 @@ int gq_dtls_records (const uint8_t *dgram, size_t len, gq_drec_cb cb,
 
 /* ---- Epoch keys ---- */
 
+struct gqi_cipher;		/* Internal: a cipher context (crypto_int.h).  */
+
 typedef struct gq_dtls_epoch
 {
   int active;
   uint64_t epoch;
   enum gq_aead aead;
   uint8_t key[32], iv[GQ_AEAD_NONCE_LEN], sn_key[32];
+  /* Ciphers kept open for the record key and the record number key, so
+     that a record does not set up two; NULL if there are none (then they
+     are set up per record).  Counted: a copy of this struct is not a
+     holder; use gq_dtls_epoch_move.  */
+  struct gqi_cipher *ctx, *sn_ctx;
   uint64_t send_seq;		/* Next to use.  */
   uint64_t recv_max;		/* Highest authenticated.  */
   uint64_t recv_bits;		/* Bit i: recv_max - i was received.  */
@@ -122,6 +133,10 @@ typedef struct gq_dtls_epoch
 int gq_dtls_epoch_init (gq_dtls_epoch *e, uint64_t epoch, enum gq_aead aead,
                         const uint8_t *secret);
 void gq_dtls_epoch_wipe (gq_dtls_epoch *e);
+
+/* Move SRC to DST: DST first gives up what it held (it must be initialised),
+   then is what SRC was, and SRC is wiped.  */
+void gq_dtls_epoch_move (gq_dtls_epoch *dst, gq_dtls_epoch *src);
 
 /* ---- Encoding: events in, datagram out ---- */
 
@@ -142,8 +157,10 @@ int gq_dtls_protect (gq_dtls_epoch *e, unsigned type, const uint8_t *payload,
    content type, *LEN the payload length and *SEQ the full sequence number
    and the anti-replay window is updated.  GQ_ERR_ENCODING: too short or
    all padding; GQ_ERR_CRYPTO: authentication failed (counted in e->bad);
-   GQ_ERR_RANGE: replayed or too old.  Neither is fatal in DTLS: the
-   caller drops the record.  */
+   GQ_ERR_RANGE: replayed or too old.  These are not fatal in DTLS: the
+   caller drops the record.  GQ_ERR_PROTOCOL: e->bad has reached
+   GQ_DTLS_INTEGRITY_LIMIT, the key is finished and the caller ends the
+   association.  */
 int gq_dtls_deprotect (gq_dtls_epoch *e, const gq_drec *rec, uint8_t *out,
                        size_t cap, unsigned *type, size_t *len, uint64_t *seq);
 

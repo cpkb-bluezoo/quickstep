@@ -283,11 +283,70 @@ unregister_cid (gq_endpoint *ep, struct entry *e, const uint8_t *cid,
 
 /* ---- Timers and the wake list ---- */
 
+/* Restore the heap property below I.  */
+static void
+heap_down (gq_endpoint *ep, size_t i)
+{
+  struct timer v = ep->heap[i];
+
+  while (1)
+    {
+      size_t l = 2 * i + 1, r = l + 1, m = i;
+      uint64_t best = v.at;
+
+      if (l < ep->heap_n && ep->heap[l].at < best)
+        {
+          m = l;
+          best = ep->heap[l].at;
+        }
+      if (r < ep->heap_n && ep->heap[r].at < best)
+        m = r;
+      if (m == i)
+        break;
+      ep->heap[i] = ep->heap[m];
+      i = m;
+    }
+  ep->heap[i] = v;
+}
+
+/* Drop the records that no longer stand for a deadline.  Each change of a
+   connection's deadline leaves its old record where it is until it reaches
+   the top, and packets move deadlines (the idle timeout, 30 seconds ahead,
+   with every one): a peer that sends small packets fast would grow the heap
+   by a record a packet, without bound short of the deadlines passing.  */
+static void
+heap_compact (gq_endpoint *ep)
+{
+  size_t i, k = 0;
+
+  for (i = 0; i < ep->heap_n; i++)
+    {
+      struct timer t = ep->heap[i];
+      struct entry *e = t.e;
+
+      if (e->dead || t.gen != e->gen || e->deadline != t.at)
+        {
+          if (--e->timers == 0 && e->dead)
+            free (e);
+        }
+      else
+        ep->heap[k++] = t;
+    }
+  ep->heap_n = k;
+  for (i = k / 2; i-- > 0;)
+    heap_down (ep, i);
+}
+
 static void
 heap_push (gq_endpoint *ep, uint64_t at, struct entry *e, unsigned gen)
 {
   size_t i;
 
+  /* At most one record per connection is current: clean out the rest before
+     there are several times as many of them as connections.  What is left
+     is below the limit, so the cost of this is a few operations a push.  */
+  if (ep->heap_n >= 4 * ep->n_conns + 64)
+    heap_compact (ep);
   if (ep->heap_n == ep->heap_cap)
     {
       size_t cap = ep->heap_cap ? ep->heap_cap * 2 : 64;
@@ -601,6 +660,15 @@ gq_endpoint_new (gq_endpoint **out, const gq_endpoint_config *config,
   ep->serving = config->server != NULL;
   if (ep->cfg.max_connections == 0)
     ep->cfg.max_connections = 1024;
+  if (ep->cfg.retry_above == 0)
+    {
+      /* Ask for proof of address once half the table is used, so that a
+         flood from forged addresses cannot fill the rest.  A value above
+         max_connections turns this off.  */
+      ep->cfg.retry_above = ep->cfg.max_connections / 2;
+      if (ep->cfg.retry_above == 0)
+        ep->cfg.retry_above = 1;
+    }
   if (ep->cfg.max_resets_per_second == 0)
     ep->cfg.max_resets_per_second = 100;
   if (ep->cfg.admit.n_versions == 0 && (ep->cfg.conn.n_versions
@@ -622,13 +690,45 @@ gq_endpoint_new (gq_endpoint **out, const gq_endpoint_config *config,
   ep->cid_len = config->conn.cid_len ? config->conn.cid_len : 8;
   if (ep->cid_len > GQ_MAX_CID_LEN)
     ep->cid_len = GQ_MAX_CID_LEN;
-  if (!config->have_reset_key)
-    gq_random (ep->cfg.reset_key, sizeof ep->cfg.reset_key);
-  gq_random (&ep->seed, sizeof ep->seed);
-  if (gq_token_keys_init (&ep->keys) != GQ_OK)
+  /* The ID a Retry makes the client use becomes the connection's first, and
+     the datagrams that follow are routed by IDs of ep->cid_len bytes.  */
+  if (ep->cfg.admit.retry_cid_len == 0)
+    ep->cfg.admit.retry_cid_len = ep->cid_len;
+  else if (ep->cfg.admit.retry_cid_len != ep->cid_len)
     {
       free (ep);
-      return GQ_ERR_CRYPTO;
+      return GQ_ERR_INVAL;
+    }
+  /* Reset and token keys are what a server's answers rest on.  A client
+     sends neither Retry nor NEW_TOKEN, and its reset tokens guard no
+     connection that matters, so it does not ask for the strongest
+     randomness: libgcrypt seeds that from its jitter entropy source on the
+     first request, about ten milliseconds of CPU, which a short lived
+     client would pay every time.  */
+  if (!config->have_reset_key)
+    {
+      if (config->server)
+        gq_random_key (ep->cfg.reset_key, sizeof ep->cfg.reset_key);
+      else
+        gq_random (ep->cfg.reset_key, sizeof ep->cfg.reset_key);
+    }
+  gq_random (&ep->seed, sizeof ep->seed);
+  if (config->server)
+    {
+      if (gq_token_keys_init (&ep->keys) != GQ_OK)
+        {
+          free (ep);
+          return GQ_ERR_CRYPTO;
+        }
+    }
+  else
+    {
+      memset (&ep->keys, 0, sizeof ep->keys);
+      if (gq_random (ep->keys.key[0], GQ_TOKEN_KEY_LEN) != GQ_OK)
+        {
+          free (ep);
+          return GQ_ERR_CRYPTO;
+        }
     }
   if (config->server)
     {
@@ -843,7 +943,8 @@ ep_ql_reply_sent (gq_endpoint *ep, const uint8_t *d, size_t len)
       else
         h.type = "stateless_reset";
       qlog_header (&w, &h, 0);
-      if (!strcmp (h.type, "stateless_reset") && len >= GQ_RESET_TOKEN_LEN)
+      if (!strcmp (h.type, "stateless_reset") && len >= GQ_RESET_TOKEN_LEN
+          && ep->cfg.conn.qlog_raw > 0)
         qkv_hex (&w, "stateless_reset_token", d + len - GQ_RESET_TOKEN_LEN,
                  GQ_RESET_TOKEN_LEN);
       if (nvn)
@@ -1055,6 +1156,22 @@ admit (gq_endpoint *ep, uint64_t now, const gq_path *from, int ecn,
   if (ep->ev.connection)
     ep->ev.connection (ep->ev.user, c);
   conn_recv (c, now, from, ecn, data, len);
+  {
+    /* Nothing authenticated the sender of this datagram, and the packet in
+       it may not even decrypt (anyone can send a 1200-byte "Initial", from
+       any address).  A connection that has not accepted a single packet is
+       not worth keeping, or those would fill the table for as long as the
+       idle timeout and lock real clients out.  The client's own next
+       Initial starts it afresh.  */
+    gq_conn_stats st;
+
+    gq_conn_get_stats (c, &st);
+    if (st.packets_received == 0)
+      {
+        reap (ep, e);
+        return GQ_OK;
+      }
+  }
   if (gq_long_header_parse (data, len, &h) == GQ_OK)
     early_release (ep, now, e, h.dcid.data, h.dcid.len);
   mark_woken (ep, e);
@@ -1134,9 +1251,10 @@ endpoint_recv (gq_endpoint *ep, uint64_t now_us, const gq_path *from, int ecn,
                                                           - GQ_RESET_TOKEN_LEN,
                                          GQ_RESET_TOKEN_LEN);
 
-              if (t)
+              if (t && gq_conn_stateless_reset (t->e->c, now_us,
+                                                data + len
+                                                - GQ_RESET_TOKEN_LEN))
                 {
-                  gq_conn_stateless_reset (t->e->c, now_us);
                   mark_woken (ep, t->e);
                   reschedule (ep, t->e);
                   return GQ_OK;

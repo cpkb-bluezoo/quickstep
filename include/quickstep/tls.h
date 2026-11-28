@@ -187,11 +187,20 @@ typedef struct gq_tls_session
   uint64_t received_ms;
   uint8_t alpn[255];
   size_t alpn_len;
+  uint8_t server_name[255];	/* Verified name when stored; resume only
+				   when server_name matches.  */
+  size_t server_name_len;
 } gq_tls_session;
 
 /* Copy TICKET (as delivered by the ticket callback) into S.  Returns
    GQ_ERR_BUFSIZE if the server's ticket is larger than GQ_TICKET_MAX.  */
 int gq_tls_session_store (gq_tls_session *s, const gq_tls_ticket *ticket);
+/* Record the name the client verified for this session (call after store).
+   A session is offered only when this name equals the server_name of the
+   configuration that resumes it, so a client that sets a server_name and
+   does not call this never resumes.  NULL or "" records that no name was
+   given.  */
+int gq_tls_session_bind_server_name (gq_tls_session *s, const char *name);
 void gq_tls_session_wipe (gq_tls_session *s);
 
 /* Flat encoding for saving a session to disk or a database; the result
@@ -241,9 +250,15 @@ typedef struct gq_tls_hooks
 
 typedef struct gq_tls_config
 {
-  /* Server name for SNI and host name verification.  NULL: no SNI, and no
-     name check (the caller must then authenticate the peer otherwise).  */
+  /* Server name for SNI and host name verification.  Required with a trust
+     store (see no_name_check).  */
   const char *server_name;
+  /* Say, in so many words, that no host name is checked: the chain is only
+     required to lead to a trust anchor, so a certificate for any name from
+     any trusted CA is accepted.  Needed to use a trust store without
+     server_name (for example connecting to an IP literal, which is no SNI),
+     unless the application authenticates the peer in verify_peer.  */
+  int no_name_check;
   /* ALPN protocols in preference order.  Required for QUIC.  */
   const gq_slice *alpn;
   size_t n_alpn;
@@ -446,6 +461,10 @@ void gq_tls_server_set_ticket_keys (gq_tls *tls, gq_ticket_keys *keys);
    records that follow (see gq_record_set_skip_budget).  */
 int gq_tls_early_data_offered (const gq_tls *tls);
 
+/* Server: how many ciphertext bytes of declined 0-RTT may still arrive
+   (the ticket limit plus record overhead).  */
+size_t gq_tls_early_skip_bytes (const gq_tls *tls);
+
 /* Either role: nonzero if 0-RTT data was accepted.  */
 int gq_tls_early_data_accepted (const gq_tls *tls);
 
@@ -475,6 +494,14 @@ int gq_tls_alert (const gq_tls *tls);
    section 4.6.3).  If REQUEST_PEER is nonzero the peer is asked to update
    its keys too.  The new write secret is delivered through the sink.  */
 int gq_tls_key_update (gq_tls *tls, int request_peer);
+
+/* Tell the engine that application data was received from the peer or sent
+   to it.  The engine takes at most 16 KeyUpdates of the peer's with no such
+   data between them, so that a peer cannot keep it deriving keys for
+   nothing; the next one fails the connection with unexpected_message.  The
+   connection layers (tlsconn.h, dtls.h) do this themselves: only an
+   application that drives the engine with its own record layer calls it.  */
+void gq_tls_application_data (gq_tls *tls);
 
 /* Keying material exporter (RFC 8446 section 7.5, RFC 5705).  Valid once
    the handshake is complete.  */

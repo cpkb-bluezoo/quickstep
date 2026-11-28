@@ -75,6 +75,20 @@ typedef struct gq_tlsconn_events
   void (*closed) (void *user, int error, int alert);
   /* Rekey our sending keys after this many records (0: 2^22).  */
   uint64_t rekey_records;
+  /* Client: certificate validation.  Optional.  If set it is called in
+     place of the check against gq_tls_config.trust (which may then be
+     NULL), with the server's chain (leaf first, N certificates) and the
+     name the connection was configured with, NULL when no SNI was given.
+     Return 0 to accept the chain; nonzero refuses it and fails the
+     handshake with bad_certificate and GQ_ERR_CERT.  gq_tlsauto applies it
+     to whichever protocol version the server selects.  It runs during the
+     handshake and must not call back into the connection.  The chain is
+     valid only for the duration of the call.  Accepting everything defeats
+     the authentication of the server: use it for pinning, debugging and
+     tests.  Not used by servers (the client certificate check is not
+     replaceable here).  */
+  int (*verify_peer) (void *user, const gq_slice *chain, size_t n,
+                      const char *server_name);
 } gq_tlsconn_events;
 
 typedef struct gq_tlsconn gq_tlsconn;
@@ -115,6 +129,17 @@ int gq_tlsconn_key_update (gq_tlsconn *c, int request_peer);
 /* Send close_notify.  The connection can still receive until the peer's
    close_notify arrives.  */
 int gq_tlsconn_close (gq_tlsconn *c);
+
+/* The transport reached end of file: the peer will send nothing more.  If
+   its close_notify came the connection is closed already and this returns
+   GQ_OK.  Otherwise the data may have been cut short by whoever sits on the
+   path (a FIN or a reset can be forged, and nothing in the TLS stream says
+   it was meant), which RFC 8446 section 6.1 says must not be taken for the
+   end: the connection is closed with GQ_ERR_PROTOCOL, reported through the
+   closed event, and that is returned.  An application that sees end of file
+   on its socket must call this before treating what it has read as
+   complete.  */
+int gq_tlsconn_eof (gq_tlsconn *c);
 
 int gq_tlsconn_is_connected (const gq_tlsconn *c);
 int gq_tlsconn_is_closed (const gq_tlsconn *c);

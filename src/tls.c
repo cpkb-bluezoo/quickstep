@@ -283,6 +283,12 @@ gq_tls_client_new (gq_tls **out, const gq_tls_config *cfg,
   /* Refuse to run unauthenticated by accident.  */
   if (cfg->trust == NULL && sink->verify_peer == NULL)
     return GQ_ERR_INVAL;
+  /* The built-in check validates the chain for the name given and for no
+     name at all if there is none, which any certificate of any trusted CA
+     passes.  Do not let a forgotten server_name do that.  */
+  if (sink->verify_peer == NULL && cfg->server_name == NULL
+      && !cfg->no_name_check)
+    return GQ_ERR_INVAL;
   if (cfg->server_name && strlen (cfg->server_name) > 255)
     return GQ_ERR_INVAL;
   if ((cfg->quic || cfg->transport_params)
@@ -342,6 +348,7 @@ gq_tls_free (gq_tls *t)
     return;
   gq_transcript_free (t->t256);
   gq_transcript_free (t->t384);
+  gq_transcript_free (t->tr);	/* The one in use, once the hash is chosen.  */
   gq_pubkey_free (t->peer_key);
   if (t->msg)
     {
@@ -703,7 +710,10 @@ gq_tls_start (gq_tls *t)
           want = t->groups[i];
       if (want)
         {
-          TRY (gen_kx (t, want, &t->kx[1]));
+          /* The plain share may be the hybrid's own classical key; if not,
+             it is a key of its own.  */
+          if (gq_kx_classical_of (&t->kx[0], want, &t->kx[1]) != GQ_OK)
+            TRY (gen_kx (t, want, &t->kx[1]));
           t->n_kx = 2;
         }
     }
@@ -713,6 +723,7 @@ gq_tls_start (gq_tls *t)
       enum gq_aead a;
       enum gq_hash h;
       uint64_t now = gqi_now_ms (t);
+      size_t want_len = t->cfg.server_name ? strlen (t->cfg.server_name) : 0;
 
       /* Offer only a usable, unexpired session for a suite we offer.  */
       if (r->ticket_len > 0 && r->ticket_len <= GQ_TICKET_MAX
@@ -720,7 +731,10 @@ gq_tls_start (gq_tls *t)
           && r->psk_len == gq_hash_size (h)
           && gqi_in_list (t->suites, t->n_suites, r->cipher_suite)
           && now >= r->received_ms
-          && now - r->received_ms <= (uint64_t) r->lifetime * 1000)
+          && now - r->received_ms <= (uint64_t) r->lifetime * 1000
+          && want_len <= 255 && r->server_name_len == want_len
+          && (want_len == 0
+              || memcmp (r->server_name, t->cfg.server_name, want_len) == 0))
         t->offered = r;
     }
   /* Early data: only if asked for, the session allows it, and we will
@@ -776,6 +790,9 @@ on_hrr (gq_tls *t, gq_slice msg, const gq_server_hello *sh)
 
   if (t->hrr_seen)
     return gqi_fail (t, GQ_ALERT_UNEXPECTED_MESSAGE, GQ_ERR_PROTOCOL);
+  /* RFC 8446 section 4.1.3: it is a ServerHello, and says what one does.  */
+  if (sh->legacy_version != (t->dtls ? 0xfefd : 0x0303))
+    return gqi_fail (t, GQ_ALERT_ILLEGAL_PARAMETER, GQ_ERR_PROTOCOL);
   t->hrr_seen = 1;
   t->hrr_suite = sh->cipher_suite;
   if (!gqi_in_list (t->suites, t->n_suites, sh->cipher_suite)
@@ -1046,6 +1063,18 @@ on_encrypted_extensions (gq_tls *t, gq_slice msg, gq_slice body)
       default:
         return gqi_fail (t, GQ_ALERT_UNSUPPORTED_EXTENSION, GQ_ERR_PROTOCOL);
       }
+  /* RFC 8446 section 4.2.10: accepting early data means the connection
+     keeps the cipher suite and the ALPN protocol of the ticket.  What went
+     early was written for them; refuse a server that says otherwise.  */
+  if (t->early_accepted)
+    {
+      const gq_tls_session *o = t->offered;
+
+      if (o == NULL || t->suite != o->cipher_suite
+          || t->info.alpn_len != o->alpn_len
+          || memcmp (t->info.alpn, o->alpn, o->alpn_len) != 0)
+        return gqi_fail (t, GQ_ALERT_ILLEGAL_PARAMETER, GQ_ERR_PROTOCOL);
+    }
   if (t->quic)
     {
       if (!have_tp)
@@ -1432,6 +1461,10 @@ rekey_write (gq_tls *t)
                           write_secret (t));
 }
 
+/* How many KeyUpdates of the peer's are taken with no application data
+   between them.  */
+#define MAX_IDLE_KEY_UPDATES 16
+
 int
 gqi_on_key_update (gq_tls *t, gq_slice body)
 {
@@ -1441,6 +1474,8 @@ gqi_on_key_update (gq_tls *t, gq_slice body)
 
   if (t->quic)		/* RFC 9001 section 6: QUIC has its own.  */
     return gqi_fail (t, GQ_ALERT_UNEXPECTED_MESSAGE, GQ_ERR_PROTOCOL);
+  if (++t->peer_key_updates > MAX_IDLE_KEY_UPDATES)
+    return gqi_fail (t, GQ_ALERT_UNEXPECTED_MESSAGE, GQ_ERR_PROTOCOL);
   r = gq_key_update_parse (body, &request);
   if (r != GQ_OK)
     return gqi_fail_parse (t, r);
@@ -1449,6 +1484,7 @@ gqi_on_key_update (gq_tls *t, gq_slice body)
     return gqi_fail (t, GQ_ALERT_INTERNAL_ERROR, GQ_ERR_CRYPTO);
   memcpy (read_secret (t), next, t->hlen);
   gq_wipe (next, sizeof next);
+  t->read_rekeyed = 1;
   TRY (gqi_emit_secret (t, GQ_LEVEL_APPLICATION, GQ_DIR_READ,
                         read_secret (t)));
   if (request && !t->ku_busy)
@@ -1475,6 +1511,13 @@ gq_tls_key_update (gq_tls *t, int request_peer)
   gq_build_key_update (&w, request_peer);
   TRY (gqi_emit (t, GQ_LEVEL_APPLICATION, msg, w.len));
   return rekey_write (t);
+}
+
+void
+gq_tls_application_data (gq_tls *t)
+{
+  if (t != NULL)
+    t->peer_key_updates = 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1544,6 +1587,23 @@ dispatch_any (gq_tls *t, enum gq_level level, gq_slice msg)
   return dispatch (t, level, msg);
 }
 
+/* Handle one message.  LEFT is how many bytes of the same input follow it.
+   RFC 8446 section 5.1: a message that changes the keys must end its record,
+   since what comes after was protected under the keys it retires.  Without
+   this a record of KeyUpdates (3,000 fit in one) is taken whole, each one
+   rekeying both directions and asking for the same back.  */
+static int
+dispatch_checked (gq_tls *t, enum gq_level level, gq_slice msg, size_t left)
+{
+  int r;
+
+  t->read_rekeyed = 0;
+  r = dispatch_any (t, level, msg);
+  if (r == GQ_OK && t->read_rekeyed && left > 0)
+    return gqi_fail (t, GQ_ALERT_UNEXPECTED_MESSAGE, GQ_ERR_PROTOCOL);
+  return r;
+}
+
 static size_t
 body_len (const uint8_t *p)
 {
@@ -1575,7 +1635,7 @@ gq_tls_feed (gq_tls *t, enum gq_level level, const uint8_t **buf, size_t *len)
               m.len = 4 + n;
               *buf += 4 + n;
               *len -= 4 + n;
-              r = dispatch_any (t, level, m);
+              r = dispatch_checked (t, level, m, *len);
               if (r != GQ_OK)
                 return r;
               continue;
@@ -1617,7 +1677,7 @@ gq_tls_feed (gq_tls *t, enum gq_level level, const uint8_t **buf, size_t *len)
               gq_slice m = { t->msg, t->msg_len };
 
               t->msg_len = 0;
-              r = dispatch_any (t, level, m);
+              r = dispatch_checked (t, level, m, *len);
               if (r != GQ_OK)
                 return r;
             }
@@ -1694,6 +1754,26 @@ gq_tls_session_store (gq_tls_session *s, const gq_tls_ticket *t)
   return GQ_OK;
 }
 
+int
+gq_tls_session_bind_server_name (gq_tls_session *s, const char *name)
+{
+  size_t n;
+
+  if (s == NULL)
+    return GQ_ERR_INVAL;
+  if (name == NULL || name[0] == '\0')
+    {
+      s->server_name_len = 0;
+      return GQ_OK;
+    }
+  n = strlen (name);
+  if (n > sizeof s->server_name)
+    return GQ_ERR_INVAL;
+  memcpy (s->server_name, name, n);
+  s->server_name_len = n;
+  return GQ_OK;
+}
+
 void
 gq_tls_session_wipe (gq_tls_session *s)
 {
@@ -1711,11 +1791,13 @@ gq_tls_session_serialize (const gq_tls_session *s, uint8_t *out, size_t cap,
   if (s == NULL || out == NULL || out_len == NULL || s->ticket_len == 0
       || s->ticket_len > GQ_TICKET_MAX || s->psk_len > GQ_MAX_HASH_LEN)
     return GQ_ERR_INVAL;
-  need = 4 + 2 + 1 + 1 + s->psk_len + 4 + 4 + 4 + 8 + 1 + s->alpn_len + 2
-    + s->ticket_len;
+  if (s->server_name_len > sizeof s->server_name)
+    return GQ_ERR_INVAL;
+  need = 4 + 2 + 1 + 1 + s->psk_len + 4 + 4 + 4 + 8 + 1 + s->alpn_len + 1
+    + s->server_name_len + 2 + s->ticket_len;
   if (cap < need)
     return GQ_ERR_BUFSIZE;
-  memcpy (p, "GQS2", 4);
+  memcpy (p, "GQS3", 4);
   p += 4;
   *p++ = (uint8_t) (s->cipher_suite >> 8);
   *p++ = (uint8_t) s->cipher_suite;
@@ -1735,6 +1817,9 @@ gq_tls_session_serialize (const gq_tls_session *s, uint8_t *out, size_t cap,
   *p++ = (uint8_t) s->alpn_len;
   memcpy (p, s->alpn, s->alpn_len);
   p += s->alpn_len;
+  *p++ = (uint8_t) s->server_name_len;
+  memcpy (p, s->server_name, s->server_name_len);
+  p += s->server_name_len;
   *p++ = (uint8_t) (s->ticket_len >> 8);
   *p++ = (uint8_t) s->ticket_len;
   memcpy (p, s->ticket, s->ticket_len);
@@ -1752,7 +1837,12 @@ gq_tls_session_deserialize (gq_tls_session *s, const uint8_t *d, size_t len)
   size_t i, tl;
   uint32_t v;
 
-  if (s == NULL || d == NULL || len < 4 + 4 || memcmp (d, "GQS2", 4) != 0)
+  int named;
+
+  if (s == NULL || d == NULL || len < 4 + 4)
+    return GQ_ERR_ENCODING;
+  named = memcmp (d, "GQS3", 4) == 0;
+  if (!named && memcmp (d, "GQS2", 4) != 0)
     return GQ_ERR_ENCODING;
   memset (s, 0, sizeof *s);
   p += 4;
@@ -1779,6 +1869,15 @@ gq_tls_session_deserialize (gq_tls_session *s, const uint8_t *d, size_t len)
     return GQ_ERR_ENCODING;
   memcpy (s->alpn, p, s->alpn_len);
   p += s->alpn_len;
+  if (named)
+    {
+      s->server_name_len = *p++;
+      if (s->server_name_len > sizeof s->server_name
+          || (size_t) (end - p) < s->server_name_len + 2)
+        return GQ_ERR_ENCODING;
+      memcpy (s->server_name, p, s->server_name_len);
+      p += s->server_name_len;
+    }
   tl = ((size_t) p[0] << 8) | p[1];
   p += 2;
   if (tl == 0 || tl > GQ_TICKET_MAX || (size_t) (end - p) != tl)

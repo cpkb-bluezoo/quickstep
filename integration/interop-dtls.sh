@@ -137,6 +137,9 @@ start ()
   while [ $attempt -lt 5 ]; do
     port=$(free_port)
     cmd=$1; shift
+    # The background child truncates its log only once it is scheduled, so
+    # empty it here: the wait below must not see the last server's line.
+    : >server.log
     "$cmd" server "$port" "$@" >server.log 2>&1 &
     SERVER_PID=$!
     n=0

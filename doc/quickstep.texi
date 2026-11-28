@@ -95,7 +95,7 @@ quickstep is written in ISO C99 and is built with @option{-std=c99}
 system is expected to keep it that way.
 
 Please report bugs, including documentation bugs, to
-@email{bug-quickstep@@gnu.org}.
+@email{dog@@gnu.org}.
 
 @node Design
 @chapter Design
@@ -142,6 +142,42 @@ because TLS needs extract and expand separately), HKDF-Expand-Label
 (RFC 8446 section 7.1) and the QUIC key schedule (RFC 9001 section 5).
 Each is checked against the vectors in its RFC (@file{tests/test-crypto.c}).
 No primitive is implemented in this tree.
+
+@cindex SHA-512
+@cindex AES-CMAC
+Two further primitives are available to callers and are not used by any
+protocol the library speaks.  @code{gq_sha512} computes SHA-512 in one call
+(RFC 6234), and @code{gq_cmac_aes128} computes the 16-byte AES-128-CMAC tag
+of a message under a 16-byte key (NIST SP 800-38B, RFC 4493); the caller
+compares a received tag with @code{gq_ct_equal}.  An application, such as an
+SMB 3.1.1 client hashing its negotiate exchange or checking a signed
+session-setup response, can therefore do without @file{<gcrypt.h>}.  SHA-512
+is not a @code{gq_hash} value, since no suite the library negotiates uses it
+and the transcript and key schedule take that enumeration as SHA-256 and
+SHA-384 only.  There is no AES-256-CMAC, and no CCM.  Each is checked against
+the vectors in its RFC (@file{tests/test-crypto.c}).
+
+@cindex cipher contexts
+libgcrypt opens a context for every cipher, hash and MAC operation, which
+for a single operation is right and for every packet is not: an allocation,
+a key schedule, and with libgcrypt's own random number generator an entropy
+poll in each open.  Measured, protecting a QUIC packet took 17 microseconds
+that way, and a small DTLS 1.3 record 15, ten to fifty times the encryption.
+So the structures that hold keys for many packets keep a context open for
+them: @code{gq_packet_keys} for the 1-RTT keys of a QUIC connection, the
+directions of @code{gq_record} and @code{gq_record12}, the epochs of DTLS 1.3
+and 1.2.  The contexts are made when the keys are, counted rather than
+copied (a key update shares the header protection context, whose key does
+not change), and used only for the key bytes they were made for, so keys
+that are changed behind their context's back, or that have none, are
+protected by a context made for the call instead: slower, never wrong.
+Keys that protect a handful of packets (Initial, Handshake, 0-RTT) have
+none.  HMAC, which the key schedule does dozens of times in a handshake and
+which has no key to keep a context for, is done with libgcrypt's one-call
+interface (@code{gcry_md_hash_buffers} with @code{GCRY_MD_FLAG_HMAC}, the
+key first), which opens its context without the poll that the MAC interface
+makes.  Which random number generator libgcrypt uses is left to the
+application; none of this depends on it.
 
 Findings from probing libgcrypt 1.12.4:
 
@@ -217,7 +253,41 @@ RFC 9525 name matching) can replace it without touching the engines.
 
 The validation policy is fixed.  SHA-1 and MD5 signature chains fail,
 RSA keys under 2048 bits fail, dates are always checked, and the leaf must
-be usable for the stated purpose (TLS server or client authentication).
+be usable for the stated purpose (TLS server or client authentication); if
+it has a keyUsage extension, that must include digitalSignature.
+
+@cindex host name check
+The host name checked is @code{gq_tls_config.server_name}, which is also the
+SNI.  A client that uses the trust store must set it: with no name the
+chain would validate for any name, so a certificate that any trusted CA
+issued for another site would be accepted, and a forgotten field must not
+turn the check off.  The constructors refuse such a configuration
+(@code{GQ_ERR_INVAL}) unless @code{no_name_check} is set, which says in so
+many words that only the chain is checked (for example when connecting to an
+IP literal, which is no SNI), or a @code{verify_peer} callback authenticates
+the peer.  The name matching is GnuTLS's, which also accepts the subject
+common name of a certificate with no DNS subject alternative name.
+
+@cindex verify_peer
+@cindex pinning
+An application that needs another rule, such as pinning a certificate or
+a fingerprint, accepting a self-signed certificate while debugging, or
+turning the check off in a test, replaces the check with a
+@code{verify_peer} callback.  It is a member of @code{gq_tls_sink}, of
+@code{gq_dtls_events}, and of @code{gq_tlsconn_events} (which
+@code{gq_tlsconn_client_new}, @code{gq_tls12conn_client_new} and
+@code{gq_tlsauto_client_new} take, and which @code{gq_tlsauto} applies to
+TLS 1.2 and TLS 1.3 alike) and of @code{gq_conn_events} for a QUIC client
+(also through @code{gq_endpoint_connect}).  When it is set it is called in
+place of @code{gq_trust_verify_chain} with the chain (leaf first), its
+length and the server name (@code{NULL} if no SNI was given), and
+@code{gq_tls_config.trust} may then be @code{NULL}.  It returns 0 to
+accept; anything else fails the handshake with @code{bad_certificate} and
+@code{GQ_ERR_CERT}.  It runs during the handshake and must not call back
+into the connection.  Accepting every chain defeats the authentication of
+the server, so that is for debugging and tests only.  The check of a
+client's certificate by a server is not replaceable through the connection
+events.
 
 @node Key exchange and signatures
 @section Key exchange and signatures
@@ -377,6 +447,7 @@ that everything excluded here is rejected.
 * Signatures and certificates::
 * Server behaviour::
 * Other rules::
+* Application responsibilities::
 @end menu
 
 @node Versions
@@ -582,9 +653,10 @@ same mask construction as QUIC header protection.  The nonce uses the
 Records carry a 16-bit sequence number and an explicit length; records
 with a connection ID are not ours (connection IDs are not implemented).
 A record that fails authentication or is replayed is dropped silently,
-never answered, and a plaintext alert is honoured only while nothing has
-been protected yet, so nothing that can be forged from outside kills an
-association.
+never answered.  Plaintext alerts and ACKs are ignored, and so is a
+plaintext handshake message once protected records can be read, so that
+what can be forged from outside has little to work with.  A refusal sent in
+the clear is therefore learned from the retransmission timer.
 
 @item
 Handshake messages are fragmented to the datagram size and reassembled,
@@ -614,7 +686,8 @@ reply is always smaller than the request.  The client therefore sends a
 small first ClientHello (one classical key share, or none when only
 post-quantum groups are configured) and puts the cookie first in the second;
 the server's retry then asks for its preferred group, so post-quantum
-groups are still used.  A hello with no key share at all is shorter than
+groups are still used.  A cookie expires two minutes after it was issued
+(@ref{Application responsibilities}).  A hello with no key share at all is shorter than
 the retry that would answer it, which the listener never sends, so a
 client behind the listener lists a plain-curve group as well as the
 post-quantum ones.
@@ -666,12 +739,14 @@ its timer until the engine answers the peer, even after part of the
 peer's reply has arrived, because the rest of that reply can still be
 lost.  The handshake's final flight has no reply, so it is kept without
 a timer and only answers repetitions.  A ChangeCipherSpec that overtakes
-the message before it waits until the engine can take it.
+the message before it waits until the engine can take it.  Alerts in the
+clear are ignored.
 
 @item
 Address validation is the HelloVerifyRequest.  @code{gq_dtls12_listen}
 answers a first ClientHello with a cookie that is an HMAC over the
-address and the parts of the hello that must not change, so nothing is
+address and the parts of the hello that must not change, with the time it
+was issued (it expires after two minutes), so nothing is
 remembered, and the reply reuses the ClientHello's record number as the
 RFC requires.  The client answers a HelloVerifyRequest itself and the
 transcript excludes the first hello and the request.
@@ -835,13 +910,108 @@ AEAD usage limits (RFC 8446 section 5.5, RFC 9001 section 6.6) trigger
 rekeying or close.
 
 @item
+A TLS 1.3 or DTLS 1.3 peer may update its keys any number of times while
+application data passes either way, but at most 16 times with none: a
+KeyUpdate costs the receiver key derivations, and may ask for one in
+return.  The next closes the connection with @code{unexpected_message}.
+An application that drives @file{tls.h} with its own record layer says
+that data has passed with @code{gq_tls_application_data}.
+
+@item
 OCSP stapling is not part of the handshake engines.  Revocation is a
 policy question for the embedding application, which receives the peer's
 chain.
 
 @item
-Key material is wiped after use.  The library never logs secrets.
+Key material is wiped after use.  Secrets are not logged: the stateless
+reset tokens that qlog could show appear only when @code{qlog_raw} is
+nonzero.
 @end itemize
+
+@node Application responsibilities
+@section Application responsibilities
+@cindex application responsibilities
+@cindex hardening
+
+The library does no I/O and keeps no clock or key store of its own, so some
+of what makes a deployment safe is the application's.
+
+@heading Starting up
+Call @code{gq_crypto_init}, or initialise libgcrypt yourself, before any
+thread is created.  libgcrypt's own initialisation cannot be run by two
+threads at once, and the constructors of the library call
+@code{gq_crypto_init} on first use.  When the library does the
+initialising it asks for a 32 KiB pool of secure memory and turns off
+libgcrypt's warning about insecure memory (the library never writes to
+stderr); initialise libgcrypt first to configure its secure memory or keep
+the warning.  One connection is used by one thread
+at a time.
+
+@heading Authenticating the server
+Set @code{server_name} on every client that uses a trust store.  It is the
+name the certificate is checked for, as well as the SNI.  A client that has
+no name to check (an IP literal, which is no SNI) says so with
+@code{no_name_check}, or authenticates the peer itself in
+@code{verify_peer}.  Name matching is GnuTLS's: it also accepts the subject
+common name of a certificate that has no DNS subject alternative name, and
+lets an IP literal match a DNS name.  Validity is checked against the
+system clock, not the library's clock hooks.  Revocation is never checked.
+
+@heading End of file
+When a read on a TLS byte stream returns 0, call @code{gq_tlsconn_eof} (or
+the @code{gq_tls12conn} and @code{gq_tlsauto} ones).  A FIN, or a reset,
+can be forged: without the peer's close_notify, what has been read may be
+cut short, and it is not to be taken for complete.  The call closes the
+connection with @code{GQ_ERR_PROTOCOL} in that case and says so through the
+closed event.
+
+@heading Keys that rotate
+Tokens (Retry and NEW_TOKEN), session tickets, DTLS cookies and the stateless
+reset key are all derived from keys the application owns.  Rotate them.
+Tokens and tickets are sealed under a random 96 bit nonce, which is safe for
+no more than about 2^32 of them per key, so rotate far sooner than that.  A
+DTLS cookie expires two minutes after it was issued, or earlier once two
+rotations have passed, and until then one that was captured can be
+replayed: rotate every minute or so, and route a datagram from an address
+that already has an association to it, not to the listener.  The time is the
+system clock's, not that of the library's clock hooks, so servers that share
+cookie secrets must have clocks within a minute of each other.  Servers behind one address that share a reset key can be made to
+reset each other's connections (RFC 9000 section 21.11) unless the
+connection IDs say which server they belong to, as the load balancer
+encoding of @file{quiclb.h} does.
+
+@heading Resuming a session
+Store a ticket with @code{gq_tls_session_store}, then record the name that
+was verified with @code{gq_tls_session_bind_server_name}.  The session is
+offered only to a connection whose @code{server_name} is that name, so a
+client that leaves out the second call and sets a name never resumes.  The
+stored form holds secrets.
+
+@heading Early data
+0-RTT data can be replayed.  A single process uses
+@code{gq_replay_cache_check}; several servers behind one address need a
+store they share, supplied as the @code{replay_check} callback.  See
+@ref{Early data}.
+
+@heading What an unauthenticated peer can cost
+A server that is willing to answer anyone can be made to spend memory and
+bandwidth for a sender who has proved nothing.  The bounds are
+@code{max_connections} and @code{retry_above} (by default half of it, past
+which a client must prove its address with a Retry), @code{datagram_queue},
+@code{send_buffer}, @code{max_buffered_packets} and, for the handshake
+engines, @code{max_message_len}.  A DTLS server puts @code{gq_dtls_listen}
+in front of its associations.  A connection that has not accepted a packet
+from its first datagram is freed at once, and a server looks at no more than
+8 PSK identities of a ClientHello.
+
+@heading Logs
+qlog events can carry the data of frames and the stateless reset tokens, both
+set by @code{qlog_raw}.  Leave it at 0 for logs that are shipped or pasted
+into bug reports.
+
+@heading Reporting a problem
+Report security problems, privately if you like, to
+@email{dog@@gnu.org}.
 
 @node Early data
 @chapter Early data (0-RTT)
@@ -1177,9 +1347,11 @@ awk '$2 == "quic:packet_lost"' abcd1234_server.qlog.txt
 @heading Detail
 @code{qlog_importance} chooses by the draft's levels (Core, Base, Extra; 0,
 the default, is all of them), and @code{qlog_raw} how many bytes of the data
-of CRYPTO, STREAM, DATAGRAM and NEW_TOKEN frames to include as hex; the
-default, none, logs lengths only, since the data can be secret or personal.
-Keys are never logged: @code{key_updated} names the key and its phase.  A
+of CRYPTO, STREAM, DATAGRAM and NEW_TOKEN frames to include as hex, and
+whether stateless reset tokens are shown; the default, none, logs lengths
+only, since the data can be secret or personal.
+Keys are never logged: @code{key_updated} names the key and its phase.  Stateless
+reset tokens, which are secrets too, are logged only with @code{qlog_raw}.  A
 connection that logs holds about 48 KiB of buffers for it.
 
 @heading Many connections
@@ -1267,8 +1439,12 @@ own server id.
 @heading Admission
 A long header datagram for an unknown ID goes through
 @code{gq_quic_admit} (@ref{Address validation}): Version Negotiation,
-Retry (always, or once @code{retry_above} connections exist) or a new
-connection, subject to @code{max_connections}.
+Retry (always, or once @code{retry_above} connections exist, by default
+half of @code{max_connections}) or a new connection, subject to
+@code{max_connections}.  Nothing authenticates the sender of a first
+Initial, and its keys are public, so a connection that has not accepted a
+single packet after its first datagram is freed again at once; the
+client's next Initial starts it afresh.
 
 @heading Stateless reset
 A short header datagram for an unknown ID is first checked against the
@@ -1402,7 +1578,8 @@ A path is validated by a PATH_CHALLENGE and the matching PATH_RESPONSE
 (section 8.2): up to three challenges with fresh data over a timeout of at
 least three probe timeouts, in datagrams padded to 1200 bytes when the
 amplification limit allows.  The peer's challenges are answered on the
-path they arrived on.
+path they arrived on.  A response to ours is accepted on whichever path it
+arrives, and validates the one the challenge was sent on (section 8.2.3).
 
 @heading Peer migration
 A packet that carries a non-probing frame, has the highest packet number

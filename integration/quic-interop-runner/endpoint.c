@@ -1210,9 +1210,12 @@ ev_ticket (void *u, const gq_tls_ticket *t, uint32_t version)
      server's transport parameters and the QUIC version.  */
   if (sv->have || cs->c == NULL)
     return;
-  if (gq_tls_session_store (&sv->sess, t) != GQ_OK
-      || gq_conn_get_peer_params (cs->c, sv->params, sizeof sv->params,
-                                  &sv->params_len) != GQ_OK)
+  if (gq_tls_session_store (&sv->sess, t) != GQ_OK)
+    return;
+  if (cs->count > 0 && cs->r->urls[cs->first].host[0] != '\0')
+    gq_tls_session_bind_server_name (&sv->sess, cs->r->urls[cs->first].host);
+  if (gq_conn_get_peer_params (cs->c, sv->params, sizeof sv->params,
+                               &sv->params_len) != GQ_OK)
     return;
   sv->version = version;
   sv->have = 1;
@@ -1451,7 +1454,10 @@ run_server (struct run *r, const char *cert, const char *key)
   /* Only the retry case may send a Retry: handshake fails if one arrives.  */
   ec.admit.require_retry = r->tc == TC_RETRY;
   ec.tickets = 1;
-  ec.early_data = r->tc == TC_ZERORTT;
+  /* A ticket is worth caching to some clients (xquic's) only if it allows
+     early data, so resumption issues such tickets too; a client then asks for
+     0-RTT only in the zerortt case.  */
+  ec.early_data = r->tc == TC_ZERORTT || r->tc == TC_RESUMPTION;
   /* A client that opens in v1 and offers v2 is moved to v2 only in the v2
      case; every other case checks for v1 throughout.  */
   if (r->tc == TC_V2)
@@ -1723,6 +1729,7 @@ client_session (struct run *r, const gq_trust *trust, size_t first,
     }
   if (resume && r->saved.have)
     {
+      gq_tls_session_bind_server_name (&r->saved.sess, u->host);
       tc.resume = &r->saved.sess;
       /* A ticket is good only in the version it came from.  */
       cc.version = cc.versions[0] = r->saved.version;

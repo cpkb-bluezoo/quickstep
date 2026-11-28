@@ -581,6 +581,9 @@ server_scenario ()
   started=0
   while [ $attempt -lt 5 ] && [ $started = 0 ]; do
     port=$(free_port)
+    # The background child truncates its log only once it is scheduled, so
+    # empty it here: the wait below must not see the last server's line.
+    : >srv.out
     # shellcheck disable=SC2086
     "$SERVER" "$port" --max-bytes 6 --timeout 15 $sargs >srv.out 2>srv.err &
     SERVER_PID=$!
@@ -794,6 +797,7 @@ start_ours ()
   attempt=0
   while [ $attempt -lt 5 ]; do
     port=$(free_port)
+    : >srv.out   # see server_scenario
     "$SERVER" "$port" --timeout 20 "$@" >srv.out 2>srv.err &
     SERVER_PID=$!
     n=0
@@ -898,6 +902,7 @@ if "$OPENSSL" s_client -help >/dev/null 2>&1; then
   attempt=0
   while [ $attempt -lt 5 ]; do
     port=$(free_port)
+    : >srv.out   # see server_scenario
     "$SERVER" "$port" --cert ec.pem --key ec.key --max-bytes "$BIGSIZE" \
       --rekey 4 --key-update 3 --timeout 25 >srv.out 2>srv.err &
     SERVER_PID=$!

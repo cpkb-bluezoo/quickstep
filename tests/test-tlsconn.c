@@ -281,6 +281,8 @@ static void
 side_free (struct side *s)
 {
   gq_tlsconn_free (s->conn);
+  gq_record_wipe (&s->rin);
+  gq_record_wipe (&s->rout);
   if (s->peer.tr)
     gq_transcript_free (s->peer.tr);
   free (s->ev.wire.p);
@@ -632,6 +634,196 @@ test_rekey_by_count (void)
   side_free (s);
 }
 
+/* RFC 8446 section 5.1: the messages before a key change must end their
+   record, because what follows was protected under the keys that KeyUpdate
+   retires.  A record carrying several KeyUpdates (3,000 fit in one) would
+   otherwise be taken whole, each one rekeying both directions and each
+   requesting one back, from a single record of the peer's.  */
+static void
+test_coalesced_key_updates (void)
+{
+  struct side *s;
+  static const uint8_t one[5] = { GQ_HS_KEY_UPDATE, 0, 0, 1, 1 };
+  uint8_t many[5 * 8];
+  int i;
+
+  /* One, asking for ours in return: answered once.  */
+  s = side_new ();
+  handshake (s, 0, 1);
+  peer_write (s, GQ_CT_HANDSHAKE, one, sizeof one);
+  CHECK_EQ (deliver (s, 0), GQ_OK);
+  CHECK_EQ (s->ev.closed, 0);
+  CHECK_EQ (peer_read_client (s), GQ_OK);
+  CHECK_EQ (s->rekeys_seen, 1);
+  side_free (s);
+
+  /* Eight in one record: refused, unexpected_message, nothing answered.  */
+  s = side_new ();
+  handshake (s, 0, 1);
+  for (i = 0; i < 8; i++)
+    memcpy (many + 5 * i, one, sizeof one);
+  peer_write (s, GQ_CT_HANDSHAKE, many, sizeof many);
+  deliver (s, 0);
+  CHECK_EQ (s->ev.closed, 1);
+  CHECK_EQ (s->ev.close_error, GQ_ERR_PROTOCOL);
+  CHECK_EQ (s->ev.close_alert, GQ_ALERT_UNEXPECTED_MESSAGE);
+  peer_read_client (s);
+  CHECK (s->rekeys_seen <= 1);
+  side_free (s);
+
+  /* Two, not asking for anything back: still more than one before the key
+     change.  */
+  s = side_new ();
+  handshake (s, 0, 1);
+  memcpy (many, one, sizeof one);
+  memcpy (many + 5, one, sizeof one);
+  many[4] = many[9] = 0;
+  peer_write (s, GQ_CT_HANDSHAKE, many, 10);
+  deliver (s, 0);
+  CHECK_EQ (s->ev.closed, 1);
+  CHECK_EQ (s->ev.close_alert, GQ_ALERT_UNEXPECTED_MESSAGE);
+  side_free (s);
+}
+
+/* The peer updates its sending keys: a KeyUpdate under the old ones, asking
+   for nothing back.  */
+static void
+peer_key_update (struct side *s)
+{
+  static const uint8_t msg[5] = { GQ_HS_KEY_UPDATE, 0, 0, 1, 0 };
+  uint8_t next[48];
+
+  peer_write (s, GQ_CT_HANDSHAKE, msg, sizeof msg);
+  gq_traffic_secret_update (s->peer.hash, s->peer.sas, next);
+  memcpy (s->peer.sas, next, s->peer.hlen);
+  CHECK_EQ (gq_record_set_keys (&s->rout, GQ_DIR_WRITE, s->peer.aead,
+                                s->peer.sas, s->peer.hlen), GQ_OK);
+}
+
+/* A peer may update its keys any number of times over the life of a
+   connection that carries data (RFC 8446 section 4.6.3 sets no limit).  What
+   is bounded is a run of updates with no data between them.  */
+static void
+test_many_key_updates (void)
+{
+  struct side *s;
+  static const uint8_t d[3] = { 'a', 'b', 'c' };
+  int i;
+
+  /* Data from the peer between its updates.  */
+  s = side_new ();
+  handshake (s, 0, 1);
+  for (i = 0; i < 40 && !s->ev.closed; i++)
+    {
+      peer_key_update (s);
+      peer_write (s, GQ_CT_APPLICATION_DATA, d, sizeof d);
+      deliver (s, 0);
+    }
+  CHECK_EQ (s->ev.closed, 0);
+  CHECK_EQ (s->ev.app.n, 40 * sizeof d);
+  side_free (s);
+
+  /* Data only the other way, as when we send and the peer just listens.  */
+  s = side_new ();
+  handshake (s, 0, 1);
+  for (i = 0; i < 40 && !s->ev.closed; i++)
+    {
+      peer_key_update (s);
+      deliver (s, 0);
+      if (!s->ev.closed)
+        CHECK_EQ (gq_tlsconn_send (s->conn, d, sizeof d), GQ_OK);
+      CHECK_EQ (peer_read_client (s), GQ_OK);
+    }
+  CHECK_EQ (s->ev.closed, 0);
+  CHECK_EQ (s->app_in.n, 40 * sizeof d);
+  side_free (s);
+
+  /* No data at all: sixteen are taken, the next ends the connection.  An
+     empty record is not data.  */
+  s = side_new ();
+  handshake (s, 0, 1);
+  for (i = 0; i < 16; i++)
+    {
+      peer_key_update (s);
+      peer_write (s, GQ_CT_APPLICATION_DATA, d, 0);
+      deliver (s, 0);
+    }
+  CHECK_EQ (s->ev.closed, 0);
+  peer_key_update (s);
+  deliver (s, 0);
+  CHECK_EQ (s->ev.closed, 1);
+  CHECK_EQ (s->ev.close_alert, GQ_ALERT_UNEXPECTED_MESSAGE);
+  side_free (s);
+}
+
+/* End of file on the transport is not the end of the data unless the peer
+   said so with close_notify (RFC 8446 section 6.1): whoever can inject a FIN
+   or a reset would otherwise cut what is read off, undetected.  */
+/* RFC 8446 appendix D.4: a ChangeCipherSpec may come at any time after the
+   first ClientHello has been sent or received, not before.  */
+static void
+test_ccs_before_the_hello (void)
+{
+  struct side *s = side_new ();
+  static const uint8_t ccs[6] = { 20, 3, 3, 0, 1, 1 };
+
+  CHECK_EQ (gq_tlsconn_client_new (&s->conn, &s->cfg, &s->events), GQ_OK);
+  CHECK_EQ (gq_tlsconn_receive (s->conn, ccs, sizeof ccs), GQ_ERR_PROTOCOL);
+  CHECK_EQ (s->ev.closed, 1);
+  CHECK_EQ (s->ev.close_alert, GQ_ALERT_UNEXPECTED_MESSAGE);
+  side_free (s);
+
+  /* Once the hello is out the server may send it, as the compatibility
+     mode of TLS 1.3 does.  */
+  s = side_new ();
+  CHECK_EQ (gq_tlsconn_client_new (&s->conn, &s->cfg, &s->events), GQ_OK);
+  CHECK_EQ (gq_tlsconn_start (s->conn), GQ_OK);
+  CHECK_EQ (gq_tlsconn_receive (s->conn, ccs, sizeof ccs), GQ_OK);
+  CHECK_EQ (s->ev.closed, 0);
+  side_free (s);
+}
+
+static void
+test_transport_eof (void)
+{
+  struct side *s;
+  static const uint8_t cn[2] = { 1, 0 };
+
+  /* Data, then a FIN with no close_notify: truncation.  */
+  s = side_new ();
+  handshake (s, 0, 1);
+  peer_write (s, GQ_CT_APPLICATION_DATA, (const uint8_t *) "part", 4);
+  CHECK_EQ (deliver (s, 0), GQ_OK);
+  CHECK_EQ (s->ev.app.n, 4);
+  CHECK_EQ (gq_tlsconn_eof (s->conn), GQ_ERR_PROTOCOL);
+  CHECK_EQ (s->ev.closed, 1);
+  CHECK_EQ (s->ev.close_error, GQ_ERR_PROTOCOL);
+  CHECK (gq_tlsconn_is_closed (s->conn));
+  /* Said once.  */
+  CHECK_EQ (gq_tlsconn_eof (s->conn), GQ_ERR_PROTOCOL);
+  CHECK_EQ (s->ev.closed, 1);
+  side_free (s);
+
+  /* After the peer's close_notify it is the end.  */
+  s = side_new ();
+  handshake (s, 0, 1);
+  peer_write (s, GQ_CT_ALERT, cn, 2);
+  CHECK_EQ (deliver (s, 0), GQ_OK);
+  CHECK_EQ (s->ev.closed, 1);
+  CHECK_EQ (s->ev.close_error, 0);
+  CHECK_EQ (gq_tlsconn_eof (s->conn), GQ_OK);
+  CHECK_EQ (s->ev.closed, 1);
+  side_free (s);
+
+  /* Before the handshake is done.  */
+  s = side_new ();
+  CHECK_EQ (gq_tlsconn_client_new (&s->conn, &s->cfg, &s->events), GQ_OK);
+  CHECK_EQ (gq_tlsconn_start (s->conn), GQ_OK);
+  CHECK_EQ (gq_tlsconn_eof (s->conn), GQ_ERR_PROTOCOL);
+  CHECK_EQ (s->ev.closed, 1);
+  side_free (s);
+}
+
 static void
 test_failures (void)
 {
@@ -783,6 +975,10 @@ main (void)
   test_handshake_and_data (13, 2);
   test_rekey_by_count ();
   test_flights_over_tcp ();
+  test_coalesced_key_updates ();
+  test_many_key_updates ();
+  test_ccs_before_the_hello ();
+  test_transport_eof ();
   test_failures ();
   TST_DONE ();
 }

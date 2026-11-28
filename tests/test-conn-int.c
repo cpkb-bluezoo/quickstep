@@ -285,6 +285,31 @@ test_integrity_limit (void)
   pair_free (p);
 }
 
+/* The count is one for the connection, across all keys.  */
+static void
+test_integrity_limit_across_keys (void)
+{
+  struct pair *p = settled_pair (NULL, NULL);
+  gq_conn *c = p->cli.c, *s = p->srv.c;
+  gq_frame f;
+  uint64_t limit = s->sp[SP_APP].rk.aead == GQ_AEAD_CHACHA20_POLY1305
+    ? (uint64_t) 1 << 36 : (uint64_t) 1 << 52;
+
+  memset (&f, 0, sizeof f);
+  f.type = GQ_FRAME_PING;
+  /* All but one of the failures the limit allows, under the current keys.  */
+  s->aead_failed = limit - 2;
+  forge (c, s, p->net.now, NULL, &f, 1, 1);
+  CHECK (s->state < GQ_CONN_CLOSING);
+  /* The last is a packet of the next key phase, tried with other keys.  */
+  CHECK (s->have_rk_next);
+  c->w_phase ^= 1;
+  forge (c, s, p->net.now, NULL, &f, 1, 1);
+  CHECK (s->state >= GQ_CONN_CLOSING);
+  c->w_phase ^= 1;
+  pair_free (p);
+}
+
 /* ...and a key may not protect more packets than its confidentiality limit
    when no update can be had: close rather than go on.  */
 static void
@@ -354,6 +379,41 @@ test_huge_ack_delay (void)
    than a full datagram of credit left the Initial waits; it is not sent
    short, and the timer for it is not armed to no purpose (RFC 9002 section
    6.2.2.1).  */
+/* RFC 9000 section 8.1: only datagrams from the unvalidated peer address
+   count toward the send budget, not the same connection ID from elsewhere.  */
+static void
+test_amplification_ignores_wrong_source (void)
+{
+  struct pair *p = pair_new (NULL, NULL, 0, 1);
+  gq_conn *c = p->cli.c, *s = p->srv.c;
+  gq_path other;
+  uint64_t now = p->net.now;
+  uint64_t recv0;
+  uint8_t buf[2048];
+  size_t len;
+
+  hand_over (c, s, now, 1);
+  CHECK (!s->peer_addr_validated);
+  recv0 = s->bytes_recv;
+  CHECK (recv0 > 0);
+  memset (&other, 0, sizeof other);
+  other.local = s->paths[0].p.local;
+  other.remote.len = s->paths[0].p.remote.len;
+  memcpy (other.remote.data, s->paths[0].p.remote.data,
+          other.remote.len);
+  other.remote.data[other.remote.len - 1] ^= 0xff;
+  now += 5000;
+  for (;;)
+    {
+      CHECK_EQ (gq_conn_send_path (c, now, buf, sizeof buf, &len, NULL), GQ_OK);
+      if (len == 0)
+        break;
+      gq_conn_recv_path (s, now, &other, buf, len);
+    }
+  CHECK_EQ (s->bytes_recv, recv0);
+  pair_free (p);
+}
+
 static void
 test_initial_waits_for_amplification_credit (void)
 {
@@ -570,6 +630,824 @@ test_stream_frames_after_the_end (void)
   run (&p->net, NULL, 3000000);
   CHECK_EQ (p->cli.closed, 1);
   CHECK_EQ (p->cli.ci.error, GQ_QERR_STREAM_STATE);
+  pair_free (p);
+}
+
+/* A datagram that looks like a stateless reset for TO: it carries one of
+   TO's connection IDs (so that it is looked at at all), unpredictable bytes
+   and the TOKEN at its end.  */
+static size_t
+reset_looking (uint8_t *out, const gq_conn *to, const uint8_t *token)
+{
+  size_t i, n = 0;
+
+  for (i = 0; i < MAX_LCID; i++)
+    if (to->l[i].used)
+      break;
+  out[n++] = 0x40 | 0x15;
+  memcpy (out + n, to->l[i].cid.data, to->l[i].cid.len);
+  n += to->l[i].cid.len;
+  while (n < 60 - GQ_RESET_TOKEN_LEN)
+    {
+      out[n] = (uint8_t) (0x77 + n);
+      n++;
+    }
+  memcpy (out + n, token, GQ_RESET_TOKEN_LEN);
+  return n + GQ_RESET_TOKEN_LEN;
+}
+
+/* The peer connection ID in C that is not the one in use and is on no
+   path: given to us, never used.  */
+static pcid *
+spare_pcid (gq_conn *c)
+{
+  size_t i;
+  int k;
+
+  for (i = 0; i < MAX_PCID; i++)
+    {
+      int on_path = 0;
+
+      if (!c->p[i].used || !c->p[i].has_token || c->p[i].retire
+          || c->p[i].seq == c->dcid_seq)
+        continue;
+      for (k = 0; k < MAX_PATHS; k++)
+        if (c->paths[k].used && c->paths[k].dcid.len
+            && c->paths[k].dcid_seq == c->p[i].seq)
+          on_path = 1;
+      if (!on_path)
+        return &c->p[i];
+    }
+  return NULL;
+}
+
+/* RFC 9000 section 10.3.1: a datagram that ends in the token of an ID we use
+   is a stateless reset; the tokens of IDs we have not used, or have retired,
+   are not looked for.  Only the peer knows them, but a token that leaks (a
+   server deriving them from a key, say) should be good for as little as the
+   RFC allows.  */
+static void
+test_reset_tokens_of_unused_ids (void)
+{
+  struct pair *p;
+  gq_conn *c;
+  pcid *sp;
+  uint8_t dg[128], token[GQ_RESET_TOKEN_LEN];
+  size_t n, i;
+
+  /* The ID in use: a reset.  */
+  p = settled_pair (NULL, NULL);
+  c = p->cli.c;
+  for (i = 0; i < MAX_PCID; i++)
+    if (c->p[i].used && c->p[i].seq == c->dcid_seq)
+      break;
+  CHECK (i < MAX_PCID && c->p[i].has_token);
+  n = reset_looking (dg, c, c->p[i].token);
+  gq_conn_recv (c, p->net.now, dg, n);
+  CHECK (c->state >= GQ_CONN_CLOSING);
+  CHECK_EQ (p->cli.ci.source, GQ_CLOSE_RESET);
+  pair_free (p);
+
+  /* One we were given and have not used: not looked for.  */
+  p = settled_pair (NULL, NULL);
+  c = p->cli.c;
+  sp = spare_pcid (c);
+  CHECK (sp != NULL);
+  memcpy (token, sp->token, sizeof token);
+  n = reset_looking (dg, c, token);
+  gq_conn_recv (c, p->net.now, dg, n);
+  CHECK (c->state < GQ_CONN_CLOSING);
+  /* One we retired: neither.  */
+  sp->retire = 2;
+  gq_conn_recv (c, p->net.now, dg, n);
+  CHECK (c->state < GQ_CONN_CLOSING);
+  /* The endpoint's route to the same decision: it names the token it found
+     and the connection says whether that is a reset.  */
+  CHECK_EQ (gq_conn_stateless_reset (c, p->net.now, token), 0);
+  CHECK (c->state < GQ_CONN_CLOSING);
+  for (i = 0; i < MAX_PCID; i++)
+    if (c->p[i].used && c->p[i].seq == c->dcid_seq)
+      break;
+  CHECK_EQ (gq_conn_stateless_reset (c, p->net.now, c->p[i].token), 1);
+  CHECK (c->state >= GQ_CONN_CLOSING);
+  pair_free (p);
+}
+
+/* A server Initial for client C, sealed with the Initial keys (which anyone
+   can derive), carrying TOKEN_LEN bytes of token (RFC 9000 section 17.2.2: a
+   server sends none).  Returns the datagram length.  */
+static size_t
+server_initial (gq_conn *c, uint8_t *out, size_t cap, size_t token_len)
+{
+  gq_packet_keys ck, sk;
+  gq_cid cc[2];
+  uint8_t token[16], scid[8] = { 9, 8, 7, 6, 5, 4, 3, 2 };
+  size_t hdr, n, pn_off, len;
+
+  CHECK_EQ (gq_conn_local_cids (c, cc, 2), 1);
+  memset (token, 0x42, sizeof token);
+  CHECK_EQ (gq_packet_keys_initial (c->version, c->initial_dcid.data,
+                                    c->initial_dcid.len, &ck, &sk), GQ_OK);
+  CHECK_EQ (gq_long_header_build (GQ_PKT_INITIAL, c->version, cc[0].data,
+                                  cc[0].len, scid, sizeof scid,
+                                  token_len ? token : NULL, token_len, 0, 1,
+                                  40, out, cap, &hdr), GQ_OK);
+  pn_off = hdr - 1;
+  n = hdr;
+  out[n++] = 0x01;			/* PING, then PADDING.  */
+  memset (out + n, 0, 39);
+  n += 39;
+  CHECK_EQ (gq_packet_seal (&sk, 0, out, pn_off, 1, 40, cap, &len), GQ_OK);
+  return len;
+}
+
+/* The same, carrying the frame F instead of a PING.  */
+static size_t
+server_initial_frame (gq_conn *c, uint8_t *out, size_t cap, const gq_frame *f)
+{
+  gq_packet_keys ck, sk;
+  gq_cid cc[2];
+  uint8_t scid[8] = { 9, 8, 7, 6, 5, 4, 3, 2 }, pl[64];
+  size_t hdr, w = 0, len;
+
+  CHECK_EQ (gq_conn_local_cids (c, cc, 2), 1);
+  CHECK_EQ (gq_packet_keys_initial (c->version, c->initial_dcid.data,
+                                    c->initial_dcid.len, &ck, &sk), GQ_OK);
+  CHECK_EQ (gq_frame_write (f, pl, sizeof pl, &w), GQ_OK);
+  memset (pl + w, 0, 40 - w);			/* PADDING.  */
+  CHECK_EQ (gq_long_header_build (GQ_PKT_INITIAL, c->version, cc[0].data,
+                                  cc[0].len, scid, sizeof scid, NULL, 0, 0, 1,
+                                  40, out, cap, &hdr), GQ_OK);
+  memcpy (out + hdr, pl, 40);
+  CHECK_EQ (gq_packet_seal (&sk, 0, out, hdr - 1, 1, 40, cap, &len), GQ_OK);
+  return len;
+}
+
+/* RFC 9000 section 12.5: an Initial or Handshake packet carries the
+   transport kind of CONNECTION_CLOSE (0x1c), never the application kind
+   (0x1d), which would give away the state of the application; section
+   12.4: a frame in a packet type that may not carry it is a
+   PROTOCOL_VIOLATION.  */
+static void
+test_application_close_in_initial (void)
+{
+  int application;
+
+  for (application = 0; application < 2; application++)
+    {
+      struct pair *p = pair_new (NULL, NULL, 0, 1);
+      gq_conn *c = p->cli.c;
+      gq_frame f;
+      uint8_t pkt[1500];
+      size_t n;
+
+      memset (&f, 0, sizeof f);
+      f.type = GQ_FRAME_CONNECTION_CLOSE;
+      f.u.connection_close.application = application;
+      f.u.connection_close.error = 5;
+      n = server_initial_frame (c, pkt, sizeof pkt, &f);
+      gq_conn_recv (c, p->net.now, pkt, n);
+      CHECK_EQ (p->cli.closed, 1);
+      if (application)
+        {
+          /* Our own error, not the peer's close taken at its word.  */
+          CHECK_EQ (p->cli.ci.source, GQ_CLOSE_LOCAL);
+          CHECK_EQ (p->cli.ci.error, GQ_QERR_PROTOCOL_VIOLATION);
+        }
+      else
+        {
+          CHECK_EQ (p->cli.ci.source, GQ_CLOSE_PEER);
+          CHECK_EQ (p->cli.ci.error, 5);
+        }
+      pair_free (p);
+    }
+}
+
+/* A client discards what a server may not send it (RFC 9000 section 17.2.2:
+   an Initial carrying a token; section 17.2.5.2: a Retry whose source ID is
+   the destination ID of the Initial it answers), however well made.  */
+static void
+test_client_discards_bad_server_packets (void)
+{
+  struct pair *p;
+  gq_conn *c;
+  uint8_t pkt[1500], tok[16];
+  gq_cid cc[2];
+  size_t n, w;
+
+  /* Control: the same Initial without a token is taken.  */
+  p = pair_new (NULL, NULL, 0, 1);
+  c = p->cli.c;
+  n = server_initial (c, pkt, sizeof pkt, 0);
+  gq_conn_recv (c, p->net.now, pkt, n);
+  CHECK_EQ (c->st.packets_received, 1);
+  CHECK (c->state < GQ_CONN_CLOSING);
+  pair_free (p);
+
+  /* With a token it is not.  */
+  p = pair_new (NULL, NULL, 0, 1);
+  c = p->cli.c;
+  n = server_initial (c, pkt, sizeof pkt, 16);
+  gq_conn_recv (c, p->net.now, pkt, n);
+  CHECK_EQ (c->st.packets_received, 0);
+  CHECK (c->state < GQ_CONN_CLOSING);
+  pair_free (p);
+
+  /* Retry: a proper one is taken (control).  */
+  p = pair_new (NULL, NULL, 0, 1);
+  c = p->cli.c;
+  CHECK_EQ (gq_conn_local_cids (c, cc, 2), 1);
+  memset (tok, 0x33, sizeof tok);
+  {
+    uint8_t scid[8] = { 1, 1, 2, 2, 3, 3, 4, 4 };
+
+    CHECK_EQ (gq_retry_build (c->version, cc[0].data, cc[0].len, scid, 8, tok,
+                              sizeof tok, c->initial_dcid.data,
+                              c->initial_dcid.len, 0, pkt, sizeof pkt, &w),
+              GQ_OK);
+    gq_conn_recv (c, p->net.now, pkt, w);
+    CHECK_EQ (c->retried, 1);
+  }
+  pair_free (p);
+
+  /* One naming the client's own destination ID as its source is not.  */
+  p = pair_new (NULL, NULL, 0, 1);
+  c = p->cli.c;
+  CHECK_EQ (gq_conn_local_cids (c, cc, 2), 1);
+  CHECK_EQ (gq_retry_build (c->version, cc[0].data, cc[0].len,
+                            c->initial_dcid.data, c->initial_dcid.len, tok,
+                            sizeof tok, c->initial_dcid.data,
+                            c->initial_dcid.len, 0, pkt, sizeof pkt, &w),
+            GQ_OK);
+  gq_conn_recv (c, p->net.now, pkt, w);
+  CHECK_EQ (c->retried, 0);
+  pair_free (p);
+}
+
+/* RFC 9000 section 19.15: an endpoint whose packets go to a zero-length
+   connection ID has no ID to retire or switch, so a NEW_CONNECTION_ID from
+   that peer is a PROTOCOL_VIOLATION.  */
+static void
+test_new_cid_to_zero_length_peer (void)
+{
+  struct pair *p = settled_pair (NULL, NULL);
+  gq_conn *c = p->cli.c, *s = p->srv.c;
+  gq_frame f;
+
+  /* Ordinary, with an ID to send to: taken.  */
+  memset (&f, 0, sizeof f);
+  f.type = GQ_FRAME_NEW_CONNECTION_ID;
+  f.u.new_connection_id.seq = 40;
+  f.u.new_connection_id.retire_prior_to = 40;	/* Room for it.  */
+  f.u.new_connection_id.cid_len = 8;
+  memset (f.u.new_connection_id.cid, 0x44, 8);
+  memset (f.u.new_connection_id.reset_token, 0x45, GQ_RESET_TOKEN_LEN);
+  forge (s, c, p->net.now, NULL, &f, 1, 0);
+  CHECK (c->state < GQ_CONN_CLOSING);
+  /* The peer is one with a zero-length ID.  */
+  c->dcid.len = 0;
+  f.u.new_connection_id.seq = 41;
+  f.u.new_connection_id.retire_prior_to = 41;
+  forge (s, c, p->net.now, NULL, &f, 1, 0);
+  CHECK (c->state >= GQ_CONN_CLOSING);
+  pair_free (p);
+}
+
+/* A client given no path takes the server's address from the first
+   datagram it receives.  One datagram from anywhere, which no packet in it
+   could be unprotected, must not decide that: the server's own first packet
+   would then come from the wrong address and be ignored.  */
+static void
+test_client_path_not_set_by_garbage (void)
+{
+  struct pair *p = pair_new (NULL, NULL, 0, 1);
+  gq_conn *c = p->cli.c;
+  gq_path forged, server;
+  uint8_t junk[200], pkt[1500];
+  size_t n;
+
+  memset (&forged, 0, sizeof forged);
+  memset (&server, 0, sizeof server);
+  forged.local.len = server.local.len = 6;
+  memcpy (forged.local.data, "\x0a\x00\x00\x01\x1f\x90", 6);
+  memcpy (server.local.data, "\x0a\x00\x00\x01\x1f\x90", 6);
+  forged.remote.len = server.remote.len = 6;
+  memcpy (forged.remote.data, "\xc6\x33\x64\x09\x00\x50", 6);
+  memcpy (server.remote.data, "\x0a\x00\x00\x02\x01\xbb", 6);
+  memset (junk, 0x5a, sizeof junk);
+  junk[0] = 0xc0;			/* Looks long-headed, and is nothing.  */
+  gq_conn_recv_path (c, p->net.now, &forged, junk, sizeof junk);
+  CHECK_EQ (c->st.packets_received, 0);
+  n = server_initial (c, pkt, sizeof pkt, 0);
+  gq_conn_recv_path (c, p->net.now, &server, pkt, n);
+  CHECK_EQ (c->st.packets_received, 1);
+  pair_free (p);
+}
+
+/* RFC 9001 section 6.6: packets that fail authentication are counted
+   against the integrity limit across all keys, 0-RTT ones included.  */
+static void
+test_early_failures_are_counted (void)
+{
+  gq_conn_config cc, sc;
+  struct saved sv;
+  struct pair *p;
+  uint8_t d[4][2048];
+  size_t dl[4], n = 0, k;
+  int idx = -1;
+
+  CHECK_EQ (gq_ticket_keys_new (&g_ring), GQ_OK);
+  CHECK_EQ (gq_replay_cache_new (&g_replay, 100), GQ_OK);
+  g_early_server = 1;
+  memset (&cc, 0, sizeof cc);
+  memset (&sc, 0, sizeof sc);
+  cc.version = GQ_VERSION_1;
+  sc.version = GQ_VERSION_1;
+  get_session (&cc, &sc, 130, &sv);
+  p = early_pair (&cc, &sc, 0, 131, &sv);
+  start_transfer (p, 100);
+  pump (&p->cli);
+  while (n < 4)
+    {
+      size_t l = 0;
+
+      CHECK_EQ (gq_conn_send (p->cli.c, p->net.now, d[n], sizeof d[n], &l),
+                GQ_OK);
+      if (l == 0)
+        break;
+      dl[n++] = l;
+    }
+  /* The datagram whose last packet is 0-RTT.  */
+  for (k = 0; k < n; k++)
+    {
+      size_t off = 0;
+      enum gq_packet_type last = 0;
+
+      while (off < dl[k] && (d[k][off] & 0x80))
+        {
+          gq_long_header h;
+
+          if (gq_long_header_parse (d[k] + off, dl[k] - off, &h) != GQ_OK)
+            break;
+          last = h.type;
+          off += h.packet_len;
+        }
+      if (last == GQ_PKT_ZERO_RTT)
+        idx = (int) k;
+    }
+  CHECK (idx >= 0);
+  if (idx >= 0)
+    {
+      for (k = 0; k < (size_t) idx; k++)
+        gq_conn_recv (p->srv.c, p->net.now, d[k], dl[k]);
+      CHECK_EQ (p->srv.c->aead_failed, 0);
+      d[idx][dl[idx] - 1] ^= 1;		/* The tag of the 0-RTT packet.  */
+      gq_conn_recv (p->srv.c, p->net.now, d[idx], dl[idx]);
+      CHECK_EQ (p->srv.c->aead_failed, 1);
+    }
+  pair_free (p);
+  g_early_server = 0;
+  gq_ticket_keys_free (g_ring);
+  g_ring = NULL;
+  gq_replay_cache_free (g_replay);
+  g_replay = NULL;
+}
+
+/* Events of K that mention a stateless reset token anywhere.  */
+static size_t
+token_mentions (const struct qsink *k)
+{
+  size_t j, n = 0;
+
+  for (j = 0; j < k->n; j++)
+    if (strstr (k->e[j].fields, "stateless_reset_token"))
+      n++;
+  return n;
+}
+
+/* RFC 9000 section 10.3.2: reset tokens are secrets, and the log of a
+   connection (the transport parameters, NEW_CONNECTION_ID frames, the
+   preferred address) is shipped and pasted into bug reports.  Not logged,
+   unless the bytes of frames are asked for, as for the other secrets.  */
+static void
+test_qlog_reset_tokens_are_opt_in (void)
+{
+  gq_conn_config cc;
+  struct pair *p;
+  size_t seen;
+
+  memset (&cc, 0, sizeof cc);
+  p = pair_new (&cc, &cc, 0, 1);
+  p->qlog_sink[0].keep = p->qlog_sink[1].keep = 1;
+  CHECK (run (&p->net, both_connected, 30000000));
+  run (&p->net, NULL, 3000000);
+  CHECK (p->qlog_sink[0].n > 10 && p->qlog_sink[1].n > 10);
+  CHECK_EQ (token_mentions (&p->qlog_sink[0]), 0);
+  CHECK_EQ (token_mentions (&p->qlog_sink[1]), 0);
+  pair_free (p);
+
+  cc.qlog_raw = 16;
+  p = pair_new (&cc, &cc, 0, 1);
+  p->qlog_sink[0].keep = p->qlog_sink[1].keep = 1;
+  CHECK (run (&p->net, both_connected, 30000000));
+  run (&p->net, NULL, 3000000);
+  seen = token_mentions (&p->qlog_sink[0]) + token_mentions (&p->qlog_sink[1]);
+  CHECK (seen > 0);
+  pair_free (p);
+}
+
+/* Flow control limits are varints, 62 bits at most (RFC 9000 section 16): a
+   window configured beyond that cannot be advertised.  It is clamped, and
+   the connection works.  */
+static void
+test_flow_windows_are_clamped (void)
+{
+  gq_conn_config cc;
+  struct pair *p;
+  const uint64_t max62 = (UINT64_C (1) << 62) - 1;
+
+  memset (&cc, 0, sizeof cc);
+  cc.initial_max_data = UINT64_MAX;
+  cc.initial_max_stream_data = UINT64_MAX;
+  cc.initial_max_streams_bidi = UINT64_MAX;
+  cc.initial_max_streams_uni = UINT64_MAX;
+  p = pair_new (&cc, &cc, 0, 1);
+  CHECK (run (&p->net, both_connected, 30000000));
+  CHECK (p->cli.c->cfg.initial_max_data <= max62);
+  CHECK (p->cli.c->cfg.initial_max_stream_data <= max62);
+  CHECK (p->srv.c->max_data_peer <= max62);
+  CHECK (p->srv.c->cfg.initial_max_streams_bidi <= ((uint64_t) 1 << 60));
+  CHECK_EQ (p->cli.closed + p->srv.closed, 0);
+  pair_free (p);
+}
+
+/* Idle timeouts are milliseconds on the wire and microseconds here.  A peer
+   that sends 18446744073709552 ms (not above the 62 bits a varint holds)
+   multiplied by 1000 wraps to 384 microseconds: it must not shorten our
+   timeout to that, nor may a deadline wrap round.  */
+static void
+test_idle_timeout_does_not_wrap (void)
+{
+  gq_conn_config sc;
+  struct pair *p;
+  gq_conn c;
+
+  memset (&sc, 0, sizeof sc);
+  sc.idle_timeout_ms = UINT64_C (18446744073709552);
+  p = pair_new (NULL, &sc, 0, 1);
+  CHECK (run (&p->net, both_connected, 30000000));
+  CHECK_EQ (p->cli.closed + p->srv.closed, 0);
+  /* The client's own, 30 seconds, is the shorter.  */
+  CHECK_EQ (p->cli.c->idle_timeout_us, UINT64_C (30000000));
+  /* And that of the server, whose setting wrapped on the way, is not tiny.  */
+  CHECK (p->srv.c->idle_timeout_us >= UINT64_C (30000000));
+  pair_free (p);
+
+  memset (&c, 0, sizeof c);
+  c.idle_timeout_us = UINT64_MAX;
+  conn_recompute_idle (&c, UINT64_C (1) << 63);
+  CHECK (c.idle_deadline >= UINT64_C (1) << 63);
+}
+
+/* As forge, with the payload given as bytes.  */
+static void
+forge_raw (gq_conn *from, gq_conn *to, uint64_t now, const uint8_t *payload,
+           size_t plen)
+{
+  uint8_t pl[1100], pkt[1400];
+  size_t len = plen, hdr = 0, out = 0;
+  space *s = &from->sp[SP_APP];
+  uint64_t pn = s->next_pn++;
+
+  memcpy (pl, payload, plen);
+  while (len < 8)
+    pl[len++] = 0;
+  CHECK_EQ (gq_short_header_build (from->dcid.data, from->dcid.len, 0,
+                                   from->w_phase, pn, 4, pkt, sizeof pkt,
+                                   &hdr), GQ_OK);
+  memcpy (pkt + hdr, pl, len);
+  CHECK_EQ (gq_packet_seal (&s->wk, pn, pkt, hdr - 4, 4, len, sizeof pkt,
+                            &out), GQ_OK);
+  gq_conn_recv (to, now, pkt, out);
+}
+
+/* A STREAM frame of LEN bytes of what the test applications expect on
+   stream ID at OFF (they check what they are given).  */
+static gq_frame
+f_stream (uint64_t id, uint64_t off, size_t len, int fin)
+{
+  static uint8_t data[8][64];
+  static unsigned next;
+  uint8_t *d = data[next++ % 8];
+  size_t i;
+  gq_frame f;
+
+  for (i = 0; i < len && i < 64; i++)
+    d[i] = pat (id, off + i);
+  memset (&f, 0, sizeof f);
+  f.type = GQ_FRAME_STREAM;
+  f.u.stream.id = id;
+  f.u.stream.offset = off;
+  f.u.stream.data.data = d;
+  f.u.stream.data.len = len;
+  f.u.stream.fin = fin;
+  return f;
+}
+
+static gq_frame
+f_reset (uint64_t id, uint64_t final_size)
+{
+  gq_frame f;
+
+  memset (&f, 0, sizeof f);
+  f.type = GQ_FRAME_RESET_STREAM;
+  f.u.reset_stream.id = id;
+  f.u.reset_stream.error = 1;
+  f.u.reset_stream.final_size = final_size;
+  return f;
+}
+
+/* Send FR (N frames) from a settled client to a settled server.  EXPECT is
+   the transport error code the client then learns the server closed with,
+   or -1 if the server is to carry on.  */
+static void
+violation_cfg (const gq_frame *fr, size_t n, int expect,
+               const gq_conn_config *scfg)
+{
+  struct pair *p = settled_pair (NULL, scfg);
+
+  forge (p->cli.c, p->srv.c, p->net.now, NULL, fr, n, 0);
+  if (expect < 0)
+    {
+      CHECK (p->srv.c->state < GQ_CONN_CLOSING);
+    }
+  else
+    {
+      CHECK (p->srv.c->state >= GQ_CONN_CLOSING);
+      run (&p->net, NULL, 3000000);
+      CHECK_EQ (p->cli.closed, 1);
+      CHECK_EQ (p->cli.ci.source, GQ_CLOSE_PEER);
+      CHECK_EQ (p->cli.ci.application, 0);
+      CHECK_EQ ((int) p->cli.ci.error, expect);
+    }
+  pair_free (p);
+}
+
+static void
+violation (const gq_frame *fr, size_t n, int expect)
+{
+  violation_cfg (fr, n, expect, NULL);
+}
+
+static void
+violation_raw (const char *hex, int expect)
+{
+  struct pair *p = settled_pair (NULL, NULL);
+  uint8_t pl[64];
+  size_t n = tst_unhex (hex, pl, sizeof pl);
+
+  forge_raw (p->cli.c, p->srv.c, p->net.now, pl, n);
+  CHECK (p->srv.c->state >= GQ_CONN_CLOSING);
+  run (&p->net, NULL, 3000000);
+  CHECK_EQ (p->cli.closed, 1);
+  CHECK_EQ ((int) p->cli.ci.error, expect);
+  pair_free (p);
+}
+
+/* What a peer may not do with streams and credit (RFC 9000 sections 4 and
+   19), as the wire says it, each ending the connection with the right
+   error and nothing else.  The defaults are 100 streams of each kind,
+   256 KiB per stream and 1 MiB in all.  */
+static void
+test_stream_and_credit_violations (void)
+{
+  gq_frame f[5];
+
+  /* Streams: the last one of the limit is fine, the next is not.  The
+     server here allows three of each kind (ids 0, 4, 8 and 2, 6, 10); the
+     test applications look at every stream the server opens, so a limit of
+     a hundred is checked only beyond it.  */
+  {
+    gq_conn_config sc;
+
+    memset (&sc, 0, sizeof sc);
+    sc.initial_max_streams_bidi = 3;
+    sc.initial_max_streams_uni = 3;
+    f[0] = f_stream (8, 0, 5, 0);
+    f[1] = f_stream (10, 0, 5, 0);
+    violation_cfg (f, 2, -1, &sc);
+    f[0] = f_stream (12, 0, 5, 0);
+    violation_cfg (f, 1, GQ_QERR_STREAM_LIMIT, &sc);
+    f[0] = f_stream (14, 0, 5, 0);
+    violation_cfg (f, 1, GQ_QERR_STREAM_LIMIT, &sc);
+  }
+  f[0] = f_stream (400, 0, 5, 0);
+  violation (f, 1, GQ_QERR_STREAM_LIMIT);
+  f[0] = f_stream (402, 0, 5, 0);
+  violation (f, 1, GQ_QERR_STREAM_LIMIT);
+
+  /* Frames a stream's direction does not allow.  Stream 3 is the server's
+     unidirectional: the client cannot send on it.  Stream 2 is the
+     client's own: the server never sends on it.  Stream 1 is the server's,
+     never opened.  */
+  f[0] = f_stream (3, 0, 5, 0);
+  violation (f, 1, GQ_QERR_STREAM_STATE);
+  f[0] = f_reset (3, 0);
+  violation (f, 1, GQ_QERR_STREAM_STATE);
+  memset (&f[0], 0, sizeof f[0]);
+  f[0].type = GQ_FRAME_STREAM_DATA_BLOCKED;
+  f[0].u.stream_data_blocked.id = 3;
+  f[0].u.stream_data_blocked.limit = 5;
+  violation (f, 1, GQ_QERR_STREAM_STATE);
+  memset (&f[0], 0, sizeof f[0]);
+  f[0].type = GQ_FRAME_STOP_SENDING;
+  f[0].u.stop_sending.id = 2;
+  violation (f, 1, GQ_QERR_STREAM_STATE);
+  memset (&f[0], 0, sizeof f[0]);
+  f[0].type = GQ_FRAME_MAX_STREAM_DATA;
+  f[0].u.max_stream_data.id = 2;
+  f[0].u.max_stream_data.max = 1000;
+  violation (f, 1, GQ_QERR_STREAM_STATE);
+  f[0] = f_stream (1, 0, 5, 0);
+  violation (f, 1, GQ_QERR_STREAM_STATE);
+
+  /* Credit.  The last byte of a stream's 256 KiB is fine, the next is not.  */
+  f[0] = f_stream (0, 262143, 1, 0);
+  violation (f, 1, -1);
+  f[0] = f_stream (0, 262144, 1, 0);
+  violation (f, 1, GQ_QERR_FLOW_CONTROL);
+  /* Four streams at their limit use the connection's 1 MiB; a fifth byte,
+     on any stream, is past it.  */
+  f[0] = f_stream (0, 262143, 1, 0);
+  f[1] = f_stream (4, 262143, 1, 0);
+  f[2] = f_stream (8, 262143, 1, 0);
+  f[3] = f_stream (12, 262143, 1, 0);
+  violation (f, 4, -1);
+  f[4] = f_stream (16, 0, 1, 0);
+  violation (f, 5, GQ_QERR_FLOW_CONTROL);
+  /* A reset counts the final size against the credit as well.  */
+  f[0] = f_reset (0, 262145);
+  violation (f, 1, GQ_QERR_FLOW_CONTROL);
+
+  /* Final sizes (RFC 9000 section 4.5).  */
+  f[0] = f_stream (0, 0, 10, 1);
+  f[1] = f_stream (0, 10, 1, 0);		/* Data past the end.  */
+  violation (f, 2, GQ_QERR_FINAL_SIZE);
+  f[0] = f_stream (0, 0, 10, 0);
+  f[1] = f_stream (0, 0, 5, 1);			/* An end before data seen.  */
+  violation (f, 2, GQ_QERR_FINAL_SIZE);
+  f[0] = f_stream (0, 0, 10, 1);
+  f[1] = f_reset (0, 5);			/* Another final size.  */
+  violation (f, 2, GQ_QERR_FINAL_SIZE);
+  f[0] = f_reset (0, 10);
+  f[1] = f_reset (0, 11);
+  violation (f, 2, GQ_QERR_FINAL_SIZE);
+  f[0] = f_stream (0, 0, 10, 1);
+  f[1] = f_stream (0, 0, 10, 1);		/* The same, again: fine.  */
+  violation (f, 2, -1);
+
+  /* Frames that are not valid, or not allowed here.  */
+  violation_raw ("12""d000000000000001", GQ_QERR_FRAME_ENCODING);	/* 2^60+1 */
+  violation_raw ("1f", GQ_QERR_FRAME_ENCODING);			/* Unknown.  */
+  violation_raw ("0600""40ff", GQ_QERR_FRAME_ENCODING);	/* Cut off.  */
+  violation_raw ("0e0000""ff", GQ_QERR_FRAME_ENCODING);
+  violation_raw ("4001", GQ_QERR_FRAME_ENCODING);	/* Non-minimal PING.  */
+  /* A DATAGRAM when the server asked for none.  */
+  memset (&f[0], 0, sizeof f[0]);
+  f[0].type = GQ_FRAME_DATAGRAM;
+  f[0].u.datagram.data.data = (const uint8_t *) "abc";
+  f[0].u.datagram.data.len = 3;
+  violation (f, 1, GQ_QERR_PROTOCOL_VIOLATION);
+  /* An ACK for a packet the server has not sent.  */
+  {
+    static const uint8_t first_range[1] = { 0 };
+
+    memset (&f[0], 0, sizeof f[0]);
+    f[0].type = GQ_FRAME_ACK;
+    f[0].u.ack.largest = 1000000;
+    f[0].u.ack.ranges.data = first_range;
+    f[0].u.ack.ranges.len = 1;
+    violation (f, 1, GQ_QERR_PROTOCOL_VIOLATION);
+  }
+}
+
+/* RFC 9000 section 19.16: RETIRE_CONNECTION_ID for a sequence number we have
+   not sent is a PROTOCOL_VIOLATION.  An ID is minted (and counted) when its
+   predecessor is retired, before its NEW_CONNECTION_ID is on the wire, so
+   accepting a retirement of that one lets a peer chain retirements through
+   IDs it was never given, each mint costing us random bytes and callbacks.  */
+static void
+test_retire_of_unsent_cid (void)
+{
+  struct pair *p = settled_pair (NULL, NULL);
+  gq_conn *c = p->cli.c, *s = p->srv.c;
+  gq_frame f;
+  uint64_t unsent;
+
+  memset (&f, 0, sizeof f);
+  f.type = GQ_FRAME_RETIRE_CONNECTION_ID;
+  /* An ID we gave out and the client is not using (it addresses us by the
+     first): retiring it is fine, and mints a replacement that has not been
+     sent yet.  */
+  f.u.retire_connection_id.seq = 3;
+  forge (c, s, p->net.now, NULL, &f, 1, 0);
+  CHECK (s->state < GQ_CONN_CLOSING);
+  unsent = s->next_lseq - 1;
+  CHECK (unsent > 0);
+  /* Retiring the one nobody has been told of is an error.  */
+  f.u.retire_connection_id.seq = unsent;
+  forge (c, s, p->net.now, NULL, &f, 1, 0);
+  CHECK (s->state >= GQ_CONN_CLOSING);
+  run (&p->net, NULL, 3000000);
+  CHECK_EQ (p->cli.closed, 1);
+  CHECK_EQ (p->cli.ci.error, GQ_QERR_PROTOCOL_VIOLATION);
+  pair_free (p);
+
+  /* A chain of them in one packet stops at the first.  */
+  p = settled_pair (NULL, NULL);
+  c = p->cli.c;
+  s = p->srv.c;
+  {
+    gq_frame fr[8];
+    uint64_t first = s->next_lseq;
+    size_t k;
+
+    memset (fr, 0, sizeof fr);
+    for (k = 0; k < 8; k++)
+      {
+        fr[k].type = GQ_FRAME_RETIRE_CONNECTION_ID;
+        fr[k].u.retire_connection_id.seq = k == 0 ? 0 : first + k - 1;
+      }
+    forge (c, s, p->net.now, NULL, fr, 8, 0);
+    CHECK (s->state >= GQ_CONN_CLOSING);
+    /* Only the replacement for the one legitimate retirement was minted.  */
+    CHECK_EQ (s->next_lseq, first + 1);
+  }
+  pair_free (p);
+}
+
+/* An Initial whose Length field is too small to hold a header protection
+   sample cannot be unprotected, and anyone who has seen the connection IDs
+   (they are in the clear) can send one.  RFC 9000 section 12.2 and RFC 9001
+   section 5.4: it is discarded; it must not close the connection.  */
+static size_t
+tiny_initial (uint8_t *out, uint32_t version, const uint8_t *dcid,
+              size_t dcid_len, const uint8_t *scid, size_t scid_len,
+              unsigned length)
+{
+  size_t n = 0;
+
+  out[n++] = version == GQ_VERSION_2 ? 0xd0 : 0xc0;
+  out[n++] = (uint8_t) (version >> 24);
+  out[n++] = (uint8_t) (version >> 16);
+  out[n++] = (uint8_t) (version >> 8);
+  out[n++] = (uint8_t) version;
+  out[n++] = (uint8_t) dcid_len;
+  memcpy (out + n, dcid, dcid_len);
+  n += dcid_len;
+  out[n++] = (uint8_t) scid_len;
+  memcpy (out + n, scid, scid_len);
+  n += scid_len;
+  out[n++] = 0;			/* No token.  */
+  out[n++] = (uint8_t) length;	/* Under 64: one byte.  */
+  memset (out + n, 0x5a, length);
+  return n + length;
+}
+
+static void
+test_tiny_long_packets_are_dropped (void)
+{
+  struct pair *p = pair_new (NULL, NULL, 0, 1);
+  gq_conn *c = p->cli.c, *s = p->srv.c;
+  uint8_t pkt[256], first[2048];
+  gq_cid ccid[4];
+  size_t n, flen = 0;
+  unsigned len;
+  uint8_t fake_scid[8] = { 9, 9, 9, 9, 9, 9, 9, 9 };
+
+  CHECK_EQ (gq_conn_local_cids (c, ccid, 4), 1);
+  /* Client, before the server has said anything.  */
+  for (len = 1; len < 20; len++)
+    {
+      n = tiny_initial (pkt, gq_conn_version (c), ccid[0].data, ccid[0].len,
+                        fake_scid, sizeof fake_scid, len);
+      gq_conn_recv (c, p->net.now, pkt, n);
+      CHECK (c->state < GQ_CONN_CLOSING);
+      CHECK_EQ (p->cli.closed, 0);
+    }
+  /* Server, once the client's Initial has started it.  */
+  CHECK_EQ (gq_conn_send (c, p->net.now, first, sizeof first, &flen), GQ_OK);
+  CHECK (flen >= GQ_MIN_INITIAL_DATAGRAM);
+  gq_conn_recv (s, p->net.now, first, flen);
+  CHECK (s->state < GQ_CONN_CLOSING);
+  for (len = 1; len < 20; len++)
+    {
+      n = tiny_initial (pkt, gq_conn_version (s), s->initial_dcid.data,
+                        s->initial_dcid.len, ccid[0].data, ccid[0].len, len);
+      gq_conn_recv (s, p->net.now, pkt, n);
+      CHECK (s->state < GQ_CONN_CLOSING);
+      CHECK_EQ (p->srv.closed, 0);
+    }
   pair_free (p);
 }
 
@@ -3163,14 +4041,28 @@ main (void)
   test_blackout_is_not_persistent_congestion ();
   test_previous_keys_expire ();
   test_integrity_limit ();
+  test_integrity_limit_across_keys ();
   test_confidentiality_limit ();
   test_huge_ack_delay ();
+  test_amplification_ignores_wrong_source ();
   test_initial_waits_for_amplification_credit ();
   test_no_probe_timer_without_credit ();
   test_first_update_waits_for_a_1rtt_ack ();
   test_acked_acks_are_retired ();
   test_persistent_congestion_over_several_rounds ();
   test_stream_frames_after_the_end ();
+  test_flow_windows_are_clamped ();
+  test_idle_timeout_does_not_wrap ();
+  test_stream_and_credit_violations ();
+  test_reset_tokens_of_unused_ids ();
+  test_client_discards_bad_server_packets ();
+  test_application_close_in_initial ();
+  test_new_cid_to_zero_length_peer ();
+  test_client_path_not_set_by_garbage ();
+  test_early_failures_are_counted ();
+  test_qlog_reset_tokens_are_opt_in ();
+  test_retire_of_unsent_cid ();
+  test_tiny_long_packets_are_dropped ();
   test_server_first_flight_padded ();
   test_padding_not_in_1rtt ();
   test_handshake_probes_carry_crypto ();

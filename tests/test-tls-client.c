@@ -1275,8 +1275,24 @@ test_creation_rules (void)
   /* No trust store and no verifier: refuse to run unauthenticated.  */
   CHECK_EQ (gq_tls_client_new (&t, &cfg, &sink), GQ_ERR_INVAL);
   cfg.trust = trust;
+  /* A trust store and no name to check against: the chain would validate
+     for any name, so a certificate bought for another site would do.
+     Forgetting the name (it is also the SNI, which an IP literal must not
+     send) must not silently switch the check off.  */
+  CHECK_EQ (gq_tls_client_new (&t, &cfg, &sink), GQ_ERR_INVAL);
+  cfg.server_name = "example.test";
   CHECK_EQ (gq_tls_client_new (&t, &cfg, &sink), GQ_OK);
   gq_tls_free (t);
+  cfg.server_name = NULL;
+  cfg.no_name_check = 1;	/* Said in so many words.  */
+  CHECK_EQ (gq_tls_client_new (&t, &cfg, &sink), GQ_OK);
+  gq_tls_free (t);
+  cfg.no_name_check = 0;
+  sink.verify_peer = sk_verify;	/* The application authenticates, then.  */
+  CHECK_EQ (gq_tls_client_new (&t, &cfg, &sink), GQ_OK);
+  gq_tls_free (t);
+  sink.verify_peer = NULL;
+  cfg.server_name = "example.test";
   /* QUIC needs transport parameters and ALPN.  */
   cfg.quic = 1;
   CHECK_EQ (gq_tls_client_new (&t, &cfg, &sink), GQ_ERR_INVAL);
@@ -1305,11 +1321,62 @@ test_creation_rules (void)
   gq_tls_free (t);
 }
 
+/* The plain X25519 share beside the hybrid one is the hybrid's own X25519
+   key, not a second one: a scalar multiplication saved on every connection.  */
+struct kx_count
+{
+  int calls;
+  gq_kx_key first;
+};
+
+static int
+count_kx (void *user, unsigned group, gq_kx_key *key)
+{
+  struct kx_count *c = user;
+  int r = gq_kx_generate (group, key);
+
+  if (c->calls++ == 0 && r == GQ_OK)
+    c->first = *key;
+  return r;
+}
+
+static size_t
+count_in (const uint8_t *hay, size_t n, const uint8_t *needle, size_t m)
+{
+  size_t i, found = 0;
+
+  for (i = 0; i + m <= n; i++)
+    if (memcmp (hay + i, needle, m) == 0)
+      found++;
+  return found;
+}
+
+static void
+test_one_x25519_key (void)
+{
+  static struct kx_count kc;
+  struct env *e = env_new ();
+
+  memset (&kc, 0, sizeof kc);
+  e->cfg.hooks.kx_generate = count_kx;
+  e->cfg.hooks.user = &kc;
+  env_create (e);
+  env_start (e);
+  CHECK_EQ (kc.calls, 1);
+  CHECK_EQ (kc.first.group, GQ_GROUP_X25519_MLKEM768);
+  /* The hybrid share ends in its X25519 key, and the plain share is that
+     key again.  */
+  CHECK_EQ (count_in (e->ch, e->chlen, kc.first.share + 1184, 32), 2);
+  gq_kx_key_wipe (&kc.first);
+  env_free (e);
+}
+
 int
 main (void)
 {
   setup_fixtures ();
 
+  test_one_x25519_key ();
   test_basic (0, 0, 0);
   test_basic (1, 0, 0);
   test_basic (7, 0, 0);

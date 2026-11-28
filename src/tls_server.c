@@ -26,6 +26,7 @@
 #include <quickstep/status.h>
 #include <quickstep/policy.h>
 #include <quickstep/crypto.h>
+#include <quickstep/record.h>
 
 #include "tls_int.h"
 
@@ -118,6 +119,21 @@ gq_tls_early_data_offered (const gq_tls *t)
 {
   return t != NULL && t->role == ROLE_SERVER && t->early_offered
     && !t->early_accepted;
+}
+
+size_t
+gq_tls_early_skip_bytes (const gq_tls *t)
+{
+  size_t lim, per;
+
+  if (t == NULL || t->role != ROLE_SERVER || !t->early_offered)
+    return 0;
+  lim = t->sess.max_early_data;
+  if (lim == 0)
+    return (size_t) GQ_REC_MAX_CIPHERTEXT * 2;
+  per = GQ_REC_HEADER_LEN + GQ_REC_MAX_CIPHERTEXT;
+  return lim + per * ((lim + GQ_REC_MAX_PLAINTEXT - 1) / GQ_REC_MAX_PLAINTEXT
+                      + 1);
 }
 
 /* ------------------------------------------------------------------ */
@@ -498,12 +514,17 @@ psk_acceptable (gq_tls *t, const gq_session_state *s, const gq_client_hello *ch,
       || !gqi_in_list (t->suites, t->n_suites, s->cipher_suite))
     return 0;
   life = s->lifetime < 604800 ? s->lifetime : 604800;
-  if (s->created_ms > now + 60000 || now - s->created_ms > life * 1000)
+  /* A ticket from a server whose clock is up to a minute ahead of ours is
+     young, not old: the unsigned difference would wrap.  Further ahead is
+     not believed.  */
+  if (s->created_ms > now + 60000)
     return 0;
-  /* A ticket is bound to the server name it was issued for.  */
-  if (s->server_name_len
-      && (s->server_name_len != c->sni.len
-          || memcmp (s->server_name, c->sni.data, c->sni.len) != 0))
+  if ((s->created_ms > now ? 0 : now - s->created_ms) > life * 1000)
+    return 0;
+  /* A ticket is bound to the server name it was issued for, including both
+     empty (no SNI on the original connection).  */
+  if (s->server_name_len != c->sni.len
+      || memcmp (s->server_name, c->sni.data, c->sni.len) != 0)
     return 0;
   /* Client certificates required: only sessions that had one may resume.  */
   if (t->scfg.client_auth == GQ_CLIENT_AUTH_REQUIRED
@@ -519,6 +540,9 @@ gq_tls_server_set_ticket_keys (gq_tls *t, gq_ticket_keys *keys)
 }
 
 /* Find the first identity that opens and is acceptable.  */
+/* Identities of a ClientHello's pre_shared_key that are looked at.  */
+#define MAX_PSK_TRIED 8
+
 static int
 choose_psk (gq_tls *t, const gq_client_hello *ch, const struct choice *c)
 {
@@ -528,7 +552,11 @@ choose_psk (gq_tls *t, const gq_client_hello *ch, const struct choice *c)
   gq_session_state s;
   int ok;
 
-  while (gq_psk_identity_next (&ids, &id, &age) == 1)
+  /* A ClientHello of 64 KB holds over a thousand identities, each a ticket
+     to open or a lookup in whatever the application keeps, before the client
+     has shown anything.  A client has one or two; the rest are not tried
+     (the handshake then simply is not a resumption).  */
+  while (index < MAX_PSK_TRIED && gq_psk_identity_next (&ids, &id, &age) == 1)
     {
       ok = 0;
       if (t->scfg.ticket_keys
@@ -612,6 +640,9 @@ early_eligible (gq_tls *t)
   if (t->scfg.max_early_data == 0 || t->scfg.replay_check == NULL)
     return 0;
   if (t->psk_index != 0 || t->sess.max_early_data == 0)
+    return 0;
+  if (t->sess.server_name_len != t->sni_len
+      || memcmp (t->sess.server_name, t->sni, t->sni_len) != 0)
     return 0;
   if (t->info.alpn_len != t->sess.alpn_len
       || memcmp (t->info.alpn, t->sess.alpn, t->sess.alpn_len) != 0)
@@ -794,6 +825,10 @@ on_client_hello (gq_tls *t, gq_slice msg, gq_slice body)
       t->hlen = gq_hash_size (t->hash);
       memcpy (t->ch_random, ch.random, 32);
       memcpy (t->ch_suites_hash, suites_hash, 32);
+      /* RFC 9001 section 8.4: QUIC has no use for the compatibility mode a
+         session ID asks for, and a server treats one as an error.  */
+      if (t->quic && ch.session_id.len != 0)
+        return gqi_fail (t, GQ_ALERT_ILLEGAL_PARAMETER, GQ_ERR_PROTOCOL);
       memcpy (t->sid, ch.session_id.data, ch.session_id.len);
       t->sid_len = ch.session_id.len;
       if (t->primed && t->suite != t->prime.suite)

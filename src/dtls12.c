@@ -30,6 +30,7 @@
 #include <quickstep/dtls12rec.h>
 #include <quickstep/dtlshs.h>
 #include <quickstep/dtls12.h>
+#include <quickstep/tls12msg.h>
 
 #define TRY(expr) do { int r_ = (expr); if (r_ != GQ_OK) return r_; } while (0)
 
@@ -99,6 +100,8 @@ struct gq_dtls12
   size_t rx_cap;
 
   int d_dup, d_hs;		/* What the datagram being processed did.  */
+  int past_first;		/* The peer has sent a message other than a
+				   ClientHello or HelloVerifyRequest.  */
 };
 
 /* ------------------------------------------------------------------ */
@@ -347,15 +350,21 @@ sink_change_keys (void *u, enum gq_dir dir, enum gq_aead aead,
     {
       /* The ChangeCipherSpec goes out under the old epoch, in order with
          the messages before it; what follows is epoch 1.  */
-      if (fl_add_ccs (c) != GQ_OK
-          || gq_dtls12_epoch_init (&c->wr1, 1, aead, key, key_len, iv, iv_len)
-             != GQ_OK)
+      if (fl_add_ccs (c) != GQ_OK)
+        return 1;
+      gq_dtls12_epoch_wipe (&c->wr1);
+      if (gq_dtls12_epoch_init (&c->wr1, 1, aead, key, key_len, iv, iv_len)
+          != GQ_OK)
         return 1;
       c->wr_epoch = 1;
     }
-  else if (gq_dtls12_epoch_init (&c->rd1, 1, aead, key, key_len, iv, iv_len)
-           != GQ_OK)
-    return 1;
+  else
+    {
+      gq_dtls12_epoch_wipe (&c->rd1);
+      if (gq_dtls12_epoch_init (&c->rd1, 1, aead, key, key_len, iv, iv_len)
+          != GQ_OK)
+        return 1;
+    }
   return 0;
 }
 
@@ -580,6 +589,20 @@ struct rxctx
 				   sent it.  */
 };
 
+/* Cleartext epoch 0: reject a sequence that would slide the anti-replay
+   window beyond what a legitimate peer needs (RFC 6347 section 4.1.2.7).  */
+#define RD0_MAX_AHEAD 64
+
+static int
+rd0_replay_ok (const gq_dtls12_epoch *e, uint64_t seq)
+{
+  if (!e->recv_any)
+    return seq <= RD0_MAX_AHEAD;
+  if (seq > e->recv_max)
+    return seq <= e->recv_max + RD0_MAX_AHEAD;
+  return gq_dtls12_replay_ok (e, seq);
+}
+
 static int
 on_msg (void *u, unsigned type, gq_slice msg)
 {
@@ -589,13 +612,22 @@ on_msg (void *u, unsigned type, gq_slice msg)
   size_t l = msg.len;
   int r;
 
-  (void) type;
+  /* The first exchange is over once the peer says anything but the opening
+     (ClientHello, HelloVerifyRequest): see the alerts of epoch 0.  */
+  if (type != GQ_HS_CLIENT_HELLO && type != GQ_HS12_HELLO_VERIFY_REQUEST)
+    c->past_first = 1;
   /* The peer's next message answers our flight (a final one stays).  */
   if (c->fl.active && !c->fl.final)
     c->fl.superseded = 1;
   r = gq_tls12_feed (c->tls, &p, &l);
   if (r != GQ_OK)
     {
+      /* A cleartext message the engine took no harm from is discarded
+         (RFC 6347 section 4.1.2.7).  One that ended it cannot be: the
+         engine accepts nothing more, so the association is over, and the
+         peer is owed the alert.  */
+      if (x->unauth && !c->rd1.active && !gq_tls12_is_failed (c->tls))
+        return 0;
       fail (c, r, gq_tls12_alert (c->tls));
       return 1;
     }
@@ -609,12 +641,14 @@ on_frag (void *u, const gq_dtls_hs_frag *f)
   gq_dtls12 *c = x->c;
   int d;
 
-  /* A cleartext message with something to say is only for as long as nothing
-     is protected yet; after that only a repeat of one already delivered is
-     of any use (it draws our flight again).  RFC 6347 section 4.1.2.7:
-     what cannot be authenticated is discarded, not fatal.  */
-  if (x->unauth && c->rd1.active
-      && !((int16_t) (uint16_t) (f->message_seq - c->reasm.next_seq) < 0))
+  /* A cleartext message is only for as long as nothing is protected yet.
+     After that it is ignored, a repeat of one already delivered included: a
+     peer that did not get our last flight sends its own again, and the
+     Finished in it is protected, so that repeat is one nobody else could
+     have forged.  Acting on a cleartext one would let anyone who knows the
+     addresses draw our flight, several kilobytes, with 25 bytes.  RFC 6347
+     section 4.1.2.7: what cannot be authenticated is discarded, not fatal.  */
+  if (x->unauth && c->rd1.active)
     return 0;
   d = gq_dtls_reasm_push (&c->reasm, f, on_msg, x);
   if (d == GQ_ERR_HANDLER || c->closed)
@@ -635,7 +669,11 @@ on_frag (void *u, const gq_dtls_hs_frag *f)
   if (d == GQ_DRX_BUFFERED && c->fl.active && !c->fl.final)
     c->fl.superseded = 1;
   if (d == GQ_DRX_DUPLICATE)
-    c->d_dup = 1;
+    {
+      if (!(x->unauth && !c->rd1.active)
+          || f->message_seq < c->reasm.next_seq)
+        c->d_dup = 1;
+    }
   return 0;
 }
 
@@ -672,7 +710,7 @@ on_record (void *u, const gq_d12rec *rec)
     return 1;
   if (rec->epoch == 0)
     {
-      if (!gq_dtls12_replay_ok (&c->rd0, rec->seq))
+      if (!rd0_replay_ok (&c->rd0, rec->seq))
         return 0;
       switch (rec->type)
         {
@@ -691,13 +729,7 @@ on_record (void *u, const gq_d12rec *rec)
             }
           break;
         case GQ_D12_CT_ALERT:
-          /* Unauthenticated: honoured only before anything is protected,
-             else anyone who can guess the addresses could end us.  */
-          if (!c->rd1.active)
-            {
-              gq_dtls12_replay_update (&c->rd0, rec->seq);
-              handle_alert (c, rec->body);
-            }
+          /* Unauthenticated: ignored (RFC 6347 section 4.1.2.7).  */
           break;
         default:
           break;

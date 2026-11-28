@@ -214,6 +214,18 @@ typedef struct gq_conn_events
      on a connection that starts in that version; a server refuses it
      otherwise and the handshake runs in full.  */
   void (*ticket) (void *user, const gq_tls_ticket *ticket, uint32_t version);
+  /* Client: certificate validation.  Optional.  If set it is called in
+     place of the check against gq_tls_config.trust (which may then be
+     NULL), with the server's chain (leaf first, N certificates) and the
+     name the connection was configured with, NULL when no SNI was given.
+     Return 0 to accept the chain; nonzero refuses it and closes the
+     connection with a bad_certificate crypto error.  It runs during the
+     handshake and must not call back into the connection.  The chain is
+     valid only for the duration of the call.  Accepting everything defeats
+     the authentication of the server: use it for pinning, debugging and
+     tests.  Not used by servers.  */
+  int (*verify_peer) (void *user, const gq_slice *chain, size_t n,
+                      const char *server_name);
 } gq_conn_events;
 
 /* The congestion controller (gq_conn_config.congestion_control).  Both run
@@ -345,7 +357,8 @@ typedef struct gq_conn_config
      is how many bytes of the data of each CRYPTO, STREAM, DATAGRAM and
      NEW_TOKEN frame to include, as hex, in the events that carry frames; 0,
      the default, logs their lengths and none of the bytes, which can be
-     secret or personal.  */
+     secret or personal.  Nonzero also logs stateless reset tokens, which
+     are secrets (whoever has one can end the connection).  */
   gq_qlog_fn qlog;
   void *qlog_user;
   int qlog_importance;
@@ -582,9 +595,14 @@ typedef struct gq_conn_router
                       const uint8_t token[GQ_RESET_TOKEN_LEN]);
 } gq_conn_router;
 
-/* The peer sent a stateless reset that the endpoint matched to this
-   connection: it ends (draining), reported through the closed event.  */
-void gq_conn_stateless_reset (gq_conn *c, uint64_t now_us);
+/* A datagram ending in TOKEN arrived for no connection, and the endpoint
+   found that TOKEN was given for an ID of this one.  If the ID is one in use
+   (RFC 9000 section 10.3.1: the tokens of IDs not used, or retired, are not
+   looked for) it is a stateless reset: the connection ends (draining),
+   reported through the closed event, and 1 is returned.  Otherwise nothing
+   happens and 0 is returned.  */
+int gq_conn_stateless_reset (gq_conn *c, uint64_t now_us,
+                             const uint8_t token[GQ_RESET_TOKEN_LEN]);
 
 void gq_conn_set_router (gq_conn *c, const gq_conn_router *router);
 
@@ -616,6 +634,15 @@ int gq_conn_stream_finish (gq_conn *c, uint64_t id);
    sending (STOP_SENDING).  */
 int gq_conn_stream_reset (gq_conn *c, uint64_t id, uint64_t error);
 int gq_conn_stream_stop_sending (gq_conn *c, uint64_t id, uint64_t error);
+
+/* Withhold the receive credit of one stream (flow control, RFC 9000
+   section 4.1).  Data keeps arriving until the peer has used what it was
+   granted, and is delivered as usual; the limit is not raised meanwhile, so the
+   peer stops.  Other streams and the connection's own credit are not
+   affected.  Clearing HOLD raises the limit again from what has been
+   delivered.  An application that cannot take more of a stream uses this
+   instead of buffering without bound.  */
+int gq_conn_stream_hold (gq_conn *c, uint64_t id, int hold);
 
 /* Room left in the send buffer of a stream.  */
 size_t gq_conn_stream_room (const gq_conn *c, uint64_t id);

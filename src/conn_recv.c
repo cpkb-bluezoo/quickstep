@@ -116,9 +116,13 @@ static int
 derive_next_read (gq_conn *c)
 {
   gq_packet_keys *cur = &c->sp[SP_APP].rk;
-  int r = gq_packet_keys_update (c->version, cur, c->rsec, c->rsec_len,
-                                 c->rsec_next, &c->rk_next);
+  int r;
 
+  /* The next keys, made ahead: they have ciphers of their own if the keys
+     they follow do, and share the header protection one.  */
+  gq_packet_keys_wipe (&c->rk_next);
+  r = gq_packet_keys_update (c->version, cur, c->rsec, c->rsec_len,
+                             c->rsec_next, &c->rk_next);
   c->have_rk_next = r == GQ_OK;
   return r;
 }
@@ -140,13 +144,13 @@ conn_install_keys (gq_conn *c, const gq_tls_secret *s)
         }
       if (s->dir == GQ_DIR_WRITE && c->role == GQ_ROLE_CLIENT)
         {
-          c->early_wk = k;
+          gq_packet_keys_move (&c->early_wk, &k);
           c->have_early_wk = 1;
           ql_key_updated (c, GQ_LEVEL_EARLY, GQ_DIR_WRITE, "tls");
         }
       else if (s->dir == GQ_DIR_READ && c->role == GQ_ROLE_SERVER)
         {
-          c->early_rk = k;
+          gq_packet_keys_move (&c->early_rk, &k);
           c->have_early_rk = 1;
           ql_key_updated (c, GQ_LEVEL_EARLY, GQ_DIR_READ, "tls");
         }
@@ -163,10 +167,15 @@ conn_install_keys (gq_conn *c, const gq_tls_secret *s)
   ql_key_updated (c, s->level, s->dir, "tls");
   if (s->dir == GQ_DIR_READ)
     {
-      c->sp[sp].rk = k;
+      gq_packet_keys_move (&c->sp[sp].rk, &k);
       c->sp[sp].have_rk = 1;
       if (sp == SP_APP)
         {
+          /* These keys protect the packets of the whole connection: keep
+             their ciphers open.  (Not being able to is no matter: they are
+             set up for each packet then.)  Initial, Handshake and 0-RTT keys
+             protect a handful, and are not worth it.  */
+          gq_packet_keys_prepare (&c->sp[sp].rk);
           memcpy (c->rsec, s->secret, s->len);
           c->rsec_len = s->len;
           derive_next_read (c);
@@ -174,10 +183,11 @@ conn_install_keys (gq_conn *c, const gq_tls_secret *s)
     }
   else
     {
-      c->sp[sp].wk = k;
+      gq_packet_keys_move (&c->sp[sp].wk, &k);
       c->sp[sp].have_wk = 1;
       if (sp == SP_APP)
         {
+          gq_packet_keys_prepare (&c->sp[sp].wk);
           if (c->have_early_wk)
             ql_key_discarded (c, GQ_LEVEL_EARLY, GQ_DIR_WRITE, 0, 0, "tls");
           if (c->role == GQ_ROLE_SERVER && !c->handshake_complete)
@@ -204,7 +214,7 @@ write_key_update (gq_conn *c, int remote)
   if (gq_packet_keys_update (c->version, &s->wk, c->wsec, c->wsec_len,
                              next_secret, &next) != GQ_OK)
     return GQ_ERR_CRYPTO;
-  s->wk = next;
+  gq_packet_keys_move (&s->wk, &next);
   memcpy (c->wsec, next_secret, c->wsec_len);
   c->w_phase ^= 1;
   c->w_first_pn = s->next_pn;
@@ -233,11 +243,11 @@ rotate_read_keys (gq_conn *c, uint64_t pn)
 {
   space *s = &c->sp[SP_APP];
 
-  c->rk_prev = s->rk;
+  gq_packet_keys_move (&c->rk_prev, &s->rk);
   c->have_rk_prev = 1;
   /* Kept for reordered packets, but not for long (RFC 9001 section 6.5).  */
   c->rk_prev_until = c->now + 3 * conn_pto_base (c, SP_APP);
-  s->rk = c->rk_next;
+  gq_packet_keys_move (&s->rk, &c->rk_next);
   memcpy (c->rsec, c->rsec_next, c->rsec_len);
   c->r_phase ^= 1;
   c->r_first_pn = pn;
@@ -300,6 +310,14 @@ cid_store (gq_conn *c, const gq_frame *f)
   size_t i, active = 0;
   pcid *slot = NULL;
 
+  /* RFC 9000 section 19.15: packets sent to a zero-length ID leave nothing
+     to switch to or retire.  */
+  if (c->dcid.len == 0)
+    {
+      conn_fail (c, GQ_QERR_PROTOCOL_VIOLATION,
+                 "NEW_CONNECTION_ID with a zero-length ID in use");
+      return 1;
+    }
   if (NC->retire_prior_to > NC->seq || NC->cid_len == 0)
     {
       conn_fail (c, GQ_QERR_FRAME_ENCODING, "bad NEW_CONNECTION_ID");
@@ -383,6 +401,15 @@ cid_retire (gq_conn *c, uint64_t seq)
   for (i = 0; i < MAX_LCID; i++)
     if (c->l[i].used && c->l[i].seq == seq)
       {
+        /* RFC 9000 section 19.16: one we have not sent is as unissued as
+           one never made.  Replacements are made as IDs are retired, so
+           without this a peer could retire them in a chain, each costing a
+           mint, though it has been told of none of them.  */
+        if (!c->l[i].sent)
+          {
+            conn_fail (c, GQ_QERR_PROTOCOL_VIOLATION, "retired unsent ID");
+            return 1;
+          }
         c->l[i].used = 0;
         conn_cid_retired (c, &c->l[i].cid);
         break;
@@ -415,6 +442,14 @@ on_frame (void *user, const gq_frame *f)
       conn_fail (c, GQ_QERR_PROTOCOL_VIOLATION, "frame not allowed here");
       return 1;
     }
+  /* RFC 9000 sections 12.4 and 12.5: only the transport kind of
+     CONNECTION_CLOSE (0x1c) is allowed in Initial and Handshake packets.  */
+  if (sp != SP_APP && f->type == GQ_FRAME_CONNECTION_CLOSE
+      && f->u.connection_close.application)
+    {
+      conn_fail (c, GQ_QERR_PROTOCOL_VIOLATION, "frame not allowed here");
+      return 1;
+    }
   if (c->rx_early
       && (f->type == GQ_FRAME_ACK || f->type == GQ_FRAME_CRYPTO
           || f->type == GQ_FRAME_NEW_TOKEN
@@ -428,6 +463,11 @@ on_frame (void *user, const gq_frame *f)
     {
     case GQ_FRAME_PADDING:
     case GQ_FRAME_PING:
+      /* A PING in Initial, before the handshake finishes, is the client's
+         probe: its timer ran out without hearing from this server.  */
+      if (f->type == GQ_FRAME_PING && c->role == GQ_ROLE_SERVER
+          && sp == SP_INITIAL && !c->handshake_complete)
+        c->client_probed = 1;
       return 0;
     case GQ_FRAME_PATH_RESPONSE:
       conn_path_on_response (c, f->u.path_challenge.data, c->now);
@@ -449,6 +489,19 @@ on_frame (void *user, const gq_frame *f)
         u.level = sp == SP_INITIAL ? GQ_LEVEL_INITIAL
                 : sp == SP_HANDSHAKE ? GQ_LEVEL_HANDSHAKE
                 : GQ_LEVEL_APPLICATION;
+        c->pkt_crypto = 1;
+        /* A ClientHello the server has already seen, said again, is the
+           same probe as a PING: quic-go retransmits it without one.  */
+        if (c->role == GQ_ROLE_SERVER && sp == SP_INITIAL
+            && !c->handshake_complete)
+          {
+            uint64_t end = f->u.crypto.offset + f->u.crypto.data.len;
+
+            if (end <= c->initial_crypto_end)
+              c->client_probed = 1;
+            if (end > c->initial_crypto_end)
+              c->initial_crypto_end = end;
+          }
         if (c->sp[sp].discarded || c->tls == NULL)
           return 0;
         r = gq_rstream_push (&c->sp[sp].cr, f->u.crypto.offset,
@@ -500,6 +553,30 @@ on_frame (void *user, const gq_frame *f)
         info.reason = f->u.connection_close.reason.data;
         info.reason_len = f->u.connection_close.reason.len;
         x->closing = 1;
+        /* Handshake (and Initial) can only send APPLICATION_ERROR for an
+           application close.  The code itself follows in the 1-RTT packet
+           of this datagram; remember this until the datagram is done.
+           The reason is copied: a replayed packet is freed first.
+           Return 0 so parsing this packet is not a handler failure:
+           the connection is not closing until the datagram has been read.  */
+        if ((!info.application && info.error == GQ_QERR_APPLICATION
+             && !c->rx_close_set)
+            || (info.application && c->rx_close_set
+                && !c->rx_close.application))
+          {
+            size_t n = info.reason_len;
+
+            if (n > sizeof c->rx_close_reason)
+              n = sizeof c->rx_close_reason;
+            if (n && info.reason)
+              memcpy (c->rx_close_reason, info.reason, n);
+            info.reason_len = n;
+            info.reason = (const uint8_t *) c->rx_close_reason;
+            c->rx_close = info;
+            c->rx_close_set = 1;
+            return 0;
+          }
+        c->rx_close_set = 0;
         conn_enter_closing (c, &info, 1);
         return 1;
       }
@@ -598,6 +675,10 @@ note_received (gq_conn *c, int sp, uint64_t pn, int ae, uint64_t now)
     }
   if (!ae)
     return;
+  /* The server keeps Handshake keys to read a late packet, and does not
+     acknowledge it: the peer has dropped its own keys.  */
+  if (sp == SP_HANDSHAKE && c->role == GQ_ROLE_SERVER && c->handshake_confirmed)
+    return;
   s->ack_pending = 1;
   s->ae_since_ack++;
   /* A packet marked CE is acknowledged at once, so the peer hears of the
@@ -623,21 +704,17 @@ is_our_cid (const gq_conn *c, const uint8_t *cid, size_t len)
 static int
 stateless_reset_check (gq_conn *c, const uint8_t *data, size_t len)
 {
-  size_t i;
-
   if (len < GQ_STATELESS_RESET_MIN_LEN)
     return 0;
-  for (i = 0; i < MAX_PCID; i++)
-    if (c->p[i].used && c->p[i].has_token
-        && gq_stateless_reset_match (data, len, c->p[i].token))
-      {
-        gq_conn_close_info info;
+  if (conn_reset_token_live (c, data + len - GQ_RESET_TOKEN_LEN))
+    {
+      gq_conn_close_info info;
 
-        memset (&info, 0, sizeof info);
-        info.source = GQ_CLOSE_RESET;
-        conn_enter_closing (c, &info, 1);
-        return 1;
-      }
+      memset (&info, 0, sizeof info);
+      info.source = GQ_CLOSE_RESET;
+      conn_enter_closing (c, &info, 1);
+      return 1;
+    }
   return 0;
 }
 
@@ -755,6 +832,11 @@ recv_retry (gq_conn *c, const gq_long_header *h, const uint8_t *pkt, size_t len)
       || !is_our_cid (c, h->dcid.data, h->dcid.len)
       || s->discarded)
     return 0;
+  /* RFC 9000 section 17.2.5.2: a Retry must name another ID than the one the
+     Initial it answers was sent to.  */
+  if (h->scid.len == c->initial_dcid.len
+      && memcmp (h->scid.data, c->initial_dcid.data, h->scid.len) == 0)
+    return 0;
   if (gq_retry_verify (h, pkt, len, c->initial_dcid.data,
                        c->initial_dcid.len) != GQ_OK)
     return 0;
@@ -778,6 +860,10 @@ recv_retry (gq_conn *c, const gq_long_header *h, const uint8_t *pkt, size_t len)
   s->probes = 0;
   s->loss_time = 0;
   c->pto_count = 0;
+  /* The server discarded 0-RTT as well.  Send it again as 0-RTT, and do
+     not leave it counting against the window until loss detection, which
+     would be after the handshake and so at 1-RTT.  */
+  conn_discard_early_sent (c);
   return 1;
 }
 
@@ -815,6 +901,8 @@ recv_vn (gq_conn *c, const gq_long_header *h)
     conn_abandon (c, GQ_QERR_INTERNAL, "cannot restart");
   return 1;
 }
+
+static int count_failed (gq_conn *c);
 
 /* Server: a 0-RTT packet (RFC 9001 section 4.6).  It is a packet of the
    application data space, protected with the early keys the handshake
@@ -863,7 +951,8 @@ recv_early (gq_conn *c, uint64_t now, uint8_t *pkt, const gq_long_header *h)
   if (r != GQ_OK)
     {
       drop_long (c, h, "decryption_failure");
-      return 0;
+      /* RFC 9001 section 6.6: counted across all keys, like the others.  */
+      return r == GQ_ERR_CRYPTO && count_failed (c);
     }
   if (pn < s->recv_floor || gq_ranges_contains (&s->recv, pn))
     {
@@ -882,8 +971,8 @@ recv_early (gq_conn *c, uint64_t now, uint8_t *pkt, const gq_long_header *h)
 }
 
 /* RFC 9001 section 6.6: packets that fail authentication are counted for the
-   whole connection; past the integrity limit of the AEAD the connection is
-   closed.  Returns 1 if it was.  */
+   whole connection, across all keys; past the integrity limit of the AEAD the
+   connection is closed.  Returns 1 if it was.  */
 static int
 count_failed (gq_conn *c)
 {
@@ -955,10 +1044,6 @@ recv_long (gq_conn *c, uint64_t now, uint8_t *pkt, size_t rem, size_t dgram,
         }
       return ok;
     }
-  if (c->role == GQ_ROLE_SERVER && !c->got_first_initial
-      && h.version != c->version && h.type == GQ_PKT_INITIAL
-      && gq_version_supported (h.version) && conn_version_listed (c, h.version))
-    c->version = c->orig_version = h.version;	/* Serve what was asked.  */
   if (h.version != c->version)
     {
       /* Only Initial packets may differ, and only during a compatible
@@ -978,13 +1063,17 @@ recv_long (gq_conn *c, uint64_t now, uint8_t *pkt, size_t rem, size_t dgram,
         }
       else if (c->role == GQ_ROLE_SERVER)
         {
-          if (!c->switched || h.version != c->orig_version
-              || !c->have_orig_rk)
+          if (!c->got_first_initial && gq_version_supported (h.version)
+              && conn_version_listed (c, h.version))
+            ;	/* Trial keys use h.version; commit after decrypt.  */
+          else if (!c->switched || h.version != c->orig_version
+                   || !c->have_orig_rk)
             {
               drop_long (c, &h, "unsupported");
               return 0;
             }
-          rk = &c->orig_rk;
+          else
+            rk = &c->orig_rk;
         }
       else if (c->switched || c->sp[SP_HANDSHAKE].have_rk
                || !conn_version_listed (c, h.version)
@@ -1041,27 +1130,37 @@ recv_long (gq_conn *c, uint64_t now, uint8_t *pkt, size_t rem, size_t dgram,
       drop_long (c, &h, "invalid");
       return 0;
     }
+  /* RFC 9000 section 17.2.2: a server sends no token in an Initial, and a
+     client that receives one discards the packet.  */
+  if (c->role == GQ_ROLE_CLIENT && h.type == GQ_PKT_INITIAL && h.token.len)
+    {
+      drop_long (c, &h, "invalid");
+      return 0;
+    }
   sp = h.type == GQ_PKT_INITIAL ? SP_INITIAL : SP_HANDSHAKE;
   if (c->role == GQ_ROLE_SERVER && sp == SP_INITIAL && !c->got_first_initial)
     {
+      uint32_t serve_ver = c->version;
+
       if (dgram < GQ_MIN_INITIAL_DATAGRAM || h.dcid.len < 8)
         {
           drop_long (c, &h, "invalid");
           return 0;
         }
-      if (conn_server_start (c, h.dcid.data, h.dcid.len, h.scid.data,
-                             h.scid.len) != GQ_OK)
+      if (h.version != c->version && gq_version_supported (h.version)
+          && conn_version_listed (c, h.version))
+        serve_ver = h.version;
+      if (conn_server_initial_keys (c, serve_ver, h.dcid.data, h.dcid.len)
+          != GQ_OK)
         {
-          drop_long (c, &h, "internal_error");
-          conn_fail (c, GQ_QERR_INTERNAL, "cannot start handshake");
+          drop_long (c, &h, "key_unavailable");
           return 0;
         }
-      if (c->peer_addr_validated)
-        ql_peer_validated (c);
     }
-  if (c->role == GQ_ROLE_SERVER && !c->got_first_initial)
+  if (c->role == GQ_ROLE_SERVER && !c->got_first_initial && sp != SP_INITIAL)
     {
-      /* A Handshake packet ahead of the Initial that starts us.  */
+      /* A Handshake packet ahead of the Initial that starts us.  (The Initial
+         itself goes on, with trial keys, to be authenticated.)  */
       qlog_hdr q;
       int k = 0;
 
@@ -1083,13 +1182,20 @@ recv_long (gq_conn *c, uint64_t now, uint8_t *pkt, size_t rem, size_t dgram,
     }
   if (!is_our_cid (c, h.dcid.data, h.dcid.len)
       && !(c->role == GQ_ROLE_SERVER && sp == SP_INITIAL
-           && h.dcid.len == c->initial_dcid.len
-           && memcmp (h.dcid.data, c->initial_dcid.data, h.dcid.len) == 0))
+           && (!c->got_first_initial	/* The trial keys came from this DCID.  */
+               || (h.dcid.len == c->initial_dcid.len
+                   && memcmp (h.dcid.data, c->initial_dcid.data,
+                              h.dcid.len) == 0))))
     {
       drop_long (c, &h, "connection_unknown");
       return 0;
     }
-  if (c->dcid_set && (c->role == GQ_ROLE_SERVER || c->got_peer_packet)
+  /* Until an Initial carrying CRYPTO settles it, a client accepts a new
+     Source Connection ID on an Initial: a Retry's is provisional, and so
+     is an acknowledgement-only Initial (RFC 9000 section 7.2).  */
+  if (c->dcid_set
+      && (c->role == GQ_ROLE_SERVER || c->got_peer_packet)
+      && !(c->role == GQ_ROLE_CLIENT && sp == SP_INITIAL && !c->scid_settled)
       && (h.scid.len != c->dcid.len
           || memcmp (h.scid.data, c->dcid.data, h.scid.len)))
     {
@@ -1124,8 +1230,26 @@ recv_long (gq_conn *c, uint64_t now, uint8_t *pkt, size_t rem, size_t dgram,
     }
   if (r != GQ_OK)
     {
+      if (c->role == GQ_ROLE_SERVER && sp == SP_INITIAL && !c->got_first_initial)
+        conn_server_initial_abort (c);
       drop_long (c, &h, "decryption_failure");
       return r == GQ_ERR_CRYPTO && count_failed (c);
+    }
+  if (c->role == GQ_ROLE_SERVER && sp == SP_INITIAL && !c->got_first_initial)
+    {
+      if (h.version != c->version && gq_version_supported (h.version)
+          && conn_version_listed (c, h.version))
+        c->version = c->orig_version = h.version;
+      if (conn_server_start (c, h.dcid.data, h.dcid.len, h.scid.data,
+                             h.scid.len) != GQ_OK)
+        {
+          conn_server_initial_abort (c);
+          drop_long (c, &h, "internal_error");
+          conn_fail (c, GQ_QERR_INTERNAL, "cannot start handshake");
+          return 0;
+        }
+      if (c->peer_addr_validated)
+        ql_peer_validated (c);
     }
   if (pn < s->recv_floor || gq_ranges_contains (&s->recv, pn))
     {
@@ -1142,21 +1266,42 @@ recv_long (gq_conn *c, uint64_t now, uint8_t *pkt, size_t rem, size_t dgram,
       s->rk = sk;
       s->wk = ck;
     }
-  if (c->role == GQ_ROLE_CLIENT && !c->got_peer_packet)
-    {
-      /* The server picked its own connection ID: use it from now on.  */
-      c->dcid.len = (uint8_t) h.scid.len;
-      memcpy (c->dcid.data, h.scid.data, h.scid.len);
-      c->p[0].cid = c->dcid;
-    }
   c->got_peer_packet = 1;
   ql_rx_cid (c, h.dcid.data, h.dcid.len);
   if (sp == SP_HANDSHAKE)
     ql_handshake_started (c);
   log_long (c, &h, pkt, pn, poff, plen);
-  if (process_payload (c, sp, pkt + poff, plen, &ae, NULL) != 0)
-    return 1;
-  note_received (c, sp, pn, ae, now);
+  {
+    int nonprobing = 0, highest;
+
+    c->pkt_crypto = 0;
+    highest = !s->have_recv || pn > s->largest_recv;
+    if (process_payload (c, sp, pkt + poff, plen, &ae, &nonprobing) != 0)
+      return 1;
+    /* Each server Initial that decrypts may move the destination
+       connection ID; the first that carries CRYPTO settles it.  */
+    if (c->role == GQ_ROLE_CLIENT && sp == SP_INITIAL && !c->scid_settled)
+      {
+        if (h.scid.len != c->dcid.len
+            || memcmp (h.scid.data, c->dcid.data, c->dcid.len) != 0)
+          {
+            c->dcid.len = (uint8_t) h.scid.len;
+            memcpy (c->dcid.data, h.scid.data, h.scid.len);
+            c->p[0].cid = c->dcid;
+          }
+        if (c->pkt_crypto)
+          c->scid_settled = 1;
+      }
+    note_received (c, sp, pn, ae, now);
+    /* A Handshake packet after the handshake finished still decrypts
+       until HANDSHAKE_DONE is acknowledged.  While the server is still on
+       the path the handshake used, a new address on it is a migration like
+       one on a 1-RTT packet.  After the server has moved, a late Handshake
+       packet from the old address is not another migration.  */
+    if (sp == SP_HANDSHAKE && c->role == GQ_ROLE_SERVER
+        && c->handshake_confirmed && c->paths[c->cur_path].initial)
+      conn_path_after_packet (c, now, nonprobing, highest);
+  }
   if (c->role == GQ_ROLE_SERVER && sp == SP_HANDSHAKE)
     {
       /* The client has proven it can receive at its address, and has
@@ -1296,6 +1441,7 @@ recv_short (gq_conn *c, uint64_t now, uint8_t *pkt, size_t rem, size_t *used)
     return 1;
   note_received (c, SP_APP, pn, ae, now);
   conn_spin_received (c, (pkt[0] >> 5) & 1, highest);
+  conn_cid_peer_using (c, h.dcid.data, h.dcid.len);
   conn_path_after_packet (c, now, nonprobing, highest);
   return 1;
 failed:
@@ -1379,6 +1525,15 @@ conn_replay_held (gq_conn *c)
     }
   while (progress && c->state < GQ_CONN_CLOSING);
   c->replaying = 0;
+  if (c->rx_close_set && c->state < GQ_CONN_CLOSING)
+    {
+      gq_conn_close_info info = c->rx_close;
+
+      c->rx_close_set = 0;
+      conn_enter_closing (c, &info, 1);
+    }
+  else
+    c->rx_close_set = 0;
   if (c->state >= GQ_CONN_CLOSING)
     conn_held_free (c);
 }
@@ -1421,5 +1576,20 @@ conn_receive_datagram (gq_conn *c, uint64_t now, uint8_t *data, size_t len)
         }
       off += used;
     }
+  if (c->client_probed && c->state < GQ_CONN_CLOSING)
+    {
+      c->client_probed = 0;
+      conn_repeat_oldest (c, SP_INITIAL);
+      conn_repeat_oldest (c, SP_HANDSHAKE);
+    }
+  if (c->rx_close_set && c->state < GQ_CONN_CLOSING)
+    {
+      gq_conn_close_info info = c->rx_close;
+
+      c->rx_close_set = 0;
+      conn_enter_closing (c, &info, 1);
+    }
+  else
+    c->rx_close_set = 0;
   return GQ_OK;
 }

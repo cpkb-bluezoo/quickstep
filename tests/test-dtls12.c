@@ -156,6 +156,7 @@ ev_ticket (void *u, const gq_tls_ticket *t)
 
   s->tickets++;
   CHECK_EQ (gq_tls_session_store (&s->sess, t), GQ_OK);
+  CHECK_EQ (gq_tls_session_bind_server_name (&s->sess, "example.test"), GQ_OK);
   s->have_sess = 1;
   return 0;
 }
@@ -1161,6 +1162,68 @@ test_spoofed_cleartext_after_handshake (void)
 
 /* Two cleartext fragments of the same message that disagree are an attack
    or a corruption, not a reason to give up on the peer.  */
+/* A repeat of a message draws our last flight again, since it means the peer
+   did not get it.  Once keys are in use that must be a repeat the peer could
+   not have forged: a cleartext fragment is 25 bytes that anyone who knows the
+   addresses can send, and the flight it would draw is several kilobytes (the
+   server's tickets and Finished, a client's certificate chain).  */
+static void
+test_spoofed_duplicate_draws_no_flight (void)
+{
+  int target;
+
+  for (target = 0; target < 2; target++)
+    {
+      struct opts o;
+      struct net *n;
+      unsigned k;
+      int before;
+
+      memset (&o, 0, sizeof o);
+      n = net_new (&o);
+      CHECK (handshake (n, 20000));
+      run (n, 20000);
+      expect_ok (n);
+      before = n->s[target].sent;
+      for (k = 0; k < 10; k++)
+        {
+          uint8_t d[64];
+          size_t l = spoof_hs (d, 0, 0, k % 3, 0, 0, 7000 + k);
+
+          /* Long enough after the flight for it to be sent again.  */
+          n->now += 5000;
+          gq_dtls12_receive (n->s[target].d, d, l, n->now);
+        }
+      CHECK_EQ (n->s[target].sent, before);
+      CHECK_EQ (n->s[0].closed, 0);
+      CHECK_EQ (n->s[1].closed, 0);
+      net_free (n);
+    }
+}
+
+static void
+test_rd0_huge_sequence (void)
+{
+  struct opts o;
+  struct net *n;
+  uint8_t d[64];
+  size_t l;
+  int k;
+
+  memset (&o, 0, sizeof o);
+  n = net_new (&o);
+  CHECK_EQ (gq_dtls12_start (n->s[0].d, n->now), GQ_OK);
+  for (k = 0; k < 5; k++)
+    {
+      l = spoof_hs (d, 1, 0, 0, 0, 0, (uint64_t) 1 << 47);
+      gq_dtls12_receive (n->s[0].d, d, l, n->now + (uint64_t) k);
+    }
+  CHECK_EQ (n->s[0].closed, 0);
+  run (n, 20000);
+  expect_ok (n);
+  net_free (n);
+}
+
 static void
 test_spoofed_fragments_mid_handshake (void)
 {
@@ -1238,26 +1301,80 @@ test_warning_alerts (void)
           exchange (n, 3, 1);
           net_free (n);
 
-          /* The same at fatal level ends it, with the code.  */
+          /* Fatal in the clear is forged as easily as a warning: ignored.  */
           n = net_new (&o);
           if (target == 0)
             CHECK_EQ (gq_dtls12_start (n->s[0].d, n->now), GQ_OK);
           l = spoof_alert (d, 2, codes[i], 10 + i);
           gq_dtls12_receive (n->s[target].d, d, l, n->now);
-          CHECK_EQ (n->s[target].closed, 1);
-          CHECK_EQ (n->s[target].close_alert, (int) codes[i]);
-          CHECK (n->s[target].close_err < 0);
+          CHECK_EQ (n->s[target].closed, 0);
+          if (target == 0)
+            run (n, 20000);
+          else
+            CHECK (handshake (n, 20000));
+          expect_ok (n);
+          exchange (n, 3, 1);
           net_free (n);
         }
     }
 
-  /* close_notify at warning level is an orderly close.  */
+  /* close_notify in the clear is nobody's: before the keys it is a
+     datagram anyone can send, and ends nothing.  The handshake goes on.  */
   n = net_new (&o);
   CHECK_EQ (gq_dtls12_start (n->s[0].d, n->now), GQ_OK);
   l = spoof_alert (d, 1, 0, 30);
   gq_dtls12_receive (n->s[0].d, d, l, n->now);
-  CHECK_EQ (n->s[0].closed, 1);
-  CHECK_EQ (n->s[0].close_err, 0);
+  CHECK_EQ (n->s[0].closed, 0);
+  run (n, 20000);
+  expect_ok (n);
+  net_free (n);
+}
+
+static int
+drop_client_after_first (struct net *n, int from, int index, void *user)
+{
+  (void) n;
+  (void) user;
+  return from == 0 && index > 0;
+}
+
+/* A fatal alert in the clear is believed for as long as it can be: a peer
+   refusing our first flight has no keys to say so with.  Once the peer has
+   gone on past that (a message other than ClientHello or HelloVerifyRequest
+   from it), what is left to arrive unprotected is whatever anyone cared to
+   send, and it is ignored; a refusal then is learned by the retransmission
+   timer, or from a protected alert.  Without this anyone who knows the
+   addresses could end a handshake with a 15 byte datagram.  */
+static void
+test_cleartext_alert_window (void)
+{
+  struct opts o;
+  struct net *n;
+  uint8_t d[32];
+  size_t l;
+
+  memset (&o, 0, sizeof o);
+
+  /* A fatal alert in the clear is not believed: anyone can send one.  */
+  n = net_new (&o);
+  n->lose = drop_client_after_first;
+  CHECK_EQ (gq_dtls12_start (n->s[0].d, n->now), GQ_OK);
+  run (n, 200);
+  CHECK (n->s[1].sent > 0);
+  l = spoof_alert (d, 2, 42, 50);
+  gq_dtls12_receive (n->s[1].d, d, l, n->now);
+  CHECK_EQ (n->s[1].closed, 0);
+  net_free (n);
+
+  /* The client has its server's flight, so the first exchange is over.  */
+  n = net_new (&o);
+  n->lose = drop_client_after_first;
+  CHECK_EQ (gq_dtls12_start (n->s[0].d, n->now), GQ_OK);
+  run (n, 200);
+  CHECK (n->s[0].sent > 1);		/* It answered: its second flight.  */
+  l = spoof_alert (d, 2, 42, 51);
+  gq_dtls12_receive (n->s[0].d, d, l, n->now);
+  CHECK_EQ (n->s[0].closed, 0);
   net_free (n);
 }
 
@@ -1313,8 +1430,11 @@ main (void)
   test_client_auth ();
   test_noise ();
   test_spoofed_cleartext_after_handshake ();
+  test_spoofed_duplicate_draws_no_flight ();
+  test_rd0_huge_sequence ();
   test_spoofed_fragments_mid_handshake ();
   test_warning_alerts ();
+  test_cleartext_alert_window ();
   test_empty_send ();
   TST_DONE ();
 }

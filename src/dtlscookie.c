@@ -22,6 +22,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include <quickstep/status.h>
 #include <quickstep/policy.h>
@@ -38,7 +39,11 @@
 
 #define TAG_LEN 16
 #define CHECK_LEN 16
-#define COOKIE_VERSION 1
+#define COOKIE_VERSION 2
+#define COOKIE_VERSION_LEGACY 1
+#define COOKIE_ISSUED_LEN 8
+#define COOKIE_MAX_AGE_MS 120000ULL
+#define COOKIE_MAX_AHEAD_MS 60000ULL
 
 int
 gq_dtls_cookies_new (gq_dtls_cookies **out)
@@ -51,7 +56,7 @@ gq_dtls_cookies_new (gq_dtls_cookies **out)
   ck = calloc (1, sizeof *ck);
   if (ck == NULL)
     return GQ_ERR_NOMEM;
-  if (gq_random (ck->cur, sizeof ck->cur) != GQ_OK)
+  if (gq_random_key (ck->cur, sizeof ck->cur) != GQ_OK)
     {
       free (ck);
       return GQ_ERR_CRYPTO;
@@ -77,7 +82,7 @@ gq_dtls_cookies_rotate (gq_dtls_cookies *ck)
 
   if (ck == NULL)
     return GQ_ERR_INVAL;
-  TRY (gq_random (fresh, sizeof fresh));
+  TRY (gq_random_key (fresh, sizeof fresh));
   memcpy (ck->prev, ck->cur, sizeof ck->prev);
   memcpy (ck->cur, fresh, sizeof ck->cur);
   ck->have_prev = 1;
@@ -102,8 +107,25 @@ gq_dtls_cookies_set (gq_dtls_cookies *ck, const uint8_t cur[32],
 /* Cookie                                                             */
 /* ------------------------------------------------------------------ */
 
-/* version | suite | group | hash length | ClientHello1 hash | check | tag  */
+/* version | suite | group | hash length | ClientHello1 hash | check |
+   issued_ms (v2) | tag  */
 #define BODY_FIXED (1 + 2 + 2 + 1)
+
+static uint64_t
+cookie_now_ms (void)
+{
+  return (uint64_t) time (NULL) * 1000;
+}
+
+static int
+cookie_age_ok (uint64_t issued_ms)
+{
+  uint64_t now = cookie_now_ms ();
+
+  if (issued_ms > now)		/* From a clock ahead of ours.  */
+    return issued_ms - now <= COOKIE_MAX_AHEAD_MS;
+  return now - issued_ms <= COOKIE_MAX_AGE_MS;
+}
 
 static int
 tag_of (const uint8_t key[32], const uint8_t *binding, size_t bl,
@@ -125,13 +147,24 @@ tag_of (const uint8_t key[32], const uint8_t *binding, size_t bl,
 static int
 check_of (const uint8_t *random, gq_slice suites, uint8_t out[CHECK_LEN])
 {
-  uint8_t buf[32 + 512], h[32];
+  /* Incrementally, with no limit on the list: any length a ClientHello can
+     have is a legal one, and an error status here would come out of
+     gq_dtls_listen as if its caller had passed bad arguments.  */
+  gq_transcript *tr;
+  uint8_t h[32];
+  int r;
 
-  if (suites.len > 512)
-    return GQ_ERR_RANGE;
-  memcpy (buf, random, 32);
-  memcpy (buf + 32, suites.data, suites.len);
-  TRY (gq_hash_compute (GQ_HASH_SHA256, buf, 32 + suites.len, h, 32));
+  r = gq_transcript_new (&tr, GQ_HASH_SHA256);
+  if (r != GQ_OK)
+    return r;
+  r = gq_transcript_update (tr, random, 32);
+  if (r == GQ_OK)
+    r = gq_transcript_update (tr, suites.data, suites.len);
+  if (r == GQ_OK)
+    r = gq_transcript_hash (tr, h, 32);
+  gq_transcript_free (tr);
+  if (r != GQ_OK)
+    return r;
   memcpy (out, h, CHECK_LEN);
   return GQ_OK;
 }
@@ -161,6 +194,14 @@ make_cookie (const gq_dtls_cookies *ck, const uint8_t *binding, size_t bl,
   n += c->hlen;
   memcpy (out + n, c->check, CHECK_LEN);
   n += CHECK_LEN;
+  {
+    uint64_t issued = cookie_now_ms ();
+    size_t i;
+
+    for (i = 0; i < COOKIE_ISSUED_LEN; i++)
+      out[n + i] = (uint8_t) (issued >> (8 * (COOKIE_ISSUED_LEN - 1 - i)));
+    n += COOKIE_ISSUED_LEN;
+  }
   TRY (tag_of (ck->cur, binding, bl, out, n, out + n));
   *out_len = n + TAG_LEN;
   return GQ_OK;
@@ -175,12 +216,15 @@ open_cookie (const gq_dtls_cookies *ck, const uint8_t *binding, size_t bl,
   size_t n, hl;
   int ok = 0;
 
-  if (s.len < BODY_FIXED + CHECK_LEN + TAG_LEN || s.data[0] != COOKIE_VERSION)
+  if (s.len < BODY_FIXED + CHECK_LEN + TAG_LEN
+      || (s.data[0] != COOKIE_VERSION && s.data[0] != COOKIE_VERSION_LEGACY))
     return 0;
   hl = s.data[5];
   if (hl != 32 && hl != 48)
     return 0;
   n = BODY_FIXED + hl + CHECK_LEN;
+  if (s.data[0] == COOKIE_VERSION)
+    n += COOKIE_ISSUED_LEN;
   if (s.len != n + TAG_LEN)
     return 0;
   if (tag_of (ck->cur, binding, bl, s.data, n, tag) == GQ_OK
@@ -192,6 +236,16 @@ open_cookie (const gq_dtls_cookies *ck, const uint8_t *binding, size_t bl,
     ok = 1;
   if (!ok)
     return 0;
+  if (s.data[0] == COOKIE_VERSION)
+    {
+      uint64_t issued = 0;
+      size_t i, off = BODY_FIXED + hl + CHECK_LEN;
+
+      for (i = 0; i < COOKIE_ISSUED_LEN; i++)
+        issued = (issued << 8) | s.data[off + i];
+      if (!cookie_age_ok (issued))
+        return 0;
+    }
   c->suite = (uint16_t) (((unsigned) s.data[1] << 8) | s.data[2]);
   c->group = (uint16_t) (((unsigned) s.data[3] << 8) | s.data[4]);
   c->hlen = hl;
@@ -376,7 +430,8 @@ gq_dtls_listen (gq_dtls_cookies *ck, const gq_tls_server_config *config,
   const uint16_t *suites, *groups;
   size_t ns, ng, i, n;
   int complete;
-  uint8_t cookie[BODY_FIXED + GQ_MAX_HASH_LEN + CHECK_LEN + TAG_LEN];
+  uint8_t cookie[BODY_FIXED + GQ_MAX_HASH_LEN + CHECK_LEN + COOKIE_ISSUED_LEN
+                 + TAG_LEN];
   size_t cookie_len;
   uint8_t hrr[GQ_DTLS_HRR_MAX];
   size_t hrr_len;

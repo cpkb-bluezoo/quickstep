@@ -472,6 +472,13 @@ process_ack (gq_dtls *c, gq_slice body, int cleartext)
 {
   if (!c->fl.active)
     return;
+  /* The only records a client sends in the clear are ClientHellos, and
+     those are acknowledged by the ServerHello (or HelloRetryRequest), never
+     by an ACK.  The numbers are predictable and a cleartext ACK costs
+     nothing to forge, so one must not end the flight: if the ServerHello
+     were then lost the client would never send again.  */
+  if (cleartext)
+    return;
   c->ack_clear = cleartext;
   if (gq_dtls_acks (body, on_ack_rec, c) == GQ_OK)
     fl_check_done (c);
@@ -566,7 +573,7 @@ sink_secret (void *u, const gq_tls_secret *s)
     return 1;
   if (s->dir == GQ_DIR_READ)
     {
-      *pool_slot (c->rd, epoch) = tmp;
+      gq_dtls_epoch_move (pool_slot (c->rd, epoch), &tmp);
       c->have_rd = 1;
       if (s->level == GQ_LEVEL_APPLICATION)
         {
@@ -579,7 +586,7 @@ sink_secret (void *u, const gq_tls_secret *s)
     }
   else
     {
-      *pool_slot (c->wr, epoch) = tmp;
+      gq_dtls_epoch_move (pool_slot (c->wr, epoch), &tmp);
       if (s->level == GQ_LEVEL_APPLICATION)
         {
           if (epoch == 3)
@@ -593,7 +600,7 @@ sink_secret (void *u, const gq_tls_secret *s)
             }
         }
     }
-  gq_wipe (&tmp, sizeof tmp);
+  gq_dtls_epoch_wipe (&tmp);	/* Nothing left of it: it was moved.  */
   return 0;
 }
 
@@ -816,6 +823,12 @@ on_msg (void *u, unsigned type, gq_slice msg)
   r = gq_tls_feed (c->tls, x->level, &p, &l);
   if (r != GQ_OK)
     {
+      /* A cleartext message the engine took no harm from is discarded
+         (RFC 9147 section 4.1.2.7).  One that ended it cannot be: the
+         engine accepts nothing more, so the association is over, and the
+         peer is owed the alert.  */
+      if (x->unauth && !c->have_rd && !gq_tls_is_failed (c->tls))
+        return 0;
       fail (c, r, gq_tls_alert (c->tls));
       return 1;
     }
@@ -829,12 +842,14 @@ on_frag (void *u, const gq_dtls_hs_frag *f)
   gq_dtls *c = x->c;
   int d, ok = 0;
 
-  /* A cleartext message with something to say is only for as long as nothing
-     is protected yet; after that only a repeat of one already delivered is
-     of any use (it draws our flight again).  RFC 6347 section 4.1.2.7:
-     what cannot be authenticated is discarded, not fatal.  */
-  if (x->unauth && c->have_rd
-      && !((int16_t) (uint16_t) (f->message_seq - c->reasm.next_seq) < 0))
+  /* A cleartext message is only for as long as nothing is protected yet.
+     After that it is ignored, a repeat of one already delivered included:
+     acting on one (resending our flight, or acknowledging it) would let
+     anyone who knows the addresses draw kilobytes with 25 bytes.  A peer that
+     lost our flight resends its own, protected records, and our own timer
+     resends ours in any case.  RFC 9147 section 4.1.2.7: what cannot be
+     authenticated is discarded, not fatal.  */
+  if (x->unauth && c->have_rd)
     return 0;
   d = gq_dtls_reasm_push (&c->reasm, f, on_msg, x);
   if (d == GQ_ERR_HANDLER || c->closed)
@@ -864,7 +879,9 @@ on_frag (void *u, const gq_dtls_hs_frag *f)
       ok = 1;
       break;
     case GQ_DRX_DUPLICATE:
-      c->d_dup = 1;
+      if (!(x->unauth && !c->have_rd)
+          || f->message_seq < c->reasm.next_seq)
+        c->d_dup = 1;
       ok = 1;
       break;
     default:
@@ -889,6 +906,10 @@ process_hs (gq_dtls *c, enum gq_level level, gq_slice body, gq_dtls_recno rec)
   x.rec = rec;
   x.acked = 0;
   x.unauth = level == GQ_LEVEL_INITIAL;
+  /* Nothing in a cleartext record is acted on once protected ones can be
+     read (see on_frag), including by owing an ACK for it.  */
+  if (x.unauth && c->have_rd)
+    return;
   c->d_hs = 1;
   /* A malformed record is dropped; whatever it completed stays done.  */
   gq_dtls_hs_parse (body, c->reasm.max_len, on_frag, &x);
@@ -927,11 +948,7 @@ on_record (void *u, const gq_drec *rec)
           process_hs (c, GQ_LEVEL_INITIAL, rec->body, no);
           break;
         case GQ_DTLS_CT_ALERT:
-          /* Unauthenticated: honoured only while nothing is protected yet
-             (a server refusing our ClientHello), else it could be forged
-             by anyone who can guess the addresses.  */
-          if (!c->have_rd)
-            handle_alert (c, rec->body);
+          /* Unauthenticated: ignored (RFC 9147 section 4.1.2.7).  */
           break;
         case GQ_DTLS_CT_ACK:
           process_ack (c, rec->body, 1);
@@ -970,6 +987,12 @@ on_record (void *u, const gq_drec *rec)
           c->rx_cap = rec->body.len;
         }
       r = gq_dtls_deprotect (e, rec, c->rx, c->rx_cap, &type, &len, &seq);
+      if (r == GQ_ERR_PROTOCOL)
+        {
+          /* Too many forgeries under this key (RFC 9147 section 4.5.3).  */
+          fail (c, GQ_ERR_RANGE, -1);
+          return 1;
+        }
       if (r != GQ_OK)
         return 0;		/* Silently dropped.  */
       pt.data = c->rx;
@@ -984,9 +1007,12 @@ on_record (void *u, const gq_drec *rec)
           break;
         case GQ_DTLS_CT_APPLICATION_DATA:
           /* Not before the peer's Finished has been verified.  */
-          if (c->connected && e->epoch >= 3 && len > 0
-              && c->ev.data (c->ev.user, pt.data, pt.len))
-            fail (c, GQ_ERR_HANDLER, -1);
+          if (c->connected && e->epoch >= 3 && len > 0)
+            {
+              gq_tls_application_data (c->tls);
+              if (c->ev.data (c->ev.user, pt.data, pt.len))
+                fail (c, GQ_ERR_HANDLER, -1);
+            }
           break;
         case GQ_DTLS_CT_ALERT:
           handle_alert (c, pt);
@@ -1123,7 +1149,9 @@ gq_dtls_send (gq_dtls *c, const uint8_t *data, size_t len)
   r = put_record (c, c->wr_app, GQ_DTLS_CT_APPLICATION_DATA, data, len, NULL);
   if (r == GQ_OK)
     r = flush_dgram (c);
-  if (r != GQ_OK)
+  if (r == GQ_OK)
+    gq_tls_application_data (c->tls);
+  else
     {
       if (r == GQ_ERR_RANGE)
         send_alert (c, 1, GQ_ALERT_CLOSE_NOTIFY);

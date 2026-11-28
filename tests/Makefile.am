@@ -24,7 +24,7 @@ UNIT_TESTS = test-varint test-frame test-crypto test-policy test-trust \
   test-packet test-protect test-tparams test-kx test-mlkem test-mldsa test-sign \
   test-tlsmsg test-keysched test-tls-client test-record test-tlsconn test-tls-server \
   test-resume test-tickets test-early test-tls12ks test-record12 test-tls12 \
-  test-tls12conn test-dtlsrec test-dtlshs test-dtls test-dtls12rec test-dtls12 test-ranges test-stream test-tlsauto test-dtlsauto test-quiclb test-conn test-conn-int test-cc test-qlog test-token test-endpoint
+  test-tls12conn test-dtlsrec test-dtlshs test-dtls test-dtls12rec test-dtls12 test-ranges test-stream test-tlsauto test-dtlsauto test-quiclb test-conn test-conn-int test-cc test-qlog test-token test-endpoint test-replay
 
 TESTS = $(UNIT_TESTS)
 check_PROGRAMS = $(UNIT_TESTS)
@@ -50,6 +50,26 @@ test_mldsa_LDFLAGS = -static
 # vectors.
 test_mlkem_CFLAGS = $(AM_CFLAGS) $(LIBGCRYPT_CFLAGS)
 test_mlkem_LDADD = $(LDADD) $(LIBGCRYPT_LIBS)
+test_endpoint_CFLAGS = $(AM_CFLAGS) $(LIBGCRYPT_CFLAGS)
+test_endpoint_LDADD = $(LDADD) $(LIBGCRYPT_LIBS)
+# These count libgcrypt's allocations (tst-alloc.h) to see how many cipher
+# contexts a packet or a record opens.
+test_protect_CFLAGS = $(AM_CFLAGS) $(LIBGCRYPT_CFLAGS)
+test_protect_LDADD = $(LDADD) $(LIBGCRYPT_LIBS)
+# These read libgcrypt's random statistics (tst-rndstats.h) to see what a key
+# share or an HMAC asks of the generator.
+test_kx_CFLAGS = $(AM_CFLAGS) $(LIBGCRYPT_CFLAGS)
+test_kx_LDADD = $(LDADD) $(LIBGCRYPT_LIBS)
+test_crypto_CFLAGS = $(AM_CFLAGS) $(LIBGCRYPT_CFLAGS)
+test_crypto_LDADD = $(LDADD) $(LIBGCRYPT_LIBS)
+test_record_CFLAGS = $(AM_CFLAGS) $(LIBGCRYPT_CFLAGS)
+test_record_LDADD = $(LDADD) $(LIBGCRYPT_LIBS)
+test_record12_CFLAGS = $(AM_CFLAGS) $(LIBGCRYPT_CFLAGS)
+test_record12_LDADD = $(LDADD) $(LIBGCRYPT_LIBS)
+test_dtlsrec_CFLAGS = $(AM_CFLAGS) $(LIBGCRYPT_CFLAGS)
+test_dtlsrec_LDADD = $(LDADD) $(LIBGCRYPT_LIBS)
+test_dtls12rec_CFLAGS = $(AM_CFLAGS) $(LIBGCRYPT_CFLAGS)
+test_dtls12rec_LDADD = $(LDADD) $(LIBGCRYPT_LIBS)
 
 # It uses the library's internals, which a shared library does not export.
 test_conn_int_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/src
@@ -58,5 +78,7 @@ test_cc_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/src
 test_cc_LDFLAGS = -static
 test_qlog_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/src
 test_qlog_LDFLAGS = -static
+test_replay_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/src
+test_replay_LDFLAGS = -static
 
-EXTRA_DIST = tst-qkv.h tst-util.h tst-x509.h tst-fix12.h tst-tlspeer.h vectors.h vectors-tls.h vectors-resume.h vectors-mlkem.h vectors-mldsa.h tst-mldsa-cert.h tst-qlogcheck.h
+EXTRA_DIST = tst-alloc.h tst-rndstats.h tst-qkv.h tst-util.h tst-x509.h tst-fix12.h tst-tlspeer.h vectors.h vectors-tls.h vectors-resume.h vectors-mlkem.h vectors-mldsa.h tst-mldsa-cert.h tst-qlogcheck.h vectors-pss.h

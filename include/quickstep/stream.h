@@ -66,9 +66,10 @@ enum gq_send_state
 
 typedef struct gq_sstream
 {
-  uint8_t *buf;			/* Bytes [base, base + len).  */
+  uint8_t *buf;			/* A ring of CAP bytes, holding [base, base + len)
+				   from index HEAD on, wrapping round.  */
   size_t cap, limit;
-  size_t len;
+  size_t len, head;
   uint64_t base;		/* Everything below is acknowledged.  */
   uint64_t sent;		/* Next never-sent offset.  */
   uint64_t max_data;		/* Peer's flow control limit.  */
@@ -110,7 +111,8 @@ void gq_sstream_set_max (gq_sstream *s, uint64_t max);
 /* Choose the next chunk to send, at most MAX bytes.  On success returns 1
    and sets *OFF, *LEN, *FIN and *DATA, which points into the send buffer
    and stays valid until the next call that changes the stream; the chunk
-   counts as sent.  New data is limited by the peer's credit and, through
+   counts as sent, and may be shorter than MAX where the send buffer wraps
+   round (the next call gives the rest).  New data is limited by the peer's credit and, through
    CONN_CREDIT, by the connection-level credit still available (pass
    UINT64_MAX when not tracking it); *NEW_BYTES reports how much of the
    chunk was sent for the first time, for the connection's accounting.
@@ -164,7 +166,7 @@ typedef struct gq_rstream
   uint64_t max_sent;		/* Last credit put on the wire.  */
   uint64_t reset_err;
   uint64_t stop_err;
-  uint8_t final_known, fin_delivered, reset, discard;
+  uint8_t final_known, fin_delivered, reset, discard, hold;
   uint8_t stop_pending;
 } gq_rstream;
 
@@ -194,6 +196,12 @@ void gq_rstream_stop_lost (gq_rstream *s);
    the value to send in MAX_STREAM_DATA when there is one to announce.  */
 int gq_rstream_take_update (gq_rstream *s, uint64_t window, uint64_t *max);
 void gq_rstream_update_lost (gq_rstream *s, uint64_t max);
+
+/* Withhold credit: while HOLD is non-zero no new limit is announced, so the
+   peer stops when it has used what it was granted.  A grant that was lost is
+   still repeated.  Clearing it lets the window slide again from what has been
+   delivered.  */
+void gq_rstream_hold (gq_rstream *s, int hold);
 
 enum gq_recv_state gq_rstream_state (const gq_rstream *s);
 

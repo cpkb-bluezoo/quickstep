@@ -42,6 +42,7 @@ struct gq_tlsconn
   int status;			/* Why: 0 orderly, else a negative status.  */
   int close_sent;
   int ccs_sent;
+  int hello_seen;		/* A ClientHello has been sent or received.  */
   int early_active;		/* Client: early write keys are in use.  */
   size_t early_sent, early_max;
   size_t early_received, early_limit;
@@ -203,6 +204,14 @@ sink_ticket (void *u, const gq_tls_ticket *t)
 }
 
 static int
+sink_verify (void *u, const gq_slice *chain, size_t n, const char *name)
+{
+  gq_tlsconn *c = u;
+
+  return c->ev.verify_peer (c->ev.user, chain, n, name);
+}
+
+static int
 sink_alert (void *u, unsigned code)
 {
   gq_tlsconn *c = u;
@@ -231,7 +240,7 @@ conn_alloc (const gq_tlsconn_events *events, int server)
   gq_record_init (&c->rec);
   if (server)
     gq_record_set_server (&c->rec);
-  gq_record_allow_ccs (&c->rec, 1);
+  gq_record_allow_ccs (&c->rec, 0);	/* Not before the first hello.  */
   c->ev = *events;
   c->rekey_after = events->rekey_records ? events->rekey_records
                                          : GQ_REC_REKEY_ADVISED;
@@ -259,6 +268,8 @@ gq_tlsconn_client_new (gq_tlsconn **out, const gq_tls_config *config,
   c = conn_alloc (events, 0);
   if (c == NULL)
     return GQ_ERR_NOMEM;
+  if (events->verify_peer)
+    c->sink.verify_peer = sink_verify;
   c->early_max = config->resume ? config->resume->max_early_data : 0;
   r = gq_tls_client_new (&c->tls, config, &c->sink);
   if (r != GQ_OK)
@@ -323,6 +334,7 @@ gq_tlsconn_start (gq_tlsconn *c)
   if (c->server)		/* Servers wait for the ClientHello.  */
     return GQ_OK;
   r = gq_tls_start (c->tls);
+  c->hello_seen = 1;
   if (r != GQ_OK)
     finish (c, r, gq_tls_alert (c->tls));
   return r;
@@ -343,6 +355,7 @@ on_record (void *u, unsigned type, const uint8_t *data, size_t len)
   switch (type)
     {
     case GQ_CT_HANDSHAKE:
+      c->hello_seen = 1;
       r = gq_tls_feed (c->tls, c->read_level, &p, &l);
       if (r != GQ_OK)
         {
@@ -355,7 +368,7 @@ on_record (void *u, unsigned type, const uint8_t *data, size_t len)
          and we advertised none).  */
       if (c->server && !c->connected && gq_tls_early_data_offered (c->tls)
           && gq_record_skip_budget (&c->rec) == 0)
-        gq_record_set_skip_budget (&c->rec, GQ_REC_MAX_CIPHERTEXT * 2);
+        gq_record_set_skip_budget (&c->rec, gq_tls_early_skip_bytes (c->tls));
       return 0;
 
     case GQ_CT_APPLICATION_DATA:
@@ -385,6 +398,8 @@ on_record (void *u, unsigned type, const uint8_t *data, size_t len)
           finish (c, GQ_ERR_PROTOCOL, GQ_ALERT_UNEXPECTED_MESSAGE);
           return 1;
         }
+      if (len)
+        gq_tls_application_data (c->tls);
       if (len && c->ev.data (c->ev.user, data, len))
         {
           finish (c, GQ_ERR_HANDLER, -1);
@@ -453,7 +468,9 @@ gq_tlsconn_receive (gq_tlsconn *c, const uint8_t *data, size_t len)
 
       p = c->inbuf;
       l = c->in_len;
-      gq_record_allow_ccs (&c->rec, !c->connected);
+      /* RFC 8446 appendix D.4: after the first ClientHello, sent or
+         received, and until the handshake is done.  */
+      gq_record_allow_ccs (&c->rec, c->hello_seen && !c->connected);
       r = gq_record_receive (&c->rec, &p, &l, on_record, c);
       if (r == GQ_ERR_HANDLER)
         {
@@ -515,6 +532,7 @@ gq_tlsconn_send (gq_tlsconn *c, const uint8_t *data, size_t len)
           finish (c, r, -1);
           return r;
         }
+      gq_tls_application_data (c->tls);
       data += n;
       len -= n;
     }
@@ -595,4 +613,15 @@ uint64_t
 gq_tlsconn_read_seq (const gq_tlsconn *c)
 {
   return gq_record_read_seq (&c->rec);
+}
+
+int
+gq_tlsconn_eof (gq_tlsconn *c)
+{
+  if (c == NULL)
+    return GQ_ERR_INVAL;
+  /* Closed by the peer's close_notify (status 0) or by an error already;
+     if neither, this is the cut-off.  */
+  finish (c, GQ_ERR_PROTOCOL, -1);
+  return c->status;
 }

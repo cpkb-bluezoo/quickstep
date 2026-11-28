@@ -139,7 +139,11 @@ xticket (void *u, const gq_tls_ticket *t)
 
   s->tickets++;
   if (gq_tls_session_store (&s->saved, t) == GQ_OK)
-    s->have_saved = 1;
+    {
+      if (s->o != NULL && s->o->sni != NULL)
+        gq_tls_session_bind_server_name (&s->saved, s->o->sni);
+      s->have_saved = 1;
+    }
   return 0;
 }
 
@@ -481,6 +485,7 @@ main (int argc, char **argv)
 
   memset (&cfg, 0, sizeof cfg);
   cfg.server_name = o.sni;
+  cfg.no_name_check = o.sni == NULL;	/* No --sni: nothing to check.  */
   cfg.trust = trust;
   for (i = 0; i < o.n_alpn; i++)
     {

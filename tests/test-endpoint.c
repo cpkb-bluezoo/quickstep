@@ -27,6 +27,9 @@
 #include <quickstep/status.h>
 #include <quickstep/endpoint.h>
 
+#ifdef __GLIBC__
+# include <malloc.h>		/* mallinfo2.  */
+#endif
 #include "tst-util.h"
 #include "tst-qlogcheck.h"
 
@@ -41,6 +44,7 @@ main (void)
 #else
 
 #include "tst-fix12.h"
+#include "tst-rndstats.h"
 
 #define MAXQ 4096
 #define MAXNODES 3
@@ -309,6 +313,7 @@ ev_ticket (void *u, const gq_tls_ticket *t, uint32_t version)
   if (a->have_sess)
     return;
   CHECK_EQ (gq_tls_session_store (&a->sess, t), GQ_OK);
+  CHECK_EQ (gq_tls_session_bind_server_name (&a->sess, "example.test"), GQ_OK);
   CHECK_EQ (gq_conn_get_peer_params (a->c, a->params, sizeof a->params,
                                      &a->params_len), GQ_OK);
   a->have_sess = 1;
@@ -1199,8 +1204,9 @@ test_stateless_reset (void)
      connection it does not have.  */
   CHECK (esink_null (&net->qs[0], "quic:packet_sent",
                      "header.packet_type=stateless_reset") >= 1);
-  CHECK (esink_null (&net->qs[0], "quic:packet_sent",
-                     "stateless_reset_token=") >= 1);
+  /* Its token is a secret and is not in the log.  */
+  CHECK_EQ (esink_null (&net->qs[0], "quic:packet_sent",
+                        "stateless_reset_token="), 0);
   CHECK (esink_null (&net->qs[0], "quic:packet_dropped",
                      "trigger=connection_unknown") >= 1);
   /* The client's side of it: the connection closed by the reset.  */
@@ -1346,6 +1352,180 @@ test_late_initial (void)
   net_free (net);
 }
 
+/* A datagram that looks like a client's first Initial but whose payload is
+   random: it cannot be decrypted.  Anyone can send these, with any source
+   address.  */
+static size_t
+garbage_initial (uint8_t *out, unsigned n)
+{
+  size_t i = 0, hdr;
+
+  out[i++] = 0xc0;
+  out[i++] = 0;
+  out[i++] = 0;
+  out[i++] = 0;
+  out[i++] = 1;			/* Version 1.  */
+  out[i++] = 8;
+  for (hdr = 0; hdr < 8; hdr++)
+    out[i++] = (uint8_t) (0x30 + n + hdr * 7);
+  out[i++] = 0;			/* No source ID.  */
+  out[i++] = 0;			/* No token.  */
+  hdr = i + 2;			/* Two-byte Length follows.  */
+  out[i++] = 0x40 | (uint8_t) ((1200 - hdr) >> 8);
+  out[i++] = (uint8_t) (1200 - hdr);
+  while (i < 1200)
+    {
+      out[i] = (uint8_t) (i * 131 + n * 17 + 5);
+      i++;
+    }
+  return i;
+}
+
+/* An Initial that does not decrypt is not a client: the server must not keep
+   a connection (and a TLS context) for it until the idle timeout, or a
+   stream of them from forged addresses fills the table and locks out real
+   clients.  */
+static void
+test_undecryptable_initial_is_forgotten (void)
+{
+  gq_endpoint_config sc;
+  struct net *net;
+  gq_path from;
+  uint8_t dg[1200];
+  unsigned i;
+  int connected = 0;
+
+  memset (&sc, 0, sizeof sc);
+  sc.max_connections = 3;
+  net = net_new (&sc, 14, NULL);
+  memset (&from, 0, sizeof from);
+  from.local = net->node[0].addr;
+  from.remote = net->node[1].ext;
+  garbage_initial (dg, 0);
+  gq_endpoint_recv (net->node[0].ep, net->now, &from, dg, sizeof dg);
+  CHECK_EQ (gq_endpoint_connections (net->node[0].ep), 0);
+  for (i = 1; i < 20; i++)
+    {
+      garbage_initial (dg, i);
+      gq_endpoint_recv (net->node[0].ep, net->now, &from, dg, sizeof dg);
+    }
+  CHECK_EQ (gq_endpoint_connections (net->node[0].ep), 0);
+  /* A real client is still served.  */
+  client_conn (net, 1, NULL);
+  CHECK (run (net, all_clients_done, 60000000));
+  for (i = 0; i < (unsigned) net->node[1].napp; i++)
+    connected += net->node[1].app[i].connected;
+  CHECK_EQ (connected, 1);
+  net_free (net);
+}
+
+/* The ID a Retry makes the client use is the connection's first, and the
+   endpoint finds short-header packets by IDs of its own length: with an ID
+   length other than the Retry default the two must still agree, or the
+   server resets the client it just asked for proof from.  */
+static void
+test_retry_with_other_cid_length (void)
+{
+  gq_endpoint_config sc;
+  struct net *net;
+  int connected = 0;
+  unsigned i;
+
+  memset (&sc, 0, sizeof sc);
+  sc.conn.cid_len = 12;
+  sc.admit.require_retry = 1;
+  net = net_new (&sc, 16, NULL);
+  client_conn (net, 1, NULL);
+  CHECK (run (net, all_clients_done, 60000000));
+  CHECK (net->retries >= 1);
+  for (i = 0; i < (unsigned) net->node[1].napp; i++)
+    connected += net->node[1].app[i].connected;
+  CHECK_EQ (connected, 1);
+  CHECK_EQ (net->node[1].app[0].closed, 0);
+  net_free (net);
+}
+
+#ifdef __GLIBC__
+/* Carry whatever FROM has to send to TO, once round, at the time NOW.  */
+static void
+hand_over (gq_endpoint *from, gq_endpoint *to, uint64_t now)
+{
+  uint8_t d[2048];
+  size_t l;
+  gq_path via, back;
+
+  for (;;)
+    {
+      if (gq_endpoint_send (from, now, d, sizeof d, &l, &via) != GQ_OK
+          || l == 0)
+        break;
+      back.local = via.remote;
+      back.remote = via.local;
+      gq_endpoint_recv (to, now, &back, d, l);
+    }
+}
+
+/* Every packet moves a connection's deadlines, and the endpoint puts the new
+   deadline in a heap and leaves the old one there until it comes to the top.
+   A peer that sends small packets fast, with the next deadline always a
+   little later, would make the heap grow by a record a packet for as long as
+   those deadlines are in the future (30 seconds, the idle timeout): 300,000
+   of them at 10,000 packets a second.  The heap is cleaned out when it holds
+   many times more records than there are connections.  */
+static void
+test_timer_heap_is_bounded (void)
+{
+  struct net *net = net_new (NULL, 17, NULL);
+  struct capp *a;
+  uint64_t id, now;
+  size_t before, after;
+  int i;
+  uint8_t byte;
+
+  a = client_conn (net, 1, NULL);
+  CHECK (run (net, all_clients_done, 60000000));
+  CHECK (a->connected);
+  CHECK_EQ (gq_conn_stream_open (a->c, 1, &id), GQ_OK);
+  now = net->now;
+  before = mallinfo2 ().uordblks;
+  for (i = 0; i < 6000; i++)
+    {
+      now += 200;		/* Microseconds: 5,000 packets a second.  */
+      byte = pat (id, (uint64_t) i);	/* What the other end expects.  */
+      CHECK (gq_conn_stream_write (a->c, id, &byte, 1) >= 0);
+      hand_over (net->node[1].ep, net->node[0].ep, now);
+      hand_over (net->node[0].ep, net->node[1].ep, now);
+    }
+  after = mallinfo2 ().uordblks;
+  CHECK_EQ (gq_endpoint_connections (net->node[0].ep), 1);
+  /* One connection each: a record or two per packet would be 300 KB.  */
+  CHECK (after < before + 100000);
+  net_free (net);
+}
+#endif
+
+/* Busy servers ask for a Retry without being told to: by default once half
+   of max_connections exist, so that the rest can only be taken up by clients
+   that can receive at their address.  */
+static void
+test_retry_by_default_when_busy (void)
+{
+  gq_endpoint_config sc;
+  struct net *net;
+
+  memset (&sc, 0, sizeof sc);
+  sc.max_connections = 4;
+  net = net_new (&sc, 15, NULL);
+  client_conn (net, 1, NULL);
+  client_conn (net, 1, NULL);
+  CHECK (run (net, all_clients_done, 60000000));
+  CHECK_EQ (net->retries, 0);
+  client_conn (net, 2, NULL);
+  CHECK (run (net, all_clients_done, 60000000));
+  CHECK (net->retries >= 1);
+  net_free (net);
+}
+
 /* The client's address changes (a NAT rebinding): the server endpoint finds
    the connection by ID, not address, and the connection follows.  */
 static void
@@ -1393,6 +1573,41 @@ test_rebinding_through_endpoint (void)
   net_free (net);
 }
 
+/* An endpoint that only dials has no use for the strongest randomness: its
+   reset and token keys protect nothing a client sends.  Asking libgcrypt
+   for it makes the first one in a process seed from its jitter entropy
+   source, which costs about ten milliseconds of CPU, on every short lived
+   client.  A server, which does issue tokens and resets, still asks.  */
+static void
+test_client_endpoint_asks_for_ordinary_randomness (void)
+{
+  gq_endpoint_config cc;
+  gq_endpoint_events ce;
+  gq_endpoint *ep;
+  struct net *net;
+  unsigned long before, after;
+
+  tst_catch_gcrypt_log ();
+  if (!tst_rnd_stat ("getlvl2=", 0, &before))
+    {
+      fprintf (stderr, "note: libgcrypt does not keep random statistics "
+               "here (FIPS mode or another generator); skipped\n");
+      return;
+    }
+  memset (&cc, 0, sizeof cc);
+  cc.conn.wall_seconds = sim_wall;
+  memset (&ce, 0, sizeof ce);
+  CHECK_EQ (gq_endpoint_new (&ep, &cc, &ce), GQ_OK);
+  CHECK (tst_rnd_stat ("getlvl2=", 0, &after));
+  CHECK_EQ (after, before);
+  gq_endpoint_free (ep);
+
+  net = net_new (NULL, 1, NULL);
+  CHECK (tst_rnd_stat ("getlvl2=", 0, &after));
+  CHECK (after > before);
+  net_free (net);
+}
+
 int
 main (void)
 {
@@ -1407,9 +1622,16 @@ main (void)
   test_version_negotiation ();
   test_stateless_reset ();
   test_limits_and_refusal ();
+  test_undecryptable_initial_is_forgotten ();
+  test_retry_by_default_when_busy ();
+#ifdef __GLIBC__
+  test_timer_heap_is_bounded ();
+#endif
+  test_retry_with_other_cid_length ();
   test_idle_timeouts ();
   test_rebinding_through_endpoint ();
   test_late_initial ();
+  test_client_endpoint_asks_for_ordinary_randomness ();
   if (getenv ("QLOG_STATS"))
     {
       size_t k;

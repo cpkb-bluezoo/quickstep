@@ -97,6 +97,8 @@ struct app
   uint8_t dg_seen[1024];	/* By the id in the payload.  */
   uint8_t dg_fate[1024];
   gq_path last_mig;
+  int vcalls, vresult, vok;	/* verify_peer: calls, answer, args as expected.  */
+  size_t vn;
 };
 
 struct pkt
@@ -166,6 +168,7 @@ struct net
   unsigned mtu_drops;
   unsigned ce_every[2], ce_count[2];
   int hold;			/* Stash datagrams to EXT-0 instead of sending.  */
+  int cross;			/* What is sent to L[2] arrives on L[0].  */
   struct pkt *held[8];
   int n_held;
   /* Server admission (NULL keys: the server exists from the start).  */
@@ -313,6 +316,7 @@ ev_ticket (void *u, const gq_tls_ticket *t, uint32_t version)
   if (a->have_sess)
     return;
   CHECK_EQ (gq_tls_session_store (&a->sess, t), GQ_OK);
+  CHECK_EQ (gq_tls_session_bind_server_name (&a->sess, "example.test"), GQ_OK);
   a->have_sess = 1;
   a->sess_version = version;
   CHECK_EQ (gq_conn_get_peer_params (a->c, a->params, sizeof a->params,
@@ -612,6 +616,8 @@ enqueue (struct net *n, int from, const uint8_t *d, size_t len,
               return;
             }
           src.local = n->L[n->m[j].local];
+          if (n->cross && n->m[j].local == 2)
+            src.local = n->L[0];
           src.remote = n->S;
           if (n->S2.len && addr_same (&n->S2, &to->local))
             {
@@ -972,6 +978,24 @@ struct pair
   struct qsink qlog_sink[2];	/* What each end logged (unless a test did).  */
 };
 
+/* A client trust store of its own (NULL: fx_trust) and a verify_peer
+   callback (0 none, 1 accepts, 2 refuses), for pair_new.  */
+static gq_trust *g_ctrust;
+static int g_cverify;
+
+static int
+ev_verify (void *u, const gq_slice *chain, size_t n, const char *name)
+{
+  struct app *a = u;
+
+  a->vcalls++;
+  a->vn = n;
+  a->vok = n == 1 && chain[0].len == fx_ec.der_len
+           && memcmp (chain[0].data, fx_ec.der, fx_ec.der_len) == 0
+           && name != NULL && strcmp (name, "example.test") == 0;
+  return a->vresult;
+}
+
 static void
 fill_events (gq_conn_events *e, struct app *a)
 {
@@ -1049,6 +1073,14 @@ pair_new (const gq_conn_config *ccfg, const gq_conn_config *scfg,
     }
   fill_events (&p->cev, &p->cli);
   fill_events (&p->sev, &p->srv);
+  if (g_cverify)
+    {
+      p->ccfg.trust = g_cverify == 1 ? NULL : g_ctrust;
+      p->cev.verify_peer = ev_verify;
+      p->cli.vresult = g_cverify == 2;
+    }
+  else if (g_ctrust)
+    p->ccfg.trust = g_ctrust;
   {
     gq_conn_config cc = ccfg ? *ccfg : (gq_conn_config) { 0 };
 
@@ -1209,6 +1241,82 @@ test_handshake (uint32_t version, unsigned loss, uint32_t seed)
   CHECK (st.packets_sent > 0 && st.srtt_us > 0);
   if (!loss)
     CHECK (st.srtt_us < 100000 && st.srtt_us > 10000);
+  pair_free (p);
+}
+
+/* verify_peer replaces the trust store: with an empty store a callback that
+   accepts completes the handshake (and gets the chain and the name), one that
+   refuses fails it with bad_certificate, and with none the handshake fails.  */
+static void
+test_verify_peer (void)
+{
+  gq_trust *empty;
+  int mode;
+
+  CHECK_EQ (gq_trust_new (&empty), GQ_OK);
+  g_ctrust = empty;
+  for (mode = 0; mode <= 2; mode++)
+    {
+      struct pair *p;
+
+      g_cverify = mode;
+      p = pair_new (NULL, NULL, 0, 7);
+      if (mode == 1)
+        {
+          CHECK (run (&p->net, both_connected, 30000000));
+          CHECK (p->cli.connected && p->srv.connected);
+          CHECK_EQ (p->cli.vcalls, 1);
+          CHECK_EQ (p->cli.vn, 1);
+          CHECK (p->cli.vok);
+        }
+      else
+        {
+          run (&p->net, both_connected, 30000000);
+          CHECK (!p->cli.connected);
+          CHECK (p->cli.closed);
+          /* A TLS alert as a CRYPTO_ERROR: bad_certificate (42) from the
+             callback, unknown_ca (48) from the empty store.  */
+          CHECK_EQ (p->cli.ci.error, mode == 2 ? 0x100 + 42 : 0x100 + 48);
+          CHECK_EQ (p->cli.vcalls, mode == 2 ? 1 : 0);
+        }
+      pair_free (p);
+    }
+  g_cverify = 0;
+  g_ctrust = NULL;
+  gq_trust_free (empty);
+}
+
+/* max_udp_payload_size (RFC 9000 section 18.2) is sent: a peer must not
+   assume 65527 when the datagrams we receive are limited, as they are when
+   they travel inside another tunnel.  */
+static void
+test_max_udp_payload_advertised (void)
+{
+  gq_conn_config cc, sc;
+  struct pair *p;
+  gq_transport_params tp;
+
+  memset (&cc, 0, sizeof cc);
+  memset (&sc, 0, sizeof sc);
+  cc.max_udp_payload = 1300;
+  sc.max_udp_payload = 1400;
+  p = pair_new (&cc, &sc, 0, 5);
+  CHECK (run (&p->net, both_connected, 30000000));
+  /* What the client got from the server, and the server from the client.  */
+  CHECK_EQ (gq_conn_get_peer_params (p->cli.c, p->cli.params,
+                                     sizeof p->cli.params,
+                                     &p->cli.params_len), GQ_OK);
+  CHECK_EQ (gq_tp_decode (p->cli.params, p->cli.params_len, GQ_ROLE_SERVER,
+                          &tp), GQ_OK);
+  CHECK (gq_tp_has (&tp, GQ_TP_MAX_UDP_PAYLOAD_SIZE));
+  CHECK_EQ (tp.max_udp_payload_size, 1400);
+  CHECK_EQ (gq_conn_get_peer_params (p->srv.c, p->srv.params,
+                                     sizeof p->srv.params,
+                                     &p->srv.params_len), GQ_OK);
+  CHECK_EQ (gq_tp_decode (p->srv.params, p->srv.params_len, GQ_ROLE_CLIENT,
+                          &tp), GQ_OK);
+  CHECK (gq_tp_has (&tp, GQ_TP_MAX_UDP_PAYLOAD_SIZE));
+  CHECK_EQ (tp.max_udp_payload_size, 1300);
   pair_free (p);
 }
 
@@ -2476,6 +2584,10 @@ test_admit_input (void)
                        &acc);
   CHECK_EQ (act, GQ_ADMIT_REPLY);
   CHECK (rl > 30 && rl < 200 && (out[0] & 0x80));
+  /* Asking for a Retry with no key to make tokens with is a mistake, not a
+     reason to accept everyone unvalidated.  */
+  CHECK_EQ (gq_quic_admit (NULL, &ac, addr, 4, dg, 1200, 5, out, sizeof out,
+                           &rl, &acc), GQ_ERR_INVAL);
   /* Too short a datagram, a short-header packet, junk: dropped.  */
   CHECK_EQ (gq_quic_admit (&keys, &ac, addr, 4, dg, 1199, 5, out, sizeof out,
                            &rl, &acc), GQ_ADMIT_DROP);
@@ -3213,6 +3325,35 @@ test_probe (void)
   pair_free (p);
 }
 
+/* RFC 9000 section 8.2.3: a PATH_RESPONSE received on any path validates
+   the path on which the PATH_CHALLENGE was sent.  */
+static void
+test_probe_answered_elsewhere (void)
+{
+  gq_conn_config cfg;
+  struct pair *p;
+  gq_path np, cur;
+
+  memset (&cfg, 0, sizeof cfg);
+  p = pair_new_paths (&cfg, &cfg, 109);
+  settle (p);
+  p->net.cross = 1;
+  np.local = p->net.L[2];
+  np.remote = p->net.S;
+  CHECK_EQ (gq_conn_probe_path (p->cli.c, p->net.now, &np), GQ_OK);
+  run (&p->net, NULL, 300000);
+  CHECK_EQ (p->cli.pv, 1);
+  CHECK_EQ (p->cli.pf, 0);
+  /* It was the probed path that was validated: moving there is immediate,
+     and the path in use has not changed until then.  */
+  CHECK_EQ (gq_conn_get_path (p->cli.c, &cur), GQ_OK);
+  CHECK (addr_same (&cur.local, &p->net.L[0]));
+  CHECK_EQ (gq_conn_migrate (p->cli.c, p->net.now, &np), GQ_OK);
+  CHECK_EQ (p->cli.mig, 1);
+  CHECK_EQ (p->cli.closed + p->srv.closed, 0);
+  pair_free (p);
+}
+
 static void
 test_probe_failure (void)
 {
@@ -3592,6 +3733,57 @@ test_streams_misc (void)
   pair_free (p);
 }
 
+/* The credit of one stream can be withheld: the peer stops on it when it has
+   used its window, another stream goes on, and letting go lets the held one
+   finish.  */
+static void
+test_stream_hold (void)
+{
+  struct pair *p;
+  gq_conn_config small;
+  uint64_t held, other;
+  struct sbuf *sh, *so;
+  size_t at_hold, before;
+
+  memset (&small, 0, sizeof small);
+  small.initial_max_stream_data = 6000;
+  small.initial_max_data = 1u << 20;
+  p = pair_new (&small, &small, 0, 21);
+  CHECK (run (&p->net, both_connected, 30000000));
+  CHECK_EQ (gq_conn_stream_open (p->cli.c, 1, &held), GQ_OK);
+  sh = sb_get (&p->cli, held);
+  sh->out_total = 100000;
+  sh->out_fin = 1;
+  run (&p->net, NULL, 100000);
+  CHECK (p->srv.opened >= 1);
+  before = sb_get (&p->srv, held)->n;
+  CHECK_EQ (gq_conn_stream_hold (p->srv.c, held, 1), GQ_OK);
+  run (&p->net, NULL, 2000000);
+  sh = sb_get (&p->srv, held);
+  at_hold = sh->n;
+  /* Only what the peer had been granted before the hold.  */
+  CHECK (at_hold > before && at_hold <= before + 6000);
+  CHECK (!sh->fin && at_hold < 100000);
+  /* Another stream is not held up.  */
+  CHECK_EQ (gq_conn_stream_open (p->cli.c, 1, &other), GQ_OK);
+  so = sb_get (&p->cli, other);
+  so->out_total = 20000;
+  so->out_fin = 1;
+  run (&p->net, NULL, 2000000);
+  so = sb_get (&p->srv, other);
+  CHECK (so->fin && so->n == 20000);
+  CHECK_EQ (sb_get (&p->srv, held)->n, at_hold);
+  /* A stream that is not there cannot be held.  */
+  CHECK (gq_conn_stream_hold (p->srv.c, 9999, 1) != GQ_OK);
+  /* Let go: the rest comes.  */
+  CHECK_EQ (gq_conn_stream_hold (p->srv.c, held, 0), GQ_OK);
+  run (&p->net, NULL, 10000000);
+  sh = sb_get (&p->srv, held);
+  CHECK (sh->fin && sh->n == 100000);
+  CHECK_EQ (p->cli.closed + p->srv.closed, 0);
+  pair_free (p);
+}
+
 static void
 test_key_update (uint32_t version)
 {
@@ -3673,6 +3865,8 @@ main (void)
   test_handshake (GQ_VERSION_1, 0, 4);
   test_handshake (GQ_VERSION_2, 0, 2);
   test_handshake (0, 20, 3);
+  test_max_udp_payload_advertised ();
+  test_verify_peer ();
   test_flights ();
   test_lost_handshake_datagram ();
   test_mldsa_handshake ();
@@ -3723,6 +3917,7 @@ main (void)
   test_active_migration ();
   test_old_path_traffic ();
   test_probe ();
+  test_probe_answered_elsewhere ();
   test_probe_failure ();
   test_migration_failure ();
   test_migration_limits ();
@@ -3733,6 +3928,7 @@ main (void)
   test_close ();
   test_idle ();
   test_streams_misc ();
+  test_stream_hold ();
   test_key_update (0);
   test_key_update (GQ_VERSION_2);
   {

@@ -153,6 +153,11 @@ test_rejects (void)
   CHECK_EQ (decode_hex ("0e0102", GQ_ROLE_CLIENT), GQ_OK);
   CHECK_EQ (decode_hex ("030244b0", GQ_ROLE_CLIENT), GQ_OK);		/* 1200 */
   CHECK_EQ (decode_hex ("0302" "44af", GQ_ROLE_CLIENT), GQ_ERR_ENCODING);
+  /* max_datagram_frame_size has no minimum (RFC 9221 section 3): 0, the
+     default, says DATAGRAM frames are not supported.  */
+  CHECK_EQ (decode_hex ("200100", GQ_ROLE_CLIENT), GQ_OK);
+  CHECK_EQ (decode_hex ("200101", GQ_ROLE_CLIENT), GQ_OK);
+  CHECK_EQ (decode_hex ("200107", GQ_ROLE_SERVER), GQ_OK);
   CHECK_EQ (decode_hex ("0c00", GQ_ROLE_CLIENT), GQ_OK);
   CHECK_EQ (decode_hex ("0c0100", GQ_ROLE_CLIENT), GQ_ERR_ENCODING);
   CHECK_EQ (decode_hex ("0f15" "000000000000000000000000000000000000000000",
@@ -173,6 +178,26 @@ test_rejects (void)
   CHECK_EQ (decode_hex ("0408ffff", GQ_ROLE_CLIENT), GQ_ERR_ENCODING);
   /* Unknown and GREASE parameters are skipped, even duplicated.  */
   CHECK_EQ (decode_hex ("4a0a03aabbcc4a0a01ff", GQ_ROLE_CLIENT), GQ_OK);
+  /* max_udp_payload_size: at most 65527 (RFC 9000 section 18.2).  */
+  CHECK_EQ (decode_hex ("0304""8000fff7", GQ_ROLE_CLIENT), GQ_OK);
+  CHECK_EQ (decode_hex ("0304""8000fff8", GQ_ROLE_CLIENT), GQ_ERR_ENCODING);
+  CHECK_EQ (decode_hex ("0304""bfffffff", GQ_ROLE_CLIENT), GQ_ERR_ENCODING);
+  /* Preferred address: 4 + 2 + 16 + 2 + 1 + the ID + 16 bytes, exactly.  */
+  CHECK_EQ (decode_hex ("0d31"
+                        "00000000" "0000" "00000000000000000000000000000000" "0000"
+                        "08" "aaaaaaaaaaaaaaaa"
+                        "00000000000000000000000000000000", GQ_ROLE_SERVER),
+            GQ_OK);
+  CHECK_EQ (decode_hex ("0d30"
+                        "00000000" "0000" "00000000000000000000000000000000" "0000"
+                        "08" "aaaaaaaaaaaaaaaa"
+                        "000000000000000000000000000000", GQ_ROLE_SERVER),
+            GQ_ERR_ENCODING);
+  CHECK_EQ (decode_hex ("0d32"
+                        "00000000" "0000" "00000000000000000000000000000000" "0000"
+                        "08" "aaaaaaaaaaaaaaaa"
+                        "0000000000000000000000000000000000", GQ_ROLE_SERVER),
+            GQ_ERR_ENCODING);
   /* Preferred address with a zero-length CID.  */
   CHECK_EQ (decode_hex ("0d29"
                         "00000000" "0000" "00000000000000000000000000000000" "0000"
@@ -214,6 +239,37 @@ test_version_information (void)
       CHECK_EQ (gq_tp_decode (bad, sizeof wire - i, GQ_ROLE_CLIENT, &back),
                 GQ_ERR_ENCODING);
     }
+  /* The list is what the downgrade check of a client compares a Version
+     Negotiation packet against: one cut short, silently, would make a
+     forged packet look right.  So a list longer than we hold is refused, not
+     truncated.  */
+  {
+    uint8_t big[8 + 4 * (GQ_TP_MAX_VERSIONS + 2)];
+    size_t k, v;
+
+    for (v = GQ_TP_MAX_VERSIONS; v <= GQ_TP_MAX_VERSIONS + 1; v++)
+      {
+        size_t body = 4 + 4 * v, h = 0;
+
+        big[h++] = 0x11;
+        if (body < 64)
+          big[h++] = (uint8_t) body;
+        else
+          {
+            big[h++] = (uint8_t) (0x40 | (body >> 8));
+            big[h++] = (uint8_t) body;
+          }
+        memset (big + h, 0, body);
+        big[h] = 0x6b; big[h + 1] = 0x33; big[h + 2] = 0x43;
+        big[h + 3] = 0xcf;
+        for (k = 0; k < v; k++)
+          big[h + 4 + 4 * k + 3] = (uint8_t) (1 + k);
+        CHECK_EQ (gq_tp_decode (big, h + body, GQ_ROLE_SERVER, &back),
+                  v == GQ_TP_MAX_VERSIONS ? GQ_OK : GQ_ERR_ENCODING);
+        if (v == GQ_TP_MAX_VERSIONS)
+          CHECK_EQ (back.n_available_versions, GQ_TP_MAX_VERSIONS);
+      }
+  }
   {
     static const uint8_t zero[] = { 0x11, 4, 0, 0, 0, 0 };
     uint8_t dup[32];

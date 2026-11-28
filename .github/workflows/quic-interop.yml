@@ -115,7 +115,11 @@ jobs:
   interop:
     name: "vs ${{ matrix.peer }}"
     needs: [peers, image]
-    runs-on: ubuntu-latest
+    # Not ubuntu-latest: on 26.04 the TShark from the archive (4.6.4, where
+    # the nightly PPA had 5.1) cannot read the simulator's pcaps, which empties
+    # the ACK and frame analysis.  Pinned to what the earlier runs used until
+    # that is understood.
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
       fail-fast: false
@@ -149,11 +153,38 @@ jobs:
       - name: Enable IPv6 in the simulator
         run: sudo modprobe ip6table_filter
 
+      # The runner reads the traces with TShark, and what it makes of them
+      # decides verdicts, so one build is fetched by name and checked; apt
+      # installs it from the files, with the rest from Ubuntu.  It is a release
+      # from the stable PPA: installing whatever the nightly one holds gives
+      # results that drift between runs (neqo's retry changed verdict with the
+      # same packets), and a nightly build is soon removed.  Moving to another
+      # build is a deliberate change: new names and sums.  Launchpad also
+      # removes a stable build some time after a newer one supersedes it; this
+      # step then fails instead of quietly using something else.
       - name: Install Wireshark
+        timeout-minutes: 10
         run: |
-          sudo add-apt-repository -y ppa:wireshark-dev/nightly
+          base=https://launchpad.net/~wireshark-dev/+archive/ubuntu/stable/+files
+          mkdir -p "$RUNNER_TEMP/wireshark"
+          cd "$RUNNER_TEMP/wireshark"
+          cat > SHA256SUMS <<'EOF'
+          187cf9ac5753f4a91f3980948ed3fbb2feef0f4ac5a13895cb0b62df61681118  libwireshark-data_4.6.9-1~ubuntu24.04.0~ppa1_all.deb
+          21794bd0e73c57baa67f664235d4b23d5feb5fcf2f774a2892744a9a4b5b3492  libwireshark19_4.6.9-1~ubuntu24.04.0~ppa1_amd64.deb
+          e5648ea04631ba9414ab0b12f8e9384d987c00268763b123ccedf0874d2f0af6  libwiretap16_4.6.9-1~ubuntu24.04.0~ppa1_amd64.deb
+          a97f88f43f1f2a32605491f6b46517ae2fada7a82df13d63c38412eead10c1a3  libwsutil17_4.6.9-1~ubuntu24.04.0~ppa1_amd64.deb
+          d03542b43901e69792b1b85d4ee0770bfdc425f9eda3635ef33afe25cf1f9718  tshark_4.6.9-1~ubuntu24.04.0~ppa1_amd64.deb
+          4fc6794928720b333261f14c3861401383a5dac732129b362d3022e8d0b0d8f1  wireshark-common_4.6.9-1~ubuntu24.04.0~ppa1_amd64.deb
+          EOF
+          # Launchpad's file server is slow (a minute or two for these) and can
+          # stall: bound each attempt and try again.
+          while read -r _ deb; do
+            curl -fsSLO --retry 4 --retry-all-errors --connect-timeout 20 \
+                 --max-time 240 "$base/$deb"
+          done < SHA256SUMS
+          sha256sum -c SHA256SUMS
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends tshark
+          sudo apt-get install -y --no-install-recommends ./*.deb
           tshark --version | head -n 1
 
       - name: Install runner dependencies

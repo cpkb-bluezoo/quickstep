@@ -31,6 +31,9 @@
 #include <quickstep/dtlscookie.h>
 #include <quickstep/dtlshs.h>
 #include <quickstep/tlsmsg.h>
+#include <quickstep/crypto.h>
+
+#include <time.h>
 
 #include "tst-util.h"
 
@@ -159,6 +162,7 @@ ev_ticket (void *u, const gq_tls_ticket *t)
 
   s->tickets++;
   CHECK_EQ (gq_tls_session_store (&s->sess, t), GQ_OK);
+  CHECK_EQ (gq_tls_session_bind_server_name (&s->sess, "example.test"), GQ_OK);
   s->have_sess = 1;
   return 0;
 }
@@ -851,6 +855,38 @@ test_key_update (void)
   net_free (n);
 }
 
+/* Many KeyUpdates over one association are fine while it carries data,
+   whichever way the data goes.  */
+static void
+test_many_key_updates (void)
+{
+  struct opts o;
+  struct net *n;
+  int sender, i;
+
+  for (sender = 0; sender < 2; sender++)
+    {
+      memset (&o, 0, sizeof o);
+      o.cgroups = x25519;
+      o.n_cgroups = 1;
+      n = net_new (&o);
+      CHECK (handshake (n, 20000));
+      run (n, 20000);
+      for (i = 0; i < 40 && !n->s[1].closed; i++)
+        {
+          CHECK_EQ (gq_dtls_key_update (n->s[0].d, 0), GQ_OK);
+          run (n, 10000);
+          if (!n->s[1].closed)
+            CHECK_EQ (gq_dtls_send (n->s[sender].d, (const uint8_t *) "d", 1),
+                      GQ_OK);
+          run (n, 1000);
+        }
+      CHECK_EQ (n->s[0].closed + n->s[1].closed, 0);
+      CHECK_EQ (n->s[1 - sender].n_app, 40);
+      net_free (n);
+    }
+}
+
 /* Datagrams full of nonsense, and real ones with damage: nothing crashes,
    nothing closes, and the connection still works after.  */
 static void
@@ -1200,6 +1236,49 @@ test_listener (void)
                             sizeof reply, &rl, &prime), GQ_DTLS_LISTEN_REPLY);
   CHECK (rl > 0 && rl < ch1_len);
   CHECK_EQ (reply[0], 22);
+  /* A ClientHello with a long list of cipher suites (unassigned ones
+     among them, as GREASE does) is legal, however unusual: the answer is
+     the same kind of reply, not an error status, which is for bad
+     arguments.  The list sits after 2 + 32 + 1 + 1 bytes of the body, which
+     starts after the 13 byte record header and the 12 byte fragment
+     header.  */
+  {
+    uint8_t big[1500];
+    size_t off = 13 + 12 + 2 + 32 + 1 + 1, sl, extra = 600, k, hl, fl, rl2;
+
+    sl = ((size_t) ch1[off] << 8) | ch1[off + 1];
+    CHECK (ch1_len + extra <= sizeof big);
+    memcpy (big, ch1, off + 2 + sl);
+    for (k = 0; k < extra; k += 2)
+      {
+        big[off + 2 + sl + k] = 0x0a;	/* 0x?a?a: reserved for GREASE.  */
+        big[off + 2 + sl + k + 1] = (uint8_t) (0x0a + 0x10 * (k % 16));
+      }
+    memcpy (big + off + 2 + sl + extra, ch1 + off + 2 + sl,
+            ch1_len - (off + 2 + sl));
+    sl += extra;
+    big[off] = (uint8_t) (sl >> 8);
+    big[off + 1] = (uint8_t) sl;
+    hl = ((size_t) big[14] << 16 | (size_t) big[15] << 8 | big[16]) + extra;
+    big[14] = (uint8_t) (hl >> 16);
+    big[15] = (uint8_t) (hl >> 8);
+    big[16] = (uint8_t) hl;
+    fl = ((size_t) big[22] << 16 | (size_t) big[23] << 8 | big[24]) + extra;
+    big[22] = (uint8_t) (fl >> 16);
+    big[23] = (uint8_t) (fl >> 8);
+    big[24] = (uint8_t) fl;
+    rl2 = (((size_t) big[11] << 8) | big[12]) + extra;
+    big[11] = (uint8_t) (rl2 >> 8);
+    big[12] = (uint8_t) rl2;
+    CHECK_EQ (gq_dtls_listen (ck, &sc, bind1, sizeof bind1, big,
+                              ch1_len + extra, reply, sizeof reply, &rl,
+                              &prime), GQ_DTLS_LISTEN_REPLY);
+    CHECK (rl > 0 && rl < ch1_len + extra);
+    /* Restore REPLY for the checks that follow.  */
+    CHECK_EQ (gq_dtls_listen (ck, &sc, bind1, sizeof bind1, ch1, ch1_len,
+                              reply, sizeof reply, &rl, &prime),
+              GQ_DTLS_LISTEN_REPLY);
+  }
   /* The same again gives the same answer (stateless, deterministic).  */
   {
     uint8_t again[GQ_DTLS_LISTEN_REPLY_MAX];
@@ -1416,6 +1495,71 @@ test_spoofed_cleartext_after_handshake (void)
 /* Two cleartext fragments of the same message that disagree are an attack
    or a corruption, not a reason to give up on the peer: the real message
    follows.  */
+static int
+drop_from_server (struct net *n, int from, int index, void *user)
+{
+  (void) n;
+  (void) index;
+  (void) user;
+  return from == 1;
+}
+
+/* Once the server holds keys for the client's handshake records, a repeat of
+   a cleartext message must not draw its flight again nor an ACK: it is 25
+   bytes anyone who knows the addresses can send, the flight is kilobytes (the
+   certificate chain), and the server's own timer already resends it.  Nor
+   after the handshake: the repeat can only be from a forger then.  */
+static void
+test_spoofed_duplicate_draws_no_flight (void)
+{
+  struct opts o;
+  struct net *n;
+  uint8_t d[64];
+  size_t l;
+  unsigned k;
+  int before, target;
+
+  /* The server's flight is lost, so it is outstanding.  */
+  memset (&o, 0, sizeof o);
+  n = net_new (&o);
+  n->lose = drop_from_server;
+  CHECK_EQ (gq_dtls_start (n->s[0].d, n->now), GQ_OK);
+  run (n, 100);
+  CHECK (n->s[1].sent > 0);
+  before = n->s[1].sent;
+  for (k = 0; k < 6; k++)
+    {
+      /* Past a quarter of the retransmission timeout each time.  */
+      n->now += 400;
+      l = spoof_hs (d, 1, 100, 0, 0, 10, 9000 + k);
+      gq_dtls_receive (n->s[1].d, d, l, n->now);
+    }
+  CHECK_EQ (n->s[1].sent, before);
+  CHECK_EQ (n->s[1].closed, 0);
+  net_free (n);
+
+  /* And when it is over.  */
+  for (target = 0; target < 2; target++)
+    {
+      memset (&o, 0, sizeof o);
+      n = net_new (&o);
+      CHECK (handshake (n, 20000));
+      run (n, 20000);
+      expect_ok (n);
+      before = n->s[target].sent;
+      for (k = 0; k < 6; k++)
+        {
+          n->now += 5000;
+          l = spoof_hs (d, 1, 100, k % 3, 0, 10, 9100 + k);
+          gq_dtls_receive (n->s[target].d, d, l, n->now);
+        }
+      CHECK_EQ (n->s[target].sent, before);
+      CHECK_EQ (n->s[0].closed, 0);
+      CHECK_EQ (n->s[1].closed, 0);
+      net_free (n);
+    }
+}
+
 static void
 test_spoofed_fragments_mid_handshake (void)
 {
@@ -1441,6 +1585,50 @@ test_spoofed_fragments_mid_handshake (void)
 
 /* A cleartext ACK may only acknowledge cleartext records: otherwise a
    forged one silences the retransmission of a protected flight.  */
+/* The ClientHello is acknowledged by the ServerHello (or the retry request),
+   never by an ACK.  Its record number is predictable (0, then 1 after a
+   cookie), and an ACK in the clear costs nothing to forge: it must not
+   complete the flight, or a lost ServerHello would never make the client
+   send again nor tell the application that it timed out.  */
+static void
+test_spoofed_cleartext_ack_of_clienthello (void)
+{
+  struct opts o;
+  struct net *n;
+  uint8_t c[64];
+  uint64_t deadline;
+  unsigned k;
+  int before;
+
+  memset (&o, 0, sizeof o);
+  n = net_new (&o);
+  n->lose = drop_from_server;
+  CHECK_EQ (gq_dtls_start (n->s[0].d, n->now), GQ_OK);
+  deadline = gq_dtls_deadline (n->s[0].d);
+  CHECK (deadline != 0);
+  /* A plaintext ACK naming epoch 0 records 0 and 1.  */
+  c[0] = 26;
+  c[1] = 0xfe;
+  c[2] = 0xfd;
+  memset (c + 3, 0, 8);
+  c[10] = 7;
+  c[11] = 0;
+  c[12] = 2 + 32;
+  c[13] = 0;
+  c[14] = 32;
+  memset (c + 15, 0, 32);
+  c[15 + 15] = 0;
+  c[31 + 15] = 1;
+  gq_dtls_receive (n->s[0].d, c, 15 + 32, n->now + 5);
+  CHECK (gq_dtls_deadline (n->s[0].d) != 0);
+  /* And the client still sends the ClientHello again when it should.  */
+  before = n->s[0].sent;
+  for (k = 0; k < 3; k++)
+    run (n, 3000);
+  CHECK (n->s[0].sent > before);
+  net_free (n);
+}
+
 static void
 test_spoofed_cleartext_ack (void)
 {
@@ -1537,7 +1725,26 @@ test_alerts_by_type (void)
           exchange (n, 3, 1);
           net_free (n);
         }
-      /* Anything else ends it, warning level or not.  */
+      /* close_notify in the clear is not believed: it is the one alert
+         that says everything went well, anyone can send it, and before the
+         keys exist it ends nothing.  The handshake goes on.  */
+      for (level = 1; level <= 2; level++)
+        {
+          n = net_new (&o);
+          if (target == 0)
+            CHECK_EQ (gq_dtls_start (n->s[0].d, n->now), GQ_OK);
+          l = spoof_alert (d, (unsigned) level, GQ_ALERT_CLOSE_NOTIFY, 12);
+          gq_dtls_receive (n->s[target].d, d, l, n->now);
+          CHECK_EQ (n->s[target].closed, 0);
+          if (target == 0)
+            run (n, 20000);
+          else
+            CHECK (handshake (n, 20000));
+          expect_ok (n);
+          exchange (n, 3, 1);
+          net_free (n);
+        }
+      /* Anything else in the clear is forged as easily: ignored.  */
       for (level = 1; level <= 2; level++)
         {
           n = net_new (&o);
@@ -1545,9 +1752,13 @@ test_alerts_by_type (void)
             CHECK_EQ (gq_dtls_start (n->s[0].d, n->now), GQ_OK);
           l = spoof_alert (d, (unsigned) level, 112, 11);
           gq_dtls_receive (n->s[target].d, d, l, n->now);
-          CHECK_EQ (n->s[target].closed, 1);
-          CHECK_EQ (n->s[target].close_alert, 112);
-          CHECK (n->s[target].close_err < 0);
+          CHECK_EQ (n->s[target].closed, 0);
+          if (target == 0)
+            run (n, 20000);
+          else
+            CHECK (handshake (n, 20000));
+          expect_ok (n);
+          exchange (n, 3, 1);
           net_free (n);
         }
     }
@@ -1586,6 +1797,87 @@ test_empty_send (void)
   net_free (n);
 }
 
+/* A cookie is good for two minutes after it was issued, and one from a
+   server whose clock is up to a minute ahead is good too.  The cookies here
+   are the listener's own with the time of issue moved and the tag made
+   again, under a secret the test chose.  The margins are wide enough that
+   the second in which the listener reads the clock makes no difference.  */
+static void
+test_cookie_age (void)
+{
+  static const struct { int offset, good; } cases[] = {
+    { 0, 1 }, { 30, 1 }, { 90, 0 }, { -60, 1 }, { -180, 0 }
+  };
+  static const uint8_t bind1[] = "10.0.0.1:1111";
+  uint8_t ch1[1500], ch2[1500], reply[GQ_DTLS_LISTEN_REPLY_MAX];
+  uint8_t secret[32], cookie[128];
+  size_t ch1_len, ch2_len, rl, clen, cpos = 0, i, k;
+  gq_tls_dtls_prime prime;
+  gq_tls_server_config sc;
+  gq_server_hello sh;
+  gq_slice v, c = { NULL, 0 };
+  gq_dtls_cookies *ck;
+  struct opts o;
+  struct net *n;
+
+  memset (&o, 0, sizeof o);
+  o.no_server = 1;
+  o.cgroups = x25519;
+  o.n_cgroups = 1;
+  n = net_new (&o);
+  memset (&sc, 0, sizeof sc);
+  sc.credentials.chain = fx_ec.chain;
+  sc.credentials.n_chain = 1;
+  sc.credentials.key = fx_ec.key;
+  memset (secret, 0x5c, sizeof secret);
+  CHECK_EQ (gq_dtls_cookies_new (&ck), GQ_OK);
+  CHECK_EQ (gq_dtls_cookies_set (ck, secret, NULL), GQ_OK);
+
+  CHECK_EQ (gq_dtls_start (n->s[0].d, n->now), GQ_OK);
+  ch1_len = take_dgram (n, ch1);
+  CHECK_EQ (gq_dtls_listen (ck, &sc, bind1, sizeof bind1, ch1, ch1_len, reply,
+                            sizeof reply, &rl, &prime), GQ_DTLS_LISTEN_REPLY);
+  CHECK_EQ (gq_server_hello_parse ((gq_slice) { reply + 13 + 12, rl - 13 - 12 },
+                                   &sh), GQ_OK);
+  CHECK (gq_ext_find (sh.extensions, GQ_EXT_COOKIE, &v));
+  CHECK_EQ (gq_ext_cookie (v, &c), GQ_OK);
+  CHECK (c.len > 60 && c.len <= sizeof cookie);
+  clen = c.len;
+  memcpy (cookie, c.data, clen);	/* REPLY is reused.  */
+  CHECK_EQ (gq_dtls_receive (n->s[0].d, reply, rl, n->now), GQ_OK);
+  ch2_len = take_dgram (n, ch2);
+  for (i = 0; i + clen <= ch2_len; i++)
+    if (memcmp (ch2 + i, cookie, clen) == 0)
+      cpos = i;
+  CHECK (cpos > 0);
+
+  /* The cookie ends with the time of issue (8 bytes, milliseconds) and the
+     tag (16 bytes of HMAC-SHA256 over the binding and what precedes).  */
+  for (i = 0; cpos > 0 && i < sizeof cases / sizeof cases[0]; i++)
+    {
+      uint8_t in[sizeof bind1 + sizeof cookie], mac[32];
+      uint8_t *at = ch2 + cpos;
+      size_t body = clen - 16;
+      uint64_t issued = (uint64_t) (time (NULL) + cases[i].offset) * 1000;
+      int r;
+
+      for (k = 0; k < 8; k++)
+        at[body - 8 + k] = (uint8_t) (issued >> (8 * (7 - k)));
+      memcpy (in, bind1, sizeof bind1);
+      memcpy (in + sizeof bind1, at, body);
+      CHECK_EQ (gq_hmac (GQ_HASH_SHA256, secret, sizeof secret, in,
+                         sizeof bind1 + body, mac, sizeof mac), GQ_OK);
+      memcpy (at + body, mac, 16);
+      r = gq_dtls_listen (ck, &sc, bind1, sizeof bind1, ch2, ch2_len, reply,
+                          sizeof reply, &rl, &prime);
+      if ((r == GQ_DTLS_LISTEN_ACCEPT) != cases[i].good)
+        fprintf (stderr, "cookie issued %+d s from now\n", cases[i].offset);
+      CHECK_EQ (r == GQ_DTLS_LISTEN_ACCEPT, cases[i].good);
+    }
+  gq_dtls_cookies_free (ck);
+  net_free (n);
+}
+
 int
 main (void)
 {
@@ -1596,6 +1888,7 @@ main (void)
   test_mldsa_flights ();
   test_cookie_loss ();
   test_listener ();
+  test_cookie_age ();
   test_handshakes ();
   test_single_loss ();
   test_random_loss ();
@@ -1606,10 +1899,13 @@ main (void)
   test_ticket_loss ();
   test_client_auth ();
   test_key_update ();
+  test_many_key_updates ();
   test_noise ();
   test_spoofed_cleartext_after_handshake ();
+  test_spoofed_duplicate_draws_no_flight ();
   test_spoofed_fragments_mid_handshake ();
   test_spoofed_cleartext_ack ();
+  test_spoofed_cleartext_ack_of_clienthello ();
   test_alerts_by_type ();
   test_empty_send ();
   TST_DONE ();
