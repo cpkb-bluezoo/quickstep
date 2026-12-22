@@ -104,6 +104,7 @@ Please report bugs, including documentation bugs, to
 @menu
 * Layers::                From codecs down to the crypto library.
 * Crypto::                libgcrypt only, no homegrown primitives.
+* Crypto backends::       The interface a crypto library implements.
 * Trust::                 X.509 behind an interface.
 * Key exchange and signatures::  The @file{kx.h} and @file{sign.h} facades.
 * The push-parser contract::  How every parser and engine takes input.
@@ -125,12 +126,14 @@ Please report bugs, including documentation bugs, to
    ---------------------------------------------------------------
    crypto      hashes, HMAC, HKDF, AEAD, header protection, KEM   (libgcrypt)
    trust       X.509 loading and chain validation                 (GnuTLS)
+   backend.h   what the two above ask of their libraries          (be_*.c)
    policy      the closed list of what may be negotiated
 @end example
 
 Upper layers see only @file{crypto.h}, @file{trust.h} and
-@file{policy.h}.  Nothing above @file{crypto.c} and @file{trust.c}
-includes @file{<gcrypt.h>} or @file{<gnutls/@dots{}>}.
+@file{policy.h}.  Nothing outside the backend files (@file{src/be_gcrypt.c}
+and @file{src/be_gnutls.c}, @ref{Crypto backends}) includes
+@file{<gcrypt.h>} or @file{<gnutls/@dots{}>}.
 
 @node Crypto
 @section Crypto: libgcrypt only
@@ -235,8 +238,94 @@ present.
 @end itemize
 
 If a second library is ever required for post-quantum support it goes
-behind @file{crypto.h} as another backend, selected at configure time,
-and must be licence-compatible with the GPL version 3 or later.
+behind the backend interface (@ref{Crypto backends}), selected at
+configure time, and must be licence-compatible with the GPL version 3 or
+later.
+
+@node Crypto backends
+@section Crypto backends: one header, one file per library
+@cindex backend, crypto
+@cindex AWS-LC
+
+Everything the library asks of a crypto library is named in one private
+header, @file{src/backend.h}, as @code{gqb_*} functions, and each
+supported library has one file that implements it:
+@file{src/be_gcrypt.c} for libgcrypt and @file{src/be_gnutls.c} for
+GnuTLS.  @command{configure} picks the file: @option{--with-crypto=gcrypt}
+(the only value so far, and the default) for hashes, MACs, ciphers, random
+numbers, key exchange, ML-KEM and ML-DSA, and @option{--with-x509=gnutls}
+or @option{--with-x509=no} for certificates, keys and chain validation
+(@option{--with-gnutls} and @option{--without-gnutls} are the older
+spellings).  An unknown value is refused.  No public header names a type
+of either library, so a backend is invisible to applications.
+
+@subheading What a backend does and does not do
+
+The header says what each function must return, and the rules every
+backend keeps:
+
+@itemize @bullet
+@item
+It does arithmetic and holds library objects, and nothing else.  The
+checking of arguments, HKDF and HKDF-Expand-Label, the transcript hash,
+the reference counts of cipher contexts, the wiping of secrets and the
+constant-time comparison are the same whatever the library, and stay in
+@file{crypto.c}, @file{transcript.c}, @file{kx.c}, @file{mldsa.c},
+@file{sign.c} and @file{trust.c}.  The callers have checked the sizes
+before a backend is called.
+
+@item
+It returns @code{GQ_ERR_CRYPTO}, @code{GQ_ERR_UNSUPPORTED} or
+@code{GQ_ERR_NOMEM} and never aborts the process; it keeps no object that
+two threads use at once, and sets no process-wide option of the library to
+make something faster.  (That last rule has a reason: libgcrypt's random
+number generator, secure memory and allocation handlers are the
+application's to configure, and the library once cost a handshake 2.4
+milliseconds of jitter entropy by asking for the strongest random numbers
+where the ordinary strong ones do the same job.  The backend header says
+which level each use needs.)
+
+@item
+It does its HMAC in one call over a list of buffers
+(@code{gqb_hmac}) and keeps no context for it.  Opening a context for
+each operation costs an entropy poll with libgcrypt's own generator, and
+the header's wording is what keeps another backend from doing the same.
+@end itemize
+
+@subheading Adding a backend
+
+Write @file{src/be_NAME.c} implementing @file{backend.h}, add a case for
+NAME to @option{--with-crypto} (and, if it can do certificates, to
+@option{--with-x509}) in @file{configure.ac} and the file to
+@file{src/Makefile.am} under a conditional of its own, and make the test
+suite pass.  The tests that exist for every backend are the known-answer
+tests for each primitive (@file{test-crypto}, @file{test-kx},
+@file{test-mldsa} with the NIST vectors) and the whole handshake and QUIC
+suites on top of them.  Three kinds of test are specific to libgcrypt and
+are built or run only with it, by @code{GQ_CRYPTO_GCRYPT}:
+@file{test-mlkem}, which calls libgcrypt's KEM interface to feed it fixed
+randomness; the counts of libgcrypt's allocations that show a stretch of
+code opens no cipher context (@file{tests/tst-alloc.h}), which pass
+without looking under another backend and say so; and the counts of its
+random numbers (@file{tests/tst-rndstats.h}), which skip.  A new backend
+should have tests of its own for the same two properties, since they
+are why the interface exists in the shape it has.  The tests that need
+certificates make them with GnuTLS, so they run only where GnuTLS is
+available, whichever backend the library was built with.
+
+@subheading Licensing
+
+This is a statement of how the code is arranged, not legal advice.
+quickstep is licensed under the GPL version 3 or later whichever backends
+it can use.  What a backend changes is what can be distributed: a build
+links quickstep with the libraries it was configured for, and the
+combination has to satisfy every licence in it.  Libraries under the MIT,
+BSD, ISC, Apache-2.0 or LGPL licences are compatible with the GPL version
+3; one under a licence that is not (the original OpenSSL licence, for
+example) could not be linked into a distributed build.  Whether a
+particular library qualifies is its own licence's question, and should be
+settled, with the FSF where the project is to be part of GNU, before the
+backend is advertised.
 
 @node Trust
 @section Trust: X.509 behind an interface
@@ -2150,15 +2239,14 @@ preferred_address, multipath, and DTLS 1.3 connection IDs.
 @subheading Planned
 @itemize @bullet
 @item
-A crypto backend interface: every call into libgcrypt and GnuTLS made
-behind one internal header, so that another library such as AWS-LC can
-replace them at configure time.  Only six files include either library
-today and no public header exposes a type of either; the work is to name
-the operations they need (AEAD and header protection, hashes and HMAC,
-HKDF, random numbers, key exchange and KEM, signatures, and X.509
-parsing and verification) and move each library's calls into a file of
-its own.  Caching AEAD handles and asynchronous crypto offload, below,
-depend on it.
+A second crypto backend, such as AWS-LC.  The interface exists and
+libgcrypt and GnuTLS are behind it (@ref{Crypto backends}); what is left is
+an implementation of @file{backend.h} for the new library, covering the
+primitives and, if it is to replace GnuTLS as well, certificate keys and
+chain validation, which are the hard part: the result codes of its
+verifier have to be mapped to ours.  Whether it has ML-KEM and ML-DSA in
+the final FIPS forms must be checked first, and so must its licence.
+Asynchronous crypto offload, below, would sit behind the same header.
 
 @item
 QUIC-LB configuration rotation (@ref{Endpoint}): when a server adopts a
@@ -2174,8 +2262,8 @@ plaintext IDs are not rotated for unlinkability.  Today a
 Gaps found by comparing with Gumdrop and Hopf: certificate compression
 (RFC 8879); @code{record_size_limit} (RFC 8449); Encrypted Client Hello
 (RFC 9849) including rotation and DTLS; a streams-available event when
-MAX_STREAMS raises the limit; the server's preferred_address; caching AEAD
-handles for speed; asynchronous crypto offload; and a DANE/TLSA verifier.
+MAX_STREAMS raises the limit; the server's preferred_address; asynchronous
+crypto offload; and a DANE/TLSA verifier.
 Whether to send Retry by default is also open.  Done since: the QUIC
 keep-alive PING (@pxref{QUIC connections}), and segmentation
 offload, which the library leaves to the application and which

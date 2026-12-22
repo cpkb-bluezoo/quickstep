@@ -2,6 +2,14 @@ quickstep NEWS - history of user-visible changes.
 
 * Noteworthy changes in the next release
 
+** Crypto: the library's use of libgcrypt and GnuTLS is behind one private
+header, src/backend.h, with one file for each (src/be_gcrypt.c,
+src/be_gnutls.c), so that a further library can be added without touching
+the protocol code.  configure gains --with-crypto=gcrypt (the default and
+only value so far) and --with-x509=gnutls|no; --with-gnutls and
+--without-gnutls still work.  Nothing changes for applications.  The
+manual's "Crypto backends" section says what a backend must do.
+
 ** QUIC, catching up with Gumdrop and Hopf (docs/ of those projects).
 ** API: gq_admit_config gains host_of.  A NEW_TOKEN token was bound to the
 client's whole address, port included, so a client that came back from

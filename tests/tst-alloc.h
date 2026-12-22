@@ -22,16 +22,26 @@
    thing in main, before libgcrypt is initialised (the library does it on
    first use), and reads tst_allocs before and after the code it asks about.
    The test program needs libgcrypt's flags and library (LIBGCRYPT_CFLAGS and
-   LIBGCRYPT_LIBS).  */
+   LIBGCRYPT_LIBS).
+
+   Only libgcrypt can be counted this way.  With another backend (configure
+   --with-crypto) tst_count_allocs says so and tst_allocs stays at zero, so
+   the checks that a stretch of code opens no context pass without having
+   looked: that guarantee is not tested there.  */
 
 #ifndef GQ_TST_ALLOC_H
 #define GQ_TST_ALLOC_H
 
+#include <stdio.h>
 #include <stdlib.h>
 
+#ifdef GQ_CRYPTO_GCRYPT
 #include <gcrypt.h>
+#endif
 
 static unsigned long tst_allocs;
+
+#ifdef GQ_CRYPTO_GCRYPT
 
 static void *
 tst_alloc (size_t n)
@@ -60,5 +70,13 @@ tst_count_allocs (void)
   gcry_set_allocation_handler (tst_alloc, tst_alloc, tst_not_secure,
                                tst_realloc, free);
 }
+#else /* !GQ_CRYPTO_GCRYPT */
+static void
+tst_count_allocs (void)
+{
+  fprintf (stderr, "note: allocations of the crypto backend are not counted "
+           "here; the checks that code opens no context pass vacuously\n");
+}
+#endif
 
 #endif /* GQ_TST_ALLOC_H */

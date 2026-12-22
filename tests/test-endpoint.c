@@ -1593,8 +1593,9 @@ test_client_endpoint_asks_for_ordinary_randomness (void)
   tst_catch_gcrypt_log ();
   if (!tst_rnd_stat ("getlvl2=", 0, &before))
     {
-      fprintf (stderr, "note: libgcrypt does not keep random statistics "
-               "here (FIPS mode or another generator); skipped\n");
+      fprintf (stderr, "note: no random statistics are kept here (libgcrypt "
+               "in FIPS mode or with another generator, or another crypto "
+               "backend); skipped\n");
       return;
     }
   memset (&cc, 0, sizeof cc);

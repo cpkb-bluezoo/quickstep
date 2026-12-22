@@ -33,7 +33,7 @@
 #include "backend.h"
 #include "mldsa.h"
 
-#ifdef HAVE_GNUTLS
+#ifdef HAVE_X509
 
 /* ML-DSA: two implementations, one preferred.
 
@@ -320,7 +320,7 @@ gq_privkey_sign (const gq_privkey *k, unsigned scheme, const void *data,
   return gqb_privkey_sign (k->key, scheme, data, len, sig, cap, sig_len);
 }
 
-#else /* !HAVE_GNUTLS */
+#else /* !HAVE_X509 */
 
 int gq_sigscheme_available (unsigned s)
 { return !(s >= GQ_SIG_MLDSA44 && s <= GQ_SIG_MLDSA87) && 0; }

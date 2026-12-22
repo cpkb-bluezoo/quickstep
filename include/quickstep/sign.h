@@ -19,7 +19,7 @@
 /* Digital signatures for the TLS 1.3 CertificateVerify message.
 
    Like trust.h this is an interface with a GnuTLS implementation behind
-   it (configure --with-gnutls).  It loads the server's private key and
+   it (configure --with-x509=gnutls).  It loads the server's private key and
    extracts public keys from peer certificates, and signs and verifies
    with the TLS signature schemes allowed by policy.h.
 

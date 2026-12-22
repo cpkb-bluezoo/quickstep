@@ -20,7 +20,7 @@
 
    This is the seam between quickstep and X.509.  The TLS engines see only
    this interface; the implementation behind it is currently GnuTLS
-   (configure --with-gnutls, the default) and may later be replaced by an
+   (configure --with-x509=gnutls, the default; src/be_gnutls.c) and may later be replaced by an
    in-tree implementation without touching any caller.
 
    Validation policy is strict and not configurable from here: chains

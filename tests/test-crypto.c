@@ -283,8 +283,9 @@ test_no_entropy_poll_per_hmac (void)
   CHECK_EQ (gq_hmac (GQ_HASH_SHA256, key, 32, "abc", 3, out, 32), GQ_OK);
   if (!tst_rnd_stat ("polls=", 1, &before))
     {
-      fprintf (stderr, "note: libgcrypt does not keep random statistics "
-               "here (FIPS mode or another generator); skipped\n");
+      fprintf (stderr, "note: no random statistics are kept here (libgcrypt "
+               "in FIPS mode or with another generator, or another crypto "
+               "backend); skipped\n");
       return;
     }
   for (a = 0; a < 2; a++)

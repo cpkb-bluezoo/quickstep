@@ -112,8 +112,10 @@ Requires libgcrypt >= 1.12 and, by default, GnuTLS >= 3.8.
   make
   make check
 
-Use --without-gnutls to build without certificate validation.  The build
-is expected to be free of compiler warnings.
+Use --with-x509=no (or --without-gnutls) to build without certificate
+validation.  --with-crypto=gcrypt, the only crypto backend so far and the
+default, picks the library behind src/backend.h; see "Crypto backends" in
+the manual.  The build is expected to be free of compiler warnings.
 
 Reporting bugs
 --------------

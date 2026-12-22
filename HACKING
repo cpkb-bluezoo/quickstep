@@ -37,9 +37,12 @@ Push-parsing contract (required for every codec)
 Cryptography
 ------------
 
-Never implement a primitive.  Everything comes from libgcrypt through
-src/crypto.c, or from the trust backend through src/trust.c.  New
-algorithms need a known-answer test from the defining RFC or NIST
+Never implement a primitive.  Everything comes from the crypto backend
+through src/backend.h (libgcrypt, in src/be_gcrypt.c) and from the X.509
+backend (GnuTLS, in src/be_gnutls.c); nothing else includes either
+library's header.  The glue that does not depend on the library (HKDF, the
+transcript, ML-DSA key reading) is in src/crypto.c, mldsa.c, sign.c and
+trust.c.  New algorithms need a known-answer test from the defining RFC or NIST
 document.
 
 Warnings

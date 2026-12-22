@@ -30,8 +30,9 @@
    hook into the library, this is how a test sees that code did not poll or
    did not ask for more than it needs.
 
-   Only that generator keeps them: with another (FIPS mode, the system one)
-   tst_rnd_stat says it cannot, and the test skips.  The test program needs
+   Only that generator keeps them: with another (FIPS mode, the system one,
+   or another crypto backend) tst_rnd_stat says it cannot, and the test
+   skips.  The test program needs
    libgcrypt's flags and library (LIBGCRYPT_CFLAGS, LIBGCRYPT_LIBS).  */
 
 #ifndef GQ_TST_RNDSTATS_H
@@ -42,7 +43,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef GQ_CRYPTO_GCRYPT
 #include <gcrypt.h>
+#endif
+
+#ifdef GQ_CRYPTO_GCRYPT
 
 static char tst_log[1024];
 
@@ -93,5 +98,25 @@ tst_rnd_stat (const char *key, int second, unsigned long *value)
   *value = strtoul (p, NULL, 10);
   return 1;
 }
+
+#else /* !GQ_CRYPTO_GCRYPT */
+
+/* Another backend keeps no such statistics: tst_rnd_stat says so, and the
+   tests that would read them note it and skip.  */
+static void
+tst_catch_gcrypt_log (void)
+{
+}
+
+static int
+tst_rnd_stat (const char *key, int second, unsigned long *value)
+{
+  (void) key;
+  (void) second;
+  (void) value;
+  return 0;
+}
+
+#endif /* GQ_CRYPTO_GCRYPT */
 
 #endif /* GQ_TST_RNDSTATS_H */

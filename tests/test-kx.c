@@ -566,8 +566,9 @@ test_ephemeral_keys_not_strongest (void)
   CHECK_EQ (gq_crypto_init (), GQ_OK);
   if (!tst_rnd_stat ("getlvl2=", 0, &before))
     {
-      fprintf (stderr, "note: libgcrypt does not keep random statistics "
-               "here (FIPS mode or another generator); skipped\n");
+      fprintf (stderr, "note: no random statistics are kept here (libgcrypt "
+               "in FIPS mode or with another generator, or another crypto "
+               "backend); skipped\n");
       return;
     }
   for (i = 0; i < sizeof groups / sizeof groups[0]; i++)

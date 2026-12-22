@@ -29,7 +29,7 @@
 
 #include "backend.h"
 
-#ifdef HAVE_GNUTLS
+#ifdef HAVE_X509
 
 struct gq_trust
 {
@@ -122,7 +122,7 @@ gq_trust_verify_chain (const gq_trust *t, const gq_slice *chain, size_t n,
                                     why);
 }
 
-#else /* !HAVE_GNUTLS */
+#else /* !HAVE_X509 */
 
 int
 gq_trust_verify_chain_for (const gq_trust *t, const gq_slice *chain, size_t n,

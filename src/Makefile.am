@@ -29,7 +29,6 @@ libquickstep_la_SOURCES = \
   conn_qlog.c \
   qlog.h \
   backend.h \
-  be_gcrypt.c \
   crypto.c \
   crypto_int.h \
   dtls.c \
@@ -90,7 +89,10 @@ libquickstep_la_SOURCES = \
   varint.c \
   version.h
 
-if HAVE_GNUTLS
+if CRYPTO_GCRYPT
+libquickstep_la_SOURCES += be_gcrypt.c
+endif
+if X509_GNUTLS
 libquickstep_la_SOURCES += be_gnutls.c
 endif
 

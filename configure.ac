@@ -67,40 +67,72 @@ AM_GNU_GETTEXT_VERSION([0.21])
 
 PKG_PROG_PKG_CONFIG
 
-dnl Crypto floor.  All primitives come from libgcrypt; we never
-dnl implement a cipher, hash, KEM or signature scheme ourselves.  1.12.0 is
-dnl the first release whose ML-KEM is the final FIPS 203 (1.11 has the
-dnl initial public draft, which RFC 10024's hybrid groups do not interoperate
-dnl with), and it adds ML-DSA.
-PKG_CHECK_MODULES([LIBGCRYPT], [libgcrypt >= 1.12.0],
-  [], [AC_MSG_ERROR([libgcrypt >= 1.12.0 is required])])
+dnl The crypto backend.  The library never implements a cipher, hash, KEM or
+dnl signature scheme itself: everything it asks of a crypto library is named
+dnl in src/backend.h, and one file implements that header for one library
+dnl (src/be_NAME.c).  --with-crypto picks the library for the primitives;
+dnl --with-x509 picks the one for certificates, keys and chain validation.
+dnl A backend that does both (an OpenSSL-style library) is one choice of
+dnl each.  Adding one means adding a case here and a file to src/.
+AC_ARG_WITH([crypto],
+  [AS_HELP_STRING([--with-crypto=LIB],
+     [crypto library for hashes, ciphers, key exchange and ML-DSA:
+      gcrypt @<:@default=gcrypt@:>@])],
+  [], [with_crypto=gcrypt])
+AS_CASE([$with_crypto],
+  [gcrypt],
+    [dnl 1.12.0 is the first release whose ML-KEM is the final FIPS 203
+     dnl (1.11 has the initial public draft, which RFC 10024's hybrid groups
+     dnl do not interoperate with), and it adds ML-DSA.
+     PKG_CHECK_MODULES([LIBGCRYPT], [libgcrypt >= 1.12.0],
+       [], [AC_MSG_ERROR([libgcrypt >= 1.12.0 is required])])
+     AC_DEFINE([GQ_CRYPTO_GCRYPT], [1],
+       [Define if the crypto backend is libgcrypt])],
+  [AC_MSG_ERROR([unknown crypto backend '$with_crypto' (known: gcrypt)])])
+AM_CONDITIONAL([CRYPTO_GCRYPT], [test "x$with_crypto" = xgcrypt])
 
-dnl Certificate loading and path validation.  GnuTLS is the first
-dnl backend behind the gq_trust interface (src/trust.h); the interface
-dnl is designed so that it can later be replaced by an in-tree
-dnl implementation.
+dnl Certificate loading, signatures with certificate keys and path
+dnl validation (src/sign.c, src/trust.c).  --with-gnutls and --without-gnutls
+dnl are the older spelling of --with-x509=gnutls and --with-x509=no.
+AC_ARG_WITH([x509],
+  [AS_HELP_STRING([--with-x509=LIB],
+     [library for X.509 keys, signatures and validation:
+      gnutls, or no for none @<:@default=gnutls@:>@])],
+  [], [with_x509=check])
 AC_ARG_WITH([gnutls],
   [AS_HELP_STRING([--with-gnutls],
-     [use GnuTLS for X.509 loading and validation @<:@default=yes@:>@])],
-  [], [with_gnutls=yes])
-AS_IF([test "x$with_gnutls" != xno],
-  [PKG_CHECK_MODULES([GNUTLS], [gnutls >= 3.8.0],
-     [AC_DEFINE([HAVE_GNUTLS], [1], [Define to use the GnuTLS trust backend])
-      dnl ML-DSA arrived in GnuTLS after 3.8.0 (Ubuntu 24.04 has 3.8.3).
-      dnl Without its enumerators GnuTLS's own ML-DSA is not used; libgcrypt's
-      dnl (src/mldsa.c) does not depend on them.
-      gq_save_CPPFLAGS=$CPPFLAGS
-      CPPFLAGS="$CPPFLAGS $GNUTLS_CFLAGS"
-      AC_CHECK_DECLS([GNUTLS_PK_MLDSA65, GNUTLS_SIGN_MLDSA65,
-                     GNUTLS_PKCS_MLDSA_SEED, GNUTLS_PKCS_MLDSA_EXPANDED], [], [],
-                     [[#include <gnutls/gnutls.h>
+     [same as --with-x509=gnutls (--without-gnutls: --with-x509=no)])],
+  [AS_IF([test "x$with_x509" = xcheck],
+     [AS_IF([test "x$with_gnutls" = xno], [with_x509=no], [with_x509=gnutls])])],
+  [])
+AS_IF([test "x$with_x509" = xcheck], [with_x509=gnutls])
+AS_CASE([$with_x509],
+  [gnutls],
+    [PKG_CHECK_MODULES([GNUTLS], [gnutls >= 3.8.0],
+       [AC_DEFINE([HAVE_X509], [1], [Define if an X.509 backend is built])
+        dnl ML-DSA arrived in GnuTLS after 3.8.0 (Ubuntu 24.04 has 3.8.3).
+        dnl Without its enumerators GnuTLS's own ML-DSA is not used; the
+        dnl crypto backend's (src/mldsa.c) does not depend on them.
+        gq_save_CPPFLAGS=$CPPFLAGS
+        CPPFLAGS="$CPPFLAGS $GNUTLS_CFLAGS"
+        AC_CHECK_DECLS([GNUTLS_PK_MLDSA65, GNUTLS_SIGN_MLDSA65,
+                       GNUTLS_PKCS_MLDSA_SEED, GNUTLS_PKCS_MLDSA_EXPANDED],
+                       [], [],
+                       [[#include <gnutls/gnutls.h>
 #include <gnutls/x509.h>]])
-      CPPFLAGS=$gq_save_CPPFLAGS],
-     [AC_MSG_ERROR([GnuTLS >= 3.8.0 not found; use --without-gnutls to build without certificate validation])])])
+        CPPFLAGS=$gq_save_CPPFLAGS],
+       [AC_MSG_ERROR([GnuTLS >= 3.8.0 not found; use --with-x509=no to build without certificate validation])])
+     dnl The tests and interop programs build their certificates with
+     dnl GnuTLS, so they need it whichever backend the library uses.
+     AC_DEFINE([HAVE_GNUTLS], [1], [Define if GnuTLS is available to the tests])],
+  [no], [],
+  [AC_MSG_ERROR([unknown X.509 backend '$with_x509' (known: gnutls, no)])])
 GNUTLS_PC_REQUIRES=
-AS_IF([test "x$with_gnutls" != xno], [GNUTLS_PC_REQUIRES=gnutls])
+AS_IF([test "x$with_x509" = xgnutls], [GNUTLS_PC_REQUIRES=gnutls])
 AC_SUBST([GNUTLS_PC_REQUIRES])
-AM_CONDITIONAL([HAVE_GNUTLS], [test "x$with_gnutls" != xno])
+AM_CONDITIONAL([X509_GNUTLS], [test "x$with_x509" = xgnutls])
+AM_CONDITIONAL([HAVE_X509], [test "x$with_x509" != xno])
+AM_CONDITIONAL([HAVE_GNUTLS], [test "x$with_x509" = xgnutls])
 
 dnl wolfSSL is an optional test dependency: an independent DTLS 1.3 peer for
 dnl the interoperability tests (integration/interop-dtls.sh).  The library itself
