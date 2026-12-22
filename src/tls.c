@@ -283,6 +283,50 @@ gq_tls_record_limits (const gq_tls *t, uint16_t *send_limit,
   return t->info.record_send_limit != 0;
 }
 
+/* Take the first configuration of the list we can use, and the HPKE context
+   for it: the enc is to go in the first ClientHelloOuter.  GQ_ERR_ENCODING if
+   the list is not one, GQ_ERR_UNSUPPORTED if there is nothing in it for us
+   (including a key that is not one).  */
+static int
+ech_choose_config (gq_tls *t)
+{
+  const gq_tls_config *cfg = &t->cfg;
+  uint8_t *info;
+  gq_slice raw;
+  gq_ech_config c;
+  unsigned kdf, aead;
+  size_t n;
+  int r;
+
+  r = gqi_ech_select ((gq_slice) { cfg->ech_config_list,
+                                   cfg->ech_config_list_len },
+                      &c, &kdf, &aead);
+  if (r != GQ_OK)
+    return r;
+  raw = c.raw;
+  /* info = "tls ech" || 0x00 || ECHConfig (section 6.1).  */
+  info = malloc (8 + raw.len);
+  if (info == NULL)
+    return GQ_ERR_NOMEM;
+  memcpy (info, "tls ech", 8);
+  memcpy (info + 8, raw.data, raw.len);
+  n = 8 + raw.len;
+  r = gqi_hpke_setup_s (c.kem_id, kdf, aead, c.public_key.data,
+                        c.public_key.len, info, n, t->ech_enc, &t->ech_ctx);
+  free (info);
+  if (r != GQ_OK)
+    return GQ_ERR_UNSUPPORTED;
+  t->ech_cfg = c;
+  t->ech_kdf = kdf;
+  t->ech_aead = aead;
+  t->ech_enc_len = gqi_hpke_pk_len (c.kem_id);
+  memcpy (t->ech_public, c.public_name.data, c.public_name.len);
+  t->ech_public[c.public_name.len] = 0;
+  t->ech = GQ_ECH_OFFERED;
+  t->ech_real = 1;
+  return GQ_OK;
+}
+
 int
 gq_tls_client_new (gq_tls **out, const gq_tls_config *cfg,
                    const gq_tls_sink *sink)
@@ -318,6 +362,14 @@ gq_tls_client_new (gq_tls **out, const gq_tls_config *cfg,
       && (cfg->record_size_limit < 64 || cfg->record_size_limit > 65535
           || cfg->quic || cfg->transport_params || cfg->also_tls12))
     return GQ_ERR_INVAL;
+  /* Encrypted Client Hello is for TLS 1.3 alone, over a byte stream or QUIC
+     (not DTLS, yet), and a list has to be a list.  */
+  if ((cfg->ech_config_list_len != 0 && cfg->ech_config_list == NULL)
+      || (cfg->ech_required && cfg->ech_config_list_len == 0)
+      || ((cfg->ech_config_list_len != 0 || cfg->ech_grease)
+          && cfg->dtls)
+      || (cfg->ech_config_list_len != 0 && cfg->also_tls12))
+    return GQ_ERR_INVAL;
   TRY (gq_crypto_init ());
 
   t = calloc (1, sizeof *t);
@@ -335,6 +387,21 @@ gq_tls_client_new (gq_tls **out, const gq_tls_config *cfg,
   if (t->cfg.max_message_len == 0)
     t->cfg.max_message_len = 65536;
   t->n_cc = cfg->no_certificate_compression ? 0 : gqi_certcomp_list (t->cc_algs);
+
+  if (cfg->ech_config_list_len != 0)
+    {
+      int r = ech_choose_config (t);
+
+      if (r != GQ_OK && (r != GQ_ERR_UNSUPPORTED || cfg->ech_required))
+        {
+          gq_wipe (t, sizeof *t);
+          free (t);
+          return r;
+        }
+    }
+  if (t->ech == GQ_ECH_NONE && cfg->ech_grease)
+    t->ech = GQ_ECH_GREASE;
+  t->info.ech = t->ech == GQ_ECH_OFFERED ? GQ_ECH_NONE : t->ech;
 
   if (cfg->also_tls12)
     {
@@ -354,13 +421,35 @@ gq_tls_client_new (gq_tls **out, const gq_tls_config *cfg,
       return GQ_ERR_INVAL;
     }
   if (gq_transcript_new (&t->t256, GQ_HASH_SHA256) != GQ_OK
-      || gq_transcript_new (&t->t384, GQ_HASH_SHA384) != GQ_OK)
+      || gq_transcript_new (&t->t384, GQ_HASH_SHA384) != GQ_OK
+      || (t->ech_real && (gq_transcript_new (&t->o256, GQ_HASH_SHA256) != GQ_OK
+                          || gq_transcript_new (&t->o384, GQ_HASH_SHA384)
+                             != GQ_OK)))
     {
       gq_tls_free (t);
       return GQ_ERR_NOMEM;
     }
   t->st = ST_NEW;
   *out = t;
+  return GQ_OK;
+}
+
+int
+gq_tls_ech_status (const gq_tls *t)
+{
+  return t == NULL ? GQ_ECH_NONE : t->ech;
+}
+
+int
+gq_tls_ech_retry_configs (const gq_tls *t, const uint8_t **list, size_t *len)
+{
+  /* Only a connection that was given up because ECH was not accepted, after
+     the certificate was good for the public name, has anything to believe.  */
+  if (t == NULL || list == NULL || len == NULL || t->ech != GQ_ECH_REJECTED
+      || t->alert != GQ_ALERT_ECH_REQUIRED)
+    return GQ_ERR_INVAL;
+  *list = t->ech_retry;
+  *len = t->ech_retry_len;
   return GQ_OK;
 }
 
@@ -372,6 +461,11 @@ gq_tls_free (gq_tls *t)
   gq_transcript_free (t->t256);
   gq_transcript_free (t->t384);
   gq_transcript_free (t->tr);	/* The one in use, once the hash is chosen.  */
+  gq_transcript_free (t->o256);
+  gq_transcript_free (t->o384);
+  gqi_hpke_wipe (&t->ech_ctx);
+  free (t->ech_retry);
+  free (t->grease);
   gq_pubkey_free (t->peer_key);
   if (t->msg)
     {
@@ -410,24 +504,67 @@ gen_kx (gq_tls *t, unsigned group, gq_kx_key *key)
    so servers with common RSA chains can still answer.  */
 static const uint16_t cert_only_sigs[] = { 0x0401, 0x0501, 0x0601 };
 
+/* Which ClientHello put_ch makes.  An ordinary one, or one of the three of an
+   Encrypted Client Hello offer (RFC 9849): the ClientHelloInner as it is
+   hashed; the EncodedClientHelloInner (section 5.1), which has no session ID
+   and no message header and stands in the extensions that the outer one
+   repeats with one ech_outer_extensions; and the ClientHelloOuter, with the
+   extension of the outer form last and a payload of zeros for the sealed
+   one.  */
+enum chmode { CH_PLAIN, CH_INNER, CH_ENCODED, CH_OUTER };
+
+struct ch_form
+{
+  enum chmode mode;
+  gq_wbuf *scratch;		/* CH_ENCODED: where the extensions that are
+				   replaced are written, and thrown away.  */
+  unsigned kdf, aead;		/* CH_OUTER: the extension.  */
+  unsigned config_id;
+  gq_slice enc, payload;
+};
+
+#define GQ_EXT_ECH_OUTER_EXTENSIONS 0xfd00
+
 static void
-put_ch (gq_tls *t, gq_wbuf *w, int second, size_t *binders_off)
+put_ch (gq_tls *t, gq_wbuf *w, int second, size_t *binders_off,
+        const struct ch_form *f)
 {
   size_t i, nshares = second ? (t->n_kx ? 1 : 0) : t->n_kx;
   static const uint8_t zeros[GQ_MAX_HASH_LEN];
+  gq_wbuf *main_w = w;
+  uint16_t run[24];
+  size_t n_run = 0;
+  /* The TLS 1.2 offer is for an ordinary ClientHello.  */
+  size_t n12 = f->mode == CH_PLAIN ? t->n_suites12 : 0;
+  const char *sni = f->mode == CH_OUTER ? t->ech_public : t->cfg.server_name;
 
-  gq_wbuf_hs_open (w, GQ_HS_CLIENT_HELLO);
+/* An extension of the run that the outer ClientHello repeats: in the encoded
+   inner one it is only named.  */
+#define RUN_EXT(type) \
+  do \
+    { \
+      if (f->mode == CH_ENCODED && n_run < sizeof run / sizeof run[0]) \
+        { \
+          run[n_run++] = (uint16_t) (type); \
+          w = f->scratch; \
+        } \
+      gq_wbuf_ext_open (w, (type)); \
+    } \
+  while (0)
+
+  if (f->mode != CH_ENCODED)
+    gq_wbuf_hs_open (w, GQ_HS_CLIENT_HELLO);
   gq_wbuf_u16 (w, t->dtls ? 0xfefd : 0x0303);
-  gq_wbuf_bytes (w, t->random, 32);
+  gq_wbuf_bytes (w, f->mode == CH_OUTER ? t->orandom : t->random, 32);
   gq_wbuf_open (w, 1);
-  gq_wbuf_bytes (w, t->sid, t->sid_len);
+  gq_wbuf_bytes (w, t->sid, f->mode == CH_ENCODED ? 0 : t->sid_len);
   gq_wbuf_close (w);
   if (t->dtls)			/* legacy_cookie: always empty (RFC 9147 5.3).  */
     gq_wbuf_u8 (w, 0);
   gq_wbuf_open (w, 2);
   for (i = 0; i < t->n_suites; i++)
     gq_wbuf_u16 (w, t->suites[i]);
-  for (i = 0; i < t->n_suites12; i++)
+  for (i = 0; i < n12; i++)
     gq_wbuf_u16 (w, t->suites12[i]);
   gq_wbuf_close (w);
   gq_wbuf_open (w, 1);
@@ -445,29 +582,29 @@ put_ch (gq_tls *t, gq_wbuf *w, int second, size_t *binders_off)
       gq_wbuf_close (w);
       gq_wbuf_close (w);
     }
-  if (t->cfg.server_name)
+  if (sni)
     {
       gq_wbuf_ext_open (w, GQ_EXT_SERVER_NAME);
       gq_wbuf_open (w, 2);
       gq_wbuf_u8 (w, 0);
       gq_wbuf_open (w, 2);
-      gq_wbuf_bytes (w, t->cfg.server_name, strlen (t->cfg.server_name));
+      gq_wbuf_bytes (w, sni, strlen (sni));
       gq_wbuf_close (w);
       gq_wbuf_close (w);
       gq_wbuf_close (w);
     }
-  gq_wbuf_ext_open (w, GQ_EXT_SUPPORTED_GROUPS);
+  RUN_EXT (GQ_EXT_SUPPORTED_GROUPS);
   gq_wbuf_open (w, 2);
   for (i = 0; i < t->n_groups; i++)
     gq_wbuf_u16 (w, t->groups[i]);
   gq_wbuf_close (w);
   gq_wbuf_close (w);
-  gq_wbuf_ext_open (w, GQ_EXT_SIGNATURE_ALGORITHMS);
+  RUN_EXT (GQ_EXT_SIGNATURE_ALGORITHMS);
   gq_wbuf_open (w, 2);
   for (i = 0; i < t->n_sigs; i++)
     gq_wbuf_u16 (w, t->sigs[i]);
   /* Also what a TLS 1.2 server may sign its key exchange with.  */
-  for (i = 0; i < t->n_sigs12; i++)
+  for (i = 0; i < (n12 ? t->n_sigs12 : 0); i++)
     {
       size_t k;
       int dup = 0;
@@ -479,7 +616,7 @@ put_ch (gq_tls *t, gq_wbuf *w, int second, size_t *binders_off)
     }
   gq_wbuf_close (w);
   gq_wbuf_close (w);
-  gq_wbuf_ext_open (w, 50);			/* signature_algorithms_cert */
+  RUN_EXT (50);					/* signature_algorithms_cert */
   gq_wbuf_open (w, 2);
   for (i = 0; i < t->n_sigs; i++)
     gq_wbuf_u16 (w, t->sigs[i]);
@@ -487,14 +624,14 @@ put_ch (gq_tls *t, gq_wbuf *w, int second, size_t *binders_off)
     gq_wbuf_u16 (w, cert_only_sigs[i]);
   gq_wbuf_close (w);
   gq_wbuf_close (w);
-  gq_wbuf_ext_open (w, GQ_EXT_SUPPORTED_VERSIONS);
+  RUN_EXT (GQ_EXT_SUPPORTED_VERSIONS);
   gq_wbuf_open (w, 1);
   gq_wbuf_u16 (w, t->dtls ? 0xfefc : 0x0304);
-  if (t->n_suites12)
+  if (n12)
     gq_wbuf_u16 (w, t->dtls ? 0xfefd : 0x0303);
   gq_wbuf_close (w);
   gq_wbuf_close (w);
-  gq_wbuf_ext_open (w, GQ_EXT_KEY_SHARE);
+  RUN_EXT (GQ_EXT_KEY_SHARE);
   gq_wbuf_open (w, 2);
   for (i = 0; i < nshares; i++)
     {
@@ -507,7 +644,7 @@ put_ch (gq_tls *t, gq_wbuf *w, int second, size_t *binders_off)
   gq_wbuf_close (w);
   if (t->cfg.n_alpn)
     {
-      gq_wbuf_ext_open (w, GQ_EXT_ALPN);
+      RUN_EXT (GQ_EXT_ALPN);
       gq_wbuf_open (w, 2);
       for (i = 0; i < t->cfg.n_alpn; i++)
         {
@@ -518,7 +655,7 @@ put_ch (gq_tls *t, gq_wbuf *w, int second, size_t *binders_off)
       gq_wbuf_close (w);
       gq_wbuf_close (w);
     }
-  if (t->n_suites12)
+  if (n12)
     {
       /* The TLS 1.2 profile's hardening extensions (extended master secret,
          secure renegotiation indication), the point format and the empty
@@ -539,13 +676,13 @@ put_ch (gq_tls *t, gq_wbuf *w, int second, size_t *binders_off)
     }
   if (t->quic)
     {
-      gq_wbuf_ext_open (w, GQ_EXT_QUIC_TRANSPORT_PARAMETERS);
+      RUN_EXT (GQ_EXT_QUIC_TRANSPORT_PARAMETERS);
       gq_wbuf_bytes (w, t->cfg.transport_params, t->cfg.transport_params_len);
       gq_wbuf_close (w);
     }
   if (t->rsl_own)
     {
-      gq_wbuf_ext_open (w, GQ_EXT_RECORD_SIZE_LIMIT);
+      RUN_EXT (GQ_EXT_RECORD_SIZE_LIMIT);
       gq_wbuf_u16 (w, t->rsl_own);
       gq_wbuf_close (w);
     }
@@ -553,7 +690,7 @@ put_ch (gq_tls *t, gq_wbuf *w, int second, size_t *binders_off)
     {
       size_t k;
 
-      gq_wbuf_ext_open (w, GQ_EXT_COMPRESS_CERTIFICATE);
+      RUN_EXT (GQ_EXT_COMPRESS_CERTIFICATE);
       gq_wbuf_open (w, 1);
       for (k = 0; k < t->n_cc; k++)
         gq_wbuf_u16 (w, t->cc_algs[k]);
@@ -562,7 +699,7 @@ put_ch (gq_tls *t, gq_wbuf *w, int second, size_t *binders_off)
     }
   if (second && t->cookie_len && !t->dtls)
     {
-      gq_wbuf_ext_open (w, GQ_EXT_COOKIE);
+      RUN_EXT (GQ_EXT_COOKIE);
       gq_wbuf_open (w, 2);
       gq_wbuf_bytes (w, t->cookie, t->cookie_len);
       gq_wbuf_close (w);
@@ -572,11 +709,39 @@ put_ch (gq_tls *t, gq_wbuf *w, int second, size_t *binders_off)
      even on a first connection.  pre_shared_key, if we have a session to
      resume, must come last; its binder is a placeholder here and is filled
      in once the rest of the message is final.  */
-  gq_wbuf_ext_open (w, GQ_EXT_PSK_KEY_EXCHANGE_MODES);
+  RUN_EXT (GQ_EXT_PSK_KEY_EXCHANGE_MODES);
   gq_wbuf_open (w, 1);
   gq_wbuf_u8 (w, GQ_PSK_DHE_KE);
   gq_wbuf_close (w);
   gq_wbuf_close (w);
+  /* The run ends.  In the encoded inner ClientHello what it held is named in
+     an ech_outer_extensions, in the same order (section 5.1).  */
+  w = main_w;
+  if (f->mode == CH_ENCODED && n_run)
+    {
+      gq_wbuf_ext_open (w, GQ_EXT_ECH_OUTER_EXTENSIONS);
+      gq_wbuf_open (w, 1);
+      for (i = 0; i < n_run; i++)
+        gq_wbuf_u16 (w, run[i]);
+      gq_wbuf_close (w);
+      gq_wbuf_close (w);
+    }
+  switch (f->mode)
+    {
+    case CH_INNER:
+    case CH_ENCODED:
+      gq_build_ech_inner_ext (w);
+      break;
+    case CH_OUTER:
+      gq_build_ech_outer_ext (w, f->kdf, f->aead, f->config_id, f->enc,
+                              f->payload);
+      break;
+    default:
+      /* A decoy, if that is what this connection is to show.  */
+      if (t->ech == GQ_ECH_GREASE && t->grease)
+        gq_wbuf_bytes (w, t->grease, t->grease_len);
+      break;
+    }
   if (t->early_offered && !second)
     {
       gq_wbuf_ext_open (w, GQ_EXT_EARLY_DATA);	/* Empty; before the PSK.  */
@@ -605,7 +770,9 @@ put_ch (gq_tls *t, gq_wbuf *w, int second, size_t *binders_off)
       gq_wbuf_close (w);
     }
   gq_wbuf_close (w);
-  gq_wbuf_close (w);
+  if (f->mode != CH_ENCODED)
+    gq_wbuf_close (w);
+#undef RUN_EXT
 }
 
 /* Compute the PSK binder over the ClientHello truncated before the binders
@@ -640,19 +807,123 @@ fill_binder (gq_tls *t, uint8_t *buf, size_t len, size_t boff, int second)
   return r;
 }
 
+/* Encrypted Client Hello (RFC 9849), the client's side of it.
+
+   The ClientHelloInner is the one we mean, and the transcript of the
+   handshake if the server takes it.  It is made again as an
+   EncodedClientHelloInner, padded, and sealed to the server's key inside a
+   ClientHelloOuter for the public name, which is what goes out; until the
+   server's first hello says which of the two it answered, both are hashed.  */
+static int
+send_ch_ech (gq_tls *t, int second)
+{
+  uint8_t *inner = malloc (CH_BUF), *enc = malloc (CH_BUF);
+  uint8_t *outer = malloc (CH_BUF), *scr = malloc (CH_BUF), *zeros = NULL;
+  gq_wbuf wi, we, wo, ws;
+  struct ch_form f;
+  size_t binders_off = 0, d, m, pad, l, payload;
+  int r = GQ_OK;
+
+  if (inner == NULL || enc == NULL || outer == NULL || scr == NULL)
+    r = GQ_ERR_NOMEM;
+  if (r == GQ_OK)
+    {
+      /* The ClientHelloInner.  */
+      memset (&f, 0, sizeof f);
+      f.mode = CH_INNER;
+      gq_wbuf_init (&wi, inner, CH_BUF);
+      put_ch (t, &wi, second, &binders_off, &f);
+      r = gq_wbuf_status (&wi);
+    }
+  if (r == GQ_OK)
+    {
+      /* The EncodedClientHelloInner, and the padding of section 6.1.3: for
+         a server name that is short of the longest the server has (or, with
+         none, as if there were one that long), then to a multiple of 32.  */
+      f.mode = CH_ENCODED;
+      gq_wbuf_init (&ws, scr, CH_BUF);
+      f.scratch = &ws;
+      gq_wbuf_init (&we, enc, CH_BUF);
+      put_ch (t, &we, second, &binders_off, &f);
+      r = gq_wbuf_status (&we);
+    }
+  if (r == GQ_OK)
+    {
+      d = t->cfg.server_name ? strlen (t->cfg.server_name) : 0;
+      m = t->ech_cfg.max_name_len;
+      pad = t->cfg.server_name ? (m > d ? m - d : 0) : m + 9;
+      l = we.len + pad;
+      pad += 31 - ((l - 1) % 32);
+      payload = we.len + pad + GQ_AEAD_TAG_LEN;
+      zeros = calloc (1, payload);
+      if (zeros == NULL || we.len + pad > CH_BUF)
+        r = GQ_ERR_NOMEM;
+    }
+  if (r == GQ_OK)
+    {
+      /* The ClientHelloOuter with zeros for the payload, which is also what
+         the associated data is (without the message header), and then the
+         payload sealed in place.  */
+      memset (enc + we.len, 0, pad);
+      memset (&f, 0, sizeof f);
+      f.mode = CH_OUTER;
+      f.kdf = t->ech_kdf;
+      f.aead = t->ech_aead;
+      f.config_id = t->ech_cfg.config_id;
+      f.enc = second ? (gq_slice) { NULL, 0 }
+                     : (gq_slice) { t->ech_enc, t->ech_enc_len };
+      f.payload = (gq_slice) { zeros, payload };
+      gq_wbuf_init (&wo, outer, CH_BUF);
+      put_ch (t, &wo, second, &binders_off, &f);
+      r = gq_wbuf_status (&wo);
+    }
+  if (r == GQ_OK)
+    r = gqi_hpke_seal (&t->ech_ctx, outer + 4, wo.len - 4, enc, we.len + pad,
+                       outer + wo.len - payload, payload);
+  if (r == GQ_OK)
+    r = gqi_emit (t, GQ_LEVEL_INITIAL, outer, wo.len);
+  if (r == GQ_OK)
+    {
+      gq_slice mi = { inner, wi.len }, mo = { outer, wo.len };
+
+      if (!second)
+        r = gqi_tr_update (t, mi)
+            | gq_transcript_update (t->o256, mo.data, mo.len)
+            | gq_transcript_update (t->o384, mo.data, mo.len);
+      else
+        r = gqi_tr_update (t, t->ech == GQ_ECH_REJECTED ? mo : mi);
+      if (r != GQ_OK)
+        r = gqi_fail (t, GQ_ALERT_INTERNAL_ERROR, GQ_ERR_CRYPTO);
+    }
+  else if (t->st != ST_FAILED)
+    r = gqi_fail (t, GQ_ALERT_INTERNAL_ERROR, r);
+  free (inner);
+  free (enc);
+  free (outer);
+  free (scr);
+  free (zeros);
+  return r;
+}
+
 /* Build the ClientHello, send it and hash it.  */
 static int
 send_ch (gq_tls *t, int second)
 {
-  uint8_t *buf = malloc (CH_BUF);
+  uint8_t *buf;
   gq_wbuf w;
   size_t binders_off = 0;
+  struct ch_form f;
   int r;
 
+  if (t->ech_real)
+    return send_ch_ech (t, second);
+  buf = malloc (CH_BUF);
   if (buf == NULL)
     return gqi_fail (t, GQ_ALERT_INTERNAL_ERROR, GQ_ERR_NOMEM);
+  memset (&f, 0, sizeof f);
+  f.mode = CH_PLAIN;
   gq_wbuf_init (&w, buf, CH_BUF);
-  put_ch (t, &w, second, &binders_off);
+  put_ch (t, &w, second, &binders_off, &f);
   r = gq_wbuf_status (&w);
   if (r == GQ_OK && t->offered)
     r = fill_binder (t, buf, w.len, binders_off, second);
@@ -698,6 +969,73 @@ send_ch (gq_tls *t, int second)
   return r;
 }
 
+/* The decoy of RFC 9849 section 6.2: an outer extension for a config nobody
+   has, with an enc that is a point on X25519 and a payload of random bytes the
+   size of what an ECH ClientHello would carry (of this ClientHello, padded to a
+   multiple of 32, and a tag).  It is made once, for a second ClientHello after
+   a HelloRetryRequest has to repeat it.  */
+static int
+make_grease (gq_tls *t)
+{
+  uint8_t pk[GQI_HPKE_PK_MAX], sk[GQI_HPKE_SK_MAX], rb[3];
+  uint8_t *enc = malloc (CH_BUF), *scr = malloc (CH_BUF), *payload = NULL;
+  uint8_t *ext = NULL;
+  gq_wbuf we, ws, wx;
+  struct ch_form f;
+  size_t binders_off = 0, plen = 0, cap;
+  unsigned aead;
+  int r = GQ_OK;
+
+  if (enc == NULL || scr == NULL)
+    r = GQ_ERR_NOMEM;
+  if (r == GQ_OK)
+    r = gqi_rnd (t, rb, sizeof rb);
+  if (r == GQ_OK)
+    r = gqi_hpke_keypair (GQI_HPKE_KEM_X25519, pk, sk);
+  gq_wipe (sk, sizeof sk);
+  if (r == GQ_OK)
+    {
+      memset (&f, 0, sizeof f);
+      f.mode = CH_ENCODED;
+      gq_wbuf_init (&ws, scr, CH_BUF);
+      f.scratch = &ws;
+      gq_wbuf_init (&we, enc, CH_BUF);
+      put_ch (t, &we, 0, &binders_off, &f);
+      r = gq_wbuf_status (&we);
+    }
+  if (r == GQ_OK)
+    {
+      plen = we.len + (31 - ((we.len - 1) % 32)) + GQ_AEAD_TAG_LEN;
+      cap = 4 + 1 + 2 + 2 + 1 + 2 + 32 + 2 + plen;
+      payload = malloc (plen);
+      ext = malloc (cap);
+      if (payload == NULL || ext == NULL)
+        r = GQ_ERR_NOMEM;
+    }
+  if (r == GQ_OK)
+    r = gqi_rnd (t, payload, plen);
+  if (r == GQ_OK)
+    {
+      aead = (rb[1] & 1) ? GQI_HPKE_AEAD_CHACHA20_POLY1305
+                         : GQI_HPKE_AEAD_AES_128_GCM;
+      gq_wbuf_init (&wx, ext, cap);
+      gq_build_ech_outer_ext (&wx, GQI_HPKE_KDF_SHA256, aead, rb[0],
+                              (gq_slice) { pk, 32 }, (gq_slice) { payload, plen });
+      r = gq_wbuf_status (&wx);
+    }
+  if (r == GQ_OK)
+    {
+      t->grease = ext;
+      t->grease_len = wx.len;
+      ext = NULL;
+    }
+  free (enc);
+  free (scr);
+  free (payload);
+  free (ext);
+  return r == GQ_OK ? r : gqi_fail (t, GQ_ALERT_INTERNAL_ERROR, r);
+}
+
 int
 gq_tls_start (gq_tls *t)
 {
@@ -708,6 +1046,8 @@ gq_tls_start (gq_tls *t)
     return GQ_ERR_INVAL;
 
   TRY (gqi_rnd (t, t->random, 32));
+  if (t->ech_real)
+    TRY (gqi_rnd (t, t->orandom, 32));
   if (!t->quic && !t->dtls)
     {
       /* Compatibility session ID for middleboxes (RFC 8446 appendix D.4).
@@ -757,7 +1097,9 @@ gq_tls_start (gq_tls *t)
           t->n_kx = 2;
         }
     }
-  if (t->cfg.resume)
+  /* A ticket is not offered with Encrypted Client Hello: it would have to be
+     in the inner ClientHello alone (section 6.1.2).  */
+  if (t->cfg.resume && !t->ech_real)
     {
       const gq_tls_session *r = t->cfg.resume;
       enum gq_aead a;
@@ -790,6 +1132,8 @@ gq_tls_start (gq_tls *t)
                      t->offered->alpn_len) == 0;
       t->early_offered = alpn_ok;
     }
+  if (t->ech == GQ_ECH_GREASE)
+    TRY (make_grease (t));
   t->st = ST_WAIT_SH;
   return send_ch (t, 0);
 }
@@ -818,6 +1162,87 @@ select_transcript (gq_tls *t)
   return GQ_OK;
 }
 
+/* Encrypted Client Hello: how the server answered (RFC 9849 section 6.1.4).
+
+   The transcript of the ClientHelloInner so far, with the server's message
+   whose last 8 octets (at AT in MSG) are taken as zeros, is hashed, and
+   HKDF turns it, with the ClientHelloInner's random, into the 8 octets a
+   server that took the inner one puts there.  */
+static gq_transcript *
+ech_base (const gq_tls *t)
+{
+  if (t->tr)
+    return t->tr;
+  return t->hash == GQ_HASH_SHA256 ? t->t256 : t->t384;
+}
+
+static int
+ech_confirm (const gq_tls *t, gq_slice msg, size_t at, const char *label,
+             uint8_t out[8])
+{
+  gq_transcript *tmp = NULL;
+  uint8_t th[GQ_MAX_HASH_LEN], prk[GQ_MAX_HASH_LEN];
+  uint8_t *copy = malloc (msg.len);
+  int r;
+
+  if (copy == NULL)
+    return GQ_ERR_NOMEM;
+  memcpy (copy, msg.data, msg.len);
+  memset (copy + at, 0, 8);
+  r = gq_transcript_copy (ech_base (t), &tmp);
+  if (r == GQ_OK)
+    r = gq_transcript_update (tmp, copy, msg.len);
+  if (r == GQ_OK)
+    r = gq_transcript_hash (tmp, th, t->hlen);
+  gq_transcript_free (tmp);
+  free (copy);
+  if (r == GQ_OK)
+    r = gq_hkdf_extract (t->hash, NULL, 0, t->random, 32, prk, t->hlen);
+  if (r == GQ_OK)
+    r = gq_hkdf_expand_label (t->hash, prk, t->hlen, label, th, t->hlen, out, 8);
+  gq_wipe (prk, sizeof prk);
+  return r;
+}
+
+/* The server has answered one of the two: keep the transcript of that one.  */
+static void
+ech_choose (gq_tls *t, int accepted)
+{
+  if (accepted)
+    {
+      gq_transcript_free (t->o256);
+      gq_transcript_free (t->o384);
+    }
+  else
+    {
+      gq_transcript_free (t->t256);
+      gq_transcript_free (t->t384);
+      t->t256 = t->o256;
+      t->t384 = t->o384;
+    }
+  t->o256 = t->o384 = NULL;
+  t->ech = accepted ? GQ_ECH_ACCEPTED : GQ_ECH_REJECTED;
+  t->info.ech = t->ech;
+}
+
+static int
+ech_check_sh (gq_tls *t, gq_slice msg, const gq_server_hello *sh)
+{
+  uint8_t want[8];
+  size_t at = (size_t) (sh->random - msg.data) + 24;
+  int r, match;
+
+  r = ech_confirm (t, msg, at, "ech accept confirmation", want);
+  if (r != GQ_OK)
+    return gqi_fail (t, GQ_ALERT_INTERNAL_ERROR, r);
+  match = gq_ct_equal (want, sh->random + 24, 8);
+  if (t->ech == GQ_ECH_ACCEPTED)	/* Taken at the HelloRetryRequest.  */
+    return match ? GQ_OK : gqi_fail (t, GQ_ALERT_ILLEGAL_PARAMETER,
+                                     GQ_ERR_PROTOCOL);
+  ech_choose (t, match);
+  return GQ_OK;
+}
+
 static int
 on_hrr (gq_tls *t, gq_slice msg, const gq_server_hello *sh)
 {
@@ -825,6 +1250,7 @@ on_hrr (gq_tls *t, gq_slice msg, const gq_server_hello *sh)
   unsigned type;
   uint16_t group = 0, ver = 0;
   int have_ks = 0, have_ver = 0;
+  const uint8_t *ech_conf = NULL;
   gq_kx_key nk;
   size_t i;
 
@@ -879,6 +1305,14 @@ on_hrr (gq_tls *t, gq_slice msg, const gq_server_hello *sh)
           t->cookie_len = c.len;
           break;
         }
+      case GQ_EXT_ENCRYPTED_CLIENT_HELLO:
+        /* Only for a client that sent one (a decoy is checked and ignored).  */
+        if (t->ech != GQ_ECH_OFFERED && t->ech != GQ_ECH_GREASE)
+          return gqi_fail (t, GQ_ALERT_UNSUPPORTED_EXTENSION, GQ_ERR_PROTOCOL);
+        if (v.len != 8)
+          return gqi_fail (t, GQ_ALERT_DECODE_ERROR, GQ_ERR_ENCODING);
+        ech_conf = v.data;
+        break;
       default:
         return gqi_fail (t, GQ_ALERT_UNSUPPORTED_EXTENSION, GQ_ERR_PROTOCOL);
       }
@@ -907,6 +1341,25 @@ on_hrr (gq_tls *t, gq_slice msg, const gq_server_hello *sh)
     }
   else if (t->n_kx > 1)
     t->n_kx = 1;		/* Cookie-only retry: keep the first share.  */
+
+  /* Encrypted Client Hello: with the extension that confirms it the server
+     has taken the inner ClientHello, without it (or with the wrong
+     confirmation) the outer one.  */
+  if (t->ech == GQ_ECH_OFFERED)
+    {
+      uint8_t want[8];
+      int ok = 0, er;
+
+      if (ech_conf != NULL)
+        {
+          er = ech_confirm (t, msg, (size_t) (ech_conf - msg.data),
+                            "hrr ech accept confirmation", want);
+          if (er != GQ_OK)
+            return gqi_fail (t, GQ_ALERT_INTERNAL_ERROR, er);
+          ok = gq_ct_equal (want, ech_conf, 8);
+        }
+      ech_choose (t, ok);
+    }
 
   /* Transcript restarts from message_hash (ClientHello1).  */
   select_transcript (t);
@@ -1001,6 +1454,8 @@ on_server_hello (gq_tls *t, gq_slice msg, gq_slice body)
   if (t->resumed && t->offered->hash != t->hash)
     return gqi_fail (t, GQ_ALERT_ILLEGAL_PARAMETER, GQ_ERR_PROTOCOL);
   t->info.resumed = t->resumed;
+  if (t->ech == GQ_ECH_OFFERED || (t->ech == GQ_ECH_ACCEPTED && t->hrr_seen))
+    TRY (ech_check_sh (t, msg, &sh));
   if (!t->tr)
     select_transcript (t);
   if (gqi_tr_update (t, msg) != GQ_OK)
@@ -1063,9 +1518,33 @@ on_encrypted_extensions (gq_tls *t, gq_slice msg, gq_slice body)
     switch (type)
       {
       case GQ_EXT_SERVER_NAME:
-        if (v.len != 0 || t->cfg.server_name == NULL)
+        if (v.len != 0
+            || (t->cfg.server_name == NULL && t->ech != GQ_ECH_REJECTED))
           return gqi_fail (t, GQ_ALERT_ILLEGAL_PARAMETER, GQ_ERR_PROTOCOL);
         break;
+      case GQ_EXT_ENCRYPTED_CLIENT_HELLO:
+        {
+          /* The configurations for a retry (RFC 9849 section 6.1.6): to be a
+             list, and if it was the outer ClientHello that was answered, to
+             be kept.  A decoy's are checked and dropped (section 6.2).  */
+          gq_slice configs;
+
+          if (t->ech != GQ_ECH_REJECTED && t->ech != GQ_ECH_GREASE)
+            return gqi_fail (t, GQ_ALERT_UNSUPPORTED_EXTENSION,
+                             GQ_ERR_PROTOCOL);
+          if (gq_ech_retry_parse (v, &configs) != GQ_OK)
+            return gqi_fail (t, GQ_ALERT_DECODE_ERROR, GQ_ERR_ENCODING);
+          if (t->ech == GQ_ECH_REJECTED)
+            {
+              free (t->ech_retry);
+              t->ech_retry = malloc (v.len);
+              if (t->ech_retry == NULL)
+                return gqi_fail (t, GQ_ALERT_INTERNAL_ERROR, GQ_ERR_NOMEM);
+              memcpy (t->ech_retry, v.data, v.len);
+              t->ech_retry_len = v.len;
+            }
+          break;
+        }
       case GQ_EXT_SUPPORTED_GROUPS:
         break;			/* Advice for future connections.  */
       case GQ_EXT_ALPN:
@@ -1203,6 +1682,7 @@ static int
 on_certificate (gq_tls *t, gq_slice msg, gq_slice body)
 {
   gq_slice ctx, entries, der, ex, chain[MAX_CHAIN];
+  const char *name;
   size_t n = 0;
   int r;
 
@@ -1224,22 +1704,25 @@ on_certificate (gq_tls *t, gq_slice msg, gq_slice body)
   if (n == 0)
     return gqi_fail (t, GQ_ALERT_DECODE_ERROR, GQ_ERR_ENCODING);
 
+  /* After Encrypted Client Hello was not accepted the outer handshake goes
+     on, and what the certificate has to be good for is the public name
+     (RFC 9849 section 6.1.7), whatever we were asked to check.  */
+  name = t->ech == GQ_ECH_REJECTED ? t->ech_public : t->cfg.server_name;
   if (t->sink.verify_peer)
     {
-      if (t->sink.verify_peer (t->sink.user, chain, n, t->cfg.server_name))
+      if (t->sink.verify_peer (t->sink.user, chain, n, name))
         return gqi_fail (t, GQ_ALERT_BAD_CERTIFICATE, GQ_ERR_CERT);
     }
   else
     {
       enum gq_cert_error why;
 
-      if (gq_trust_verify_chain (t->cfg.trust, chain, n, t->cfg.server_name,
-                                 &why) != GQ_OK)
+      if (gq_trust_verify_chain (t->cfg.trust, chain, n, name, &why) != GQ_OK)
         return gqi_fail (t, gqi_cert_error_alert (why), GQ_ERR_CERT);
     }
   if (gq_pubkey_from_cert (&t->peer_key, chain[0].data, chain[0].len) != GQ_OK)
     return gqi_fail (t, GQ_ALERT_BAD_CERTIFICATE, GQ_ERR_CERT);
-  if (t->sink.peer_chain)
+  if (t->sink.peer_chain && t->ech != GQ_ECH_REJECTED)
     t->sink.peer_chain (t->sink.user, chain, n);
   if (gqi_tr_update (t, msg) != GQ_OK)
     return gqi_fail (t, GQ_ALERT_INTERNAL_ERROR, GQ_ERR_CRYPTO);
@@ -1363,8 +1846,10 @@ send_client_auth (gq_tls *t)
   unsigned scheme = 0;
   gq_wbuf w;
   gq_slice ctx = { t->cr_ctx, t->cr_ctx_len };
-  int have = t->cfg.client_key && t->cfg.client_chain
-    && t->cfg.n_client_chain, r;
+  /* To a server that was not asked for, we show nothing (RFC 9849 section
+     6.1.7): an empty Certificate.  */
+  int have = t->ech != GQ_ECH_REJECTED && t->cfg.client_key
+    && t->cfg.client_chain && t->cfg.n_client_chain, r;
   uint8_t *heap;
 
   if (have)
@@ -1413,13 +1898,32 @@ send_client_auth (gq_tls *t)
   return r;
 }
 
+/* Our Finished, over the transcript so far.  */
+static int
+send_finished (gq_tls *t)
+{
+  uint8_t th[GQ_MAX_HASH_LEN], want[GQ_MAX_HASH_LEN];
+  uint8_t fin[4 + GQ_MAX_HASH_LEN];
+  gq_wbuf w;
+
+  if (gqi_tr_hash (t, th) != GQ_OK
+      || gq_finished_verify_data_v (t->hash, t->dtls, t->chs, th, want)
+         != GQ_OK)
+    return gqi_fail (t, GQ_ALERT_INTERNAL_ERROR, GQ_ERR_CRYPTO);
+  gq_wbuf_init (&w, fin, sizeof fin);
+  {
+    gq_slice v = { want, t->hlen };
+
+    gq_build_finished (&w, v);
+  }
+  return gqi_send_hs (t, &w);
+}
+
 static int
 on_finished (gq_tls *t, gq_slice msg, gq_slice body)
 {
   gq_slice verify;
   uint8_t th[GQ_MAX_HASH_LEN], want[GQ_MAX_HASH_LEN];
-  uint8_t fin[4 + GQ_MAX_HASH_LEN];
-  gq_wbuf w;
   int r;
 
   r = gq_finished_parse (body, t->hlen, &verify);
@@ -1433,6 +1937,19 @@ on_finished (gq_tls *t, gq_slice msg, gq_slice body)
     return gqi_fail (t, GQ_ALERT_DECRYPT_ERROR, GQ_ERR_CRYPTO);
   if (gqi_tr_update (t, msg) != GQ_OK || gqi_tr_hash (t, th) != GQ_OK)
     return gqi_fail (t, GQ_ALERT_INTERNAL_ERROR, GQ_ERR_CRYPTO);
+
+  /* The server did not take the ClientHello we meant, and its certificate was
+     good for the public name.  That handshake is finished as one would
+     (RFC 9849 section 6.1.7: an empty Certificate if asked for, our
+     Finished), and then given up, without keys for any data: it is not the
+     connection that was wanted (section 6.1.6).  */
+  if (t->ech == GQ_ECH_REJECTED)
+    {
+      if (t->cert_req)
+        TRY (send_client_auth (t));
+      TRY (send_finished (t));
+      return gqi_fail (t, GQ_ALERT_ECH_REQUIRED, GQ_ERR_ECH_REJECTED);
+    }
 
   /* Application secrets come from the transcript through the server
      Finished; read keys can be used at once.  */
@@ -1469,17 +1986,7 @@ on_finished (gq_tls *t, gq_slice msg, gq_slice body)
     TRY (send_client_auth (t));
 
   /* Client Finished.  */
-  if (gqi_tr_hash (t, th) != GQ_OK
-      || gq_finished_verify_data_v (t->hash, t->dtls, t->chs, th, want)
-         != GQ_OK)
-    return gqi_fail (t, GQ_ALERT_INTERNAL_ERROR, GQ_ERR_CRYPTO);
-  gq_wbuf_init (&w, fin, sizeof fin);
-  {
-    gq_slice v = { want, t->hlen };
-
-    gq_build_finished (&w, v);
-  }
-  TRY (gqi_send_hs (t, &w));
+  TRY (send_finished (t));
   if (gqi_tr_hash (t, th) != GQ_OK
       || gq_ks_resumption_master (&t->ks, th, t->resm) != GQ_OK)
     return gqi_fail (t, GQ_ALERT_INTERNAL_ERROR, GQ_ERR_CRYPTO);

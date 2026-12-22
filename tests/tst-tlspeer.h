@@ -37,6 +37,7 @@
 
 #include "tst-util.h"
 #include "certcomp.h"
+#include "hpke.h"
 
 #define FLIGHT_MAX 8
 
@@ -89,6 +90,19 @@ struct tst_peer
   int compress_noise;
   unsigned pick_suite;		/* 0: server preference.  */
   unsigned pick_group;		/* 0: the client's first offered share.  */
+  /* Encrypted Client Hello (RFC 9849): the client-facing server and the
+     backend in one.  ECH_CONFIG is the ECHConfig we serve, with its key pair
+     (an empty one: we know nothing of the extension).  A ClientHello whose
+     outer extension we can open is answered as for the inner one it holds;
+     any other is answered as for the outer one, with ECH_RETRY in the
+     EncryptedExtensions if that is set.  ECH_BAD_SH and ECH_BAD_HRR spoil the
+     confirmation we send.  */
+  gq_slice ech_config;
+  uint8_t ech_pk[GQI_HPKE_PK_MAX], ech_sk[GQI_HPKE_SK_MAX];
+  gq_slice ech_retry;
+  int ech_bad_sh, ech_bad_hrr;
+  int ech_hrr_len;		/* A confirmation of this many octets in the HRR
+				   (not 8) and no real one.  */
 
   /* Observed.  */
   int hrr_done;
@@ -99,6 +113,15 @@ struct tst_peer
   size_t client_tp_len;
   int client_sent_cert;
   uint16_t chosen_group;
+  int ech_accepted;		/* The ClientHello was opened.  */
+  gqi_hpke_ctx ech_ctx;
+  int ech_ctx_ok;
+  uint8_t ech_inner[16384];	/* ClientHelloInner, as a message.  */
+  size_t ech_inner_len;
+  size_t ech_plain_len;		/* EncodedClientHelloInner, with its padding.  */
+  int ech_pad_ok;		/* The padding was all zeros.  */
+  size_t ech_n_compressed;	/* Extensions the ech_outer_extensions named.  */
+  uint8_t ech_inner_random[32];
 };
 
 static inline int
@@ -137,6 +160,196 @@ peer_cv_content (uint8_t *out, int server, const uint8_t *th, size_t hlen)
   return 98 + hlen;
 }
 
+/* ---- Encrypted Client Hello ---- */
+
+/* The whole of extension WANT (type, length and value) in the extension block
+   EXTS, in RAW.  */
+static inline int
+peer_ext_raw (gq_slice exts, unsigned want, gq_slice *raw)
+{
+  gq_slice rest = exts, v;
+  unsigned type;
+
+  for (;;)
+    {
+      const uint8_t *start = rest.data;
+
+      if (gq_ext_next (&rest, &type, &v) != 1)
+        return 0;
+      if (type == want)
+        {
+          raw->data = start;
+          raw->len = (size_t) (rest.data - start);
+          return 1;
+        }
+    }
+}
+
+/* Open the ECH extension of the ClientHello CH (a whole message), which is
+   the parsed C, and make the ClientHelloInner message in P->ech_inner.
+   Returns 1 if there was one for us to open, 0 if not.  */
+static inline int
+peer_ech_open (struct tst_peer *p, const uint8_t *ch, size_t chlen,
+               const gq_client_hello *c)
+{
+  gq_slice v, cfg_raw = p->ech_config;
+  gq_ech_client_hello e;
+  gq_ech_config cfg;
+  gqi_hpke_ctx ctx;
+  uint8_t aad[16384], pt[16384], info[600], ext[16384];
+  size_t pk_len, n, plain, off, i, ext_len = 0, nin;
+  gq_client_hello inner;
+  gq_slice cur, rest, oext;
+  unsigned type;
+  const uint8_t *q;
+  gq_wbuf w;
+
+  if (cfg_raw.len == 0 || !gq_ext_find (c->extensions, GQ_EXT_ENCRYPTED_CLIENT_HELLO, &v))
+    return 0;
+  if (gq_ech_client_hello_parse (v, &e) != GQ_OK || !e.outer
+      || gq_ech_config_parse (cfg_raw, &cfg) != GQ_OK
+      || e.config_id != cfg.config_id
+      || !gq_ech_config_has_suite (&cfg, e.kdf_id, e.aead_id))
+    return 0;
+  pk_len = gqi_hpke_pk_len (cfg.kem_id);
+  if (p->ech_ctx_ok)
+    {
+      if (e.enc.len != 0)
+        return 0;
+      ctx = p->ech_ctx;
+    }
+  else
+    {
+      memcpy (info, "tls ech", 8);			/* With the NUL.  */
+      memcpy (info + 8, cfg_raw.data, cfg_raw.len);
+      if (e.enc.len != pk_len
+          || gqi_hpke_setup_r (cfg.kem_id, e.kdf_id, e.aead_id, e.enc.data,
+                               e.enc.len, p->ech_sk,
+                               gqi_hpke_sk_len (cfg.kem_id), p->ech_pk, pk_len,
+                               info, 8 + cfg_raw.len, &ctx) != GQ_OK)
+        return 0;
+    }
+  /* The associated data is the ClientHello with the payload zeroed.  */
+  n = chlen - 4;
+  memcpy (aad, ch + 4, n);
+  off = (size_t) (e.payload.data - (ch + 4));
+  memset (aad + off, 0, e.payload.len);
+  if (e.payload.len < 16
+      || gqi_hpke_open (&ctx, aad, n, e.payload.data, e.payload.len, pt,
+                        e.payload.len - 16) != GQ_OK)
+    return 0;
+  p->ech_ctx = ctx;
+  p->ech_ctx_ok = 1;
+  plain = e.payload.len - 16;
+  p->ech_plain_len = plain;
+
+  /* EncodedClientHelloInner: a ClientHello with an empty session ID, then
+     zeros.  Find where the ClientHello ends: 2 + 32 + 1, the suites, the
+     compression methods, the extensions.  */
+  i = 2 + 32 + 1;
+  i += 2 + (((size_t) pt[i] << 8) | pt[i + 1]);
+  i += 1 + pt[i];
+  i += 2 + (((size_t) pt[i] << 8) | pt[i + 1]);
+  if (i > plain || gq_client_hello_parse ((gq_slice) { pt, i }, &inner) != GQ_OK
+      || inner.session_id.len != 0)
+    return 0;
+  p->ech_pad_ok = 1;
+  for (nin = i; nin < plain; nin++)
+    if (pt[nin] != 0)
+      p->ech_pad_ok = 0;
+
+  /* Put back the extensions that ech_outer_extensions stood for, each of
+     which has to be in the outer one, in the order it lists.  */
+  cur = inner.extensions;
+  rest = c->extensions;
+  p->ech_n_compressed = 0;
+  for (;;)
+    {
+      const uint8_t *start = cur.data;
+      int r = gq_ext_next (&cur, &type, &v);
+
+      if (r != 1)
+        break;
+      if (type != 0xfd00)
+        {
+          memcpy (ext + ext_len, start, (size_t) (cur.data - start));
+          ext_len += (size_t) (cur.data - start);
+          continue;
+        }
+      /* OuterExtensions<2..254>: one octet of length, then the types.  */
+      if (v.len < 3 || v.data[0] != v.len - 1 || (v.len - 1) % 2)
+        return 0;
+      for (q = v.data + 1; q < v.data + v.len; q += 2)
+        {
+          unsigned want = ((unsigned) q[0] << 8) | q[1];
+
+          for (;;)
+            {
+              const uint8_t *os = rest.data;
+              unsigned ot;
+              gq_slice ov;
+
+              if (gq_ext_next (&rest, &ot, &ov) != 1)
+                return 0;			/* Not there, or out of order.  */
+              if (ot == want)
+                {
+                  oext = (gq_slice) { os, (size_t) (rest.data - os) };
+                  memcpy (ext + ext_len, oext.data, oext.len);
+                  ext_len += oext.len;
+                  p->ech_n_compressed++;
+                  break;
+                }
+            }
+        }
+    }
+
+  /* The message: the session ID is the outer one's.  */
+  gq_wbuf_init (&w, p->ech_inner, sizeof p->ech_inner);
+  gq_wbuf_hs_open (&w, GQ_HS_CLIENT_HELLO);
+  gq_wbuf_u16 (&w, inner.legacy_version);
+  gq_wbuf_bytes (&w, inner.random, 32);
+  gq_wbuf_open (&w, 1);
+  gq_wbuf_slice (&w, c->session_id);
+  gq_wbuf_close (&w);
+  gq_wbuf_open (&w, 2);
+  gq_wbuf_slice (&w, inner.cipher_suites);
+  gq_wbuf_close (&w);
+  gq_wbuf_open (&w, 1);
+  gq_wbuf_u8 (&w, 0);
+  gq_wbuf_close (&w);
+  gq_wbuf_open (&w, 2);
+  gq_wbuf_bytes (&w, ext, ext_len);
+  gq_wbuf_close (&w);
+  gq_wbuf_close (&w);
+  if (gq_wbuf_status (&w) != GQ_OK)
+    return 0;
+  p->ech_inner_len = w.len;
+  memcpy (p->ech_inner_random, inner.random, 32);
+  return 1;
+}
+
+/* Overwrite the 8 octets at OFFSET of MSG (a ServerHello or a
+   HelloRetryRequest, zero there as it is) with the confirmation of RFC 9849
+   section 7.2: the transcript so far, with the message, is hashed.  */
+static inline void
+peer_ech_confirm (struct tst_peer *p, uint8_t *msg, size_t len, size_t offset,
+                  const char *label, int spoil)
+{
+  gq_transcript *tmp = NULL;
+  uint8_t th[48], prk[48], out[8];
+
+  memset (msg + offset, 0, 8);
+  gq_transcript_copy (p->tr, &tmp);
+  gq_transcript_update (tmp, msg, len);
+  gq_transcript_hash (tmp, th, p->hlen);
+  gq_transcript_free (tmp);
+  gq_hkdf_extract (p->hash, NULL, 0, p->ech_inner_random, 32, prk, p->hlen);
+  gq_hkdf_expand_label (p->hash, prk, p->hlen, label, th, p->hlen, out, 8);
+  if (spoil)
+    out[0] ^= 1;
+  memcpy (msg + offset, out, 8);
+}
+
 /* Handle a ClientHello.  Fills INITIAL with ServerHello (or a
    HelloRetryRequest) and HS with the server's handshake flight.  */
 static inline int
@@ -161,6 +374,16 @@ peer_handle_ch (struct tst_peer *p, const uint8_t *ch, size_t chlen,
   r = gq_client_hello_parse ((gq_slice) { ch + 4, chlen - 4 }, &c);
   if (r != GQ_OK)
     return r;
+  if (peer_ech_open (p, ch, chlen, &c))
+    {
+      /* Carry on with the ClientHelloInner as if it were what came.  */
+      ch = p->ech_inner;
+      chlen = p->ech_inner_len;
+      r = gq_client_hello_parse ((gq_slice) { ch + 4, chlen - 4 }, &c);
+      if (r != GQ_OK)
+        return r;
+      p->ech_accepted = 1;
+    }
   p->sid_len = c.session_id.len;
   memcpy (p->sid, c.session_id.data, c.session_id.len);
   sid_echo = c.session_id;
@@ -203,6 +426,31 @@ peer_handle_ch (struct tst_peer *p, const uint8_t *ch, size_t chlen,
         sp.cookie = (gq_slice) { ck, sizeof ck };
       gq_wbuf_init (&w, buf, sizeof buf);
       gq_build_server_hello (&w, &sp);
+      if (p->ech_accepted)
+        {
+          /* encrypted_client_hello, eight octets, last: bump both lengths.  */
+          size_t at = 4 + 2 + 32 + 1 + sp.session_id_echo.len + 2 + 1;
+          size_t old = w.len, ext_len = ((size_t) buf[at] << 8) | buf[at + 1];
+          size_t body = ((size_t) buf[1] << 16) | ((size_t) buf[2] << 8) | buf[3];
+          size_t clen = p->ech_hrr_len ? (size_t) p->ech_hrr_len : 8;
+
+          buf[old] = 0xfe;
+          buf[old + 1] = 0x0d;
+          buf[old + 2] = 0;
+          buf[old + 3] = (uint8_t) clen;
+          memset (buf + old + 4, 0, clen);
+          w.len = old + 4 + clen;
+          ext_len += 4 + clen;
+          body += 4 + clen;
+          buf[at] = (uint8_t) (ext_len >> 8);
+          buf[at + 1] = (uint8_t) ext_len;
+          buf[1] = (uint8_t) (body >> 16);
+          buf[2] = (uint8_t) (body >> 8);
+          buf[3] = (uint8_t) body;
+          if (!p->ech_hrr_len)
+            peer_ech_confirm (p, buf, w.len, old + 4,
+                              "hrr ech accept confirmation", p->ech_bad_hrr);
+        }
       gq_transcript_hello_retry (p->tr);
       peer_finish_wbuf (&w, initial, p->tr);
       p->hrr_done = 1;
@@ -248,6 +496,9 @@ peer_handle_ch (struct tst_peer *p, const uint8_t *ch, size_t chlen,
     sp.key_exchange = (gq_slice) { sh_kx, slen };
     gq_wbuf_init (&w, buf, sizeof buf);
     gq_build_server_hello (&w, &sp);
+    if (p->ech_accepted)		/* The last 8 octets of the random.  */
+      peer_ech_confirm (p, buf, w.len, 4 + 2 + 24, "ech accept confirmation",
+                        p->ech_bad_sh);
     peer_finish_wbuf (&w, initial, p->tr);
   }
   gq_ks_early (&p->ks, p->hash, NULL, 0);
@@ -279,6 +530,12 @@ peer_handle_ch (struct tst_peer *p, const uint8_t *ch, size_t chlen,
         memcpy (tpx, p->tp.data, p->tp.len);
         exts[n].type = GQ_EXT_QUIC_TRANSPORT_PARAMETERS;
         exts[n].value = (gq_slice) { tpx, p->tp.len };
+        n++;
+      }
+    if (!p->ech_accepted && p->ech_retry.len)
+      {
+        exts[n].type = GQ_EXT_ENCRYPTED_CLIENT_HELLO;
+        exts[n].value = p->ech_retry;
         n++;
       }
     gq_wbuf_init (&w, buf, sizeof buf);

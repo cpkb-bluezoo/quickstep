@@ -38,6 +38,8 @@ main (void)
 #include "tst-x509.h"
 #include "tst-tlspeer.h"
 
+#include <time.h>
+
 /* ------------------------------------------------------------------ */
 /* Fixtures                                                           */
 /* ------------------------------------------------------------------ */
@@ -133,6 +135,8 @@ struct sink_log
   int fail_send;		/* Make send return nonzero.  */
   int verify_result;		/* For verify_peer: 0 accept.  */
   int verify_calls;
+  int chain_calls;		/* peer_chain was told of a chain.  */
+  char verify_name[256];	/* What verify_peer was asked to check for.  */
 };
 
 static int
@@ -145,6 +149,16 @@ sk_send (void *u, enum gq_level level, const uint8_t *d, size_t n)
   memcpy (l->sent[level] + l->sent_len[level], d, n);
   l->sent_len[level] += n;
   return 0;
+}
+
+static void
+sk_chain (void *u, const gq_slice *chain, size_t n)
+{
+  struct sink_log *l = u;
+
+  (void) chain;
+  (void) n;
+  l->chain_calls++;
 }
 
 static int
@@ -206,7 +220,8 @@ sk_verify (void *u, const gq_slice *chain, size_t n, const char *name)
 {
   struct sink_log *l = u;
 
-  (void) chain; (void) n; (void) name;
+  (void) chain; (void) n;
+  snprintf (l->verify_name, sizeof l->verify_name, "%s", name ? name : "(none)");
   l->verify_calls++;
   return l->verify_result;
 }
@@ -228,6 +243,10 @@ struct env
   gq_slice alpn[2];
   uint8_t tp[8];
   gq_slice chain[1];
+  uint8_t ech_cfg[512], ech_list[600];	/* What the client is given.  */
+  size_t ech_cfg_len, ech_list_len;
+  uint8_t ech_list2[600];		/* What the server sends for a retry.  */
+  size_t ech_list2_len;
 };
 
 static struct env *
@@ -242,6 +261,7 @@ env_new (void)
   e->sink.send = sk_send;
   e->sink.secret = sk_secret;
   e->sink.peer_params = sk_peer_params;
+  e->sink.peer_chain = sk_chain;
   e->sink.ticket = sk_ticket;
   e->sink.complete = sk_complete;
   e->sink.alert = sk_alert;
@@ -1540,6 +1560,619 @@ test_one_x25519_key (void)
   env_free (e);
 }
 
+/* ------------------------------------------------------------------ */
+/* Encrypted Client Hello (RFC 9849)                                  */
+/* ------------------------------------------------------------------ */
+
+/* An environment whose client is given an ECHConfigList with one config (id 7,
+   X25519, the SUITES, or SHA-256 with AES-128-GCM, ChaCha20-Poly1305 and
+   AES-256-GCM) for PUBLIC_NAME and a maximum name length of MAX_NAME.  SERVE:
+   0 for a server that knows nothing of ECH, 1 for one that has the key, 2 for
+   one that has the config but another key.  The list the server would send
+   for a retry (config id 9) is in ech_list2 either way.  */
+static struct env *
+ech_env (const char *sni, const char *public_name, unsigned max_name,
+         const uint16_t *suites, size_t n_suites, int serve)
+{
+  static const uint16_t def[] = { 1, 1, 1, 3, 1, 2 };
+  struct env *e = env_new ();
+  uint8_t pk[GQI_HPKE_PK_MAX], sk[GQI_HPKE_SK_MAX];
+  uint8_t pk2[GQI_HPKE_PK_MAX], sk2[GQI_HPKE_SK_MAX];
+  gq_slice cfgs[1];
+  gq_wbuf w;
+
+  if (suites == NULL)
+    {
+      suites = def;
+      n_suites = 3;
+    }
+  CHECK_EQ (gqi_hpke_keypair (0x20, pk, sk), GQ_OK);
+  CHECK_EQ (gqi_hpke_keypair (0x20, pk2, sk2), GQ_OK);
+  gq_wbuf_init (&w, e->ech_cfg, sizeof e->ech_cfg);
+  gq_build_ech_config (&w, 7, 0x20, (gq_slice) { pk, 32 }, suites, n_suites,
+                       max_name, (gq_slice) { (const uint8_t *) public_name,
+                                              strlen (public_name) }, NULL, 0);
+  CHECK_EQ (gq_wbuf_status (&w), GQ_OK);
+  e->ech_cfg_len = w.len;
+  cfgs[0] = (gq_slice) { e->ech_cfg, e->ech_cfg_len };
+  gq_wbuf_init (&w, e->ech_list, sizeof e->ech_list);
+  gq_build_ech_config_list (&w, cfgs, 1);
+  e->ech_list_len = w.len;
+
+  gq_wbuf_init (&w, e->ech_cfg, sizeof e->ech_cfg);	/* The retry config.  */
+  gq_build_ech_config (&w, 9, 0x20, (gq_slice) { pk2, 32 }, def, 1, 0,
+                       (gq_slice) { (const uint8_t *) "example.test", 12 },
+                       NULL, 0);
+  cfgs[0] = (gq_slice) { e->ech_cfg, w.len };
+  gq_wbuf_init (&w, e->ech_list2, sizeof e->ech_list2);
+  gq_build_ech_config_list (&w, cfgs, 1);
+  e->ech_list2_len = w.len;
+  /* Back to the config for the server, which may serve it.  */
+  gq_wbuf_init (&w, e->ech_cfg, sizeof e->ech_cfg);
+  gq_build_ech_config (&w, 7, 0x20, (gq_slice) { pk, 32 }, suites, n_suites,
+                       max_name, (gq_slice) { (const uint8_t *) public_name,
+                                              strlen (public_name) }, NULL, 0);
+  e->ech_cfg_len = w.len;
+
+  e->cfg.server_name = sni;
+  e->cfg.no_name_check = sni == NULL;
+  e->cfg.ech_config_list = e->ech_list;
+  e->cfg.ech_config_list_len = e->ech_list_len;
+  if (serve)
+    {
+      e->peer.ech_config = (gq_slice) { e->ech_cfg, e->ech_cfg_len };
+      memcpy (e->peer.ech_pk, serve == 1 ? pk : pk2, 32);
+      memcpy (e->peer.ech_sk, serve == 1 ? sk : sk2, 32);
+    }
+  return e;
+}
+
+/* The ClientHello message CH as parsed, and its ECH extension.  */
+static void
+ech_outer (const uint8_t *ch, size_t n, gq_client_hello *c,
+           gq_ech_client_hello *ech)
+{
+  gq_slice v;
+
+  CHECK_EQ (gq_client_hello_parse ((gq_slice) { ch + 4, n - 4 }, c), GQ_OK);
+  CHECK (gq_ext_find (c->extensions, GQ_EXT_ENCRYPTED_CLIENT_HELLO, &v));
+  CHECK_EQ (gq_ech_client_hello_parse (v, ech), GQ_OK);
+}
+
+/* The server_name of a ClientHello, in OUT: its length, or -1 if none.  */
+static int
+sni_of (gq_slice exts, char *out)
+{
+  gq_slice v;
+  size_t n;
+
+  if (!gq_ext_find (exts, GQ_EXT_SERVER_NAME, &v) || v.len < 5)
+    return -1;
+  n = ((size_t) v.data[3] << 8) | v.data[4];
+  CHECK_EQ (n + 5, v.len);
+  memcpy (out, v.data + 5, n);
+  out[n] = 0;
+  return (int) n;
+}
+
+static int
+offers_only_13 (gq_slice exts)
+{
+  gq_slice v, list;
+
+  return gq_ext_find (exts, GQ_EXT_SUPPORTED_VERSIONS, &v)
+    && gq_list_u16 (v, 1, &list) == GQ_OK && list.len == 2
+    && gq_u16_contains (list, 0x0304);
+}
+
+static void
+test_ech_offer (void)
+{
+  struct env *e = ech_env ("example.test", "public.test", 0, NULL, 0, 1);
+  gq_client_hello c, in;
+  gq_ech_client_hello ech, ein;
+  gq_slice v, v2;
+  char name[256];
+  size_t plain0;
+
+  e->cfg.alpn = e->alpn;
+  e->alpn[0] = (gq_slice) { (const uint8_t *) "h3", 2 };
+  e->cfg.n_alpn = 1;
+  env_create (e);
+  env_start (e);
+  ech_outer (e->ch, e->chlen, &c, &ech);
+  CHECK (ech.outer);
+  CHECK_EQ (ech.config_id, 7);
+  CHECK_EQ (ech.kdf_id, 1);			/* SHA-256 with AES-128-GCM.  */
+  CHECK_EQ (ech.aead_id, 1);
+  CHECK_EQ (ech.enc.len, 32);
+  /* The outer one is for the public name, and offers 1.3 and no ticket.  */
+  CHECK_EQ (sni_of (c.extensions, name), 11);
+  CHECK (strcmp (name, "public.test") == 0);
+  CHECK (offers_only_13 (c.extensions));
+  CHECK (!gq_ext_find (c.extensions, GQ_EXT_PRE_SHARED_KEY, &v));
+  CHECK_EQ (c.session_id.len, 32);
+  env_server (e);
+  CHECK (e->peer.ech_accepted);
+  CHECK_EQ (ech.payload.len, e->peer.ech_plain_len + 16);
+  CHECK_EQ (e->peer.ech_plain_len % 32, 0);
+  CHECK (e->peer.ech_pad_ok);
+  /* Most of the extensions are left to the outer one to carry.  */
+  CHECK (e->peer.ech_n_compressed >= 4);
+  /* The inner one is for the name we want, with the extension of its own.  */
+  ech_outer (e->peer.ech_inner, e->peer.ech_inner_len, &in, &ein);
+  CHECK (!ein.outer);
+  CHECK_EQ (sni_of (in.extensions, name), 12);
+  CHECK (strcmp (name, "example.test") == 0);
+  CHECK (offers_only_13 (in.extensions));
+  CHECK (!gq_ext_find (in.extensions, GQ_EXT_PRE_SHARED_KEY, &v));
+  CHECK (memcmp (in.random, c.random, 32) != 0);
+  CHECK_EQ (in.session_id.len, 32);
+  CHECK (memcmp (in.session_id.data, c.session_id.data, 32) == 0);
+  /* What the two have in common is the same, byte for byte, and so are the
+     ALPN protocols.  */
+  CHECK (gq_ext_find (c.extensions, GQ_EXT_KEY_SHARE, &v));
+  CHECK (gq_ext_find (in.extensions, GQ_EXT_KEY_SHARE, &v2));
+  CHECK (v.len == v2.len && memcmp (v.data, v2.data, v.len) == 0);
+  CHECK (gq_ext_find (c.extensions, GQ_EXT_ALPN, &v));
+  CHECK (gq_ext_find (in.extensions, GQ_EXT_ALPN, &v2));
+  CHECK (v.len == v2.len && memcmp (v.data, v2.data, v.len) == 0);
+  plain0 = e->peer.ech_plain_len;
+  env_free (e);
+
+  /* maximum_name_length pads a name that is short (section 6.1.3), and a
+     name that is not there, by that and the extension's overhead.  */
+  e = ech_env ("example.test", "public.test", 40, NULL, 0, 1);
+  env_create (e);
+  env_start (e);
+  env_server (e);
+  CHECK (e->peer.ech_accepted);
+  CHECK (e->peer.ech_plain_len >= plain0 + 28 - 20);
+  CHECK_EQ (e->peer.ech_plain_len % 32, 0);
+  CHECK (e->peer.ech_pad_ok);
+  env_free (e);
+
+  e = ech_env (NULL, "public.test", 0, NULL, 0, 1);
+  env_create (e);
+  env_start (e);
+  env_server (e);
+  CHECK (e->peer.ech_accepted);
+  ech_outer (e->peer.ech_inner, e->peer.ech_inner_len, &in, &ein);
+  CHECK_EQ (sni_of (in.extensions, name), -1);
+  CHECK_EQ (e->peer.ech_plain_len % 32, 0);
+  env_free (e);
+}
+
+static void
+test_ech_suites (void)
+{
+  static const uint16_t chacha[] = { 1, 3 };
+  static const uint16_t sha384[] = { 3, 1, 2, 2, 2, 1 };
+  static const uint16_t neither[] = { 3, 1, 1, 0xffff };
+  gq_client_hello c;
+  gq_ech_client_hello ech;
+  gq_slice v;
+  struct env *e;
+
+  /* What the config lists and we like best.  */
+  e = ech_env ("example.test", "public.test", 0, chacha, 1, 1);
+  env_create (e);
+  run_handshake (e, 0);
+  ech_outer (e->ch, e->chlen, &c, &ech);
+  CHECK_EQ (ech.kdf_id, 1);
+  CHECK_EQ (ech.aead_id, 3);
+  CHECK_EQ (e->lg.info.ech, GQ_ECH_ACCEPTED);
+  env_free (e);
+
+  e = ech_env ("example.test", "public.test", 0, sha384, 3, 1);
+  env_create (e);
+  run_handshake (e, 0);
+  ech_outer (e->ch, e->chlen, &c, &ech);
+  CHECK_EQ (ech.kdf_id, 2);			/* The SHA-512 pair is skipped.  */
+  CHECK_EQ (ech.aead_id, 1);
+  CHECK_EQ (e->lg.info.ech, GQ_ECH_ACCEPTED);
+  env_free (e);
+
+  /* Nothing we can use: no ECH, unless asked for otherwise.  */
+  e = ech_env ("example.test", "public.test", 0, neither, 2, 1);
+  env_create (e);
+  run_handshake (e, 0);
+  CHECK (!e->peer.ech_accepted);
+  CHECK_EQ (e->lg.info.ech, GQ_ECH_NONE);
+  CHECK_EQ (gq_tls_ech_status (e->tls), GQ_ECH_NONE);
+  CHECK_EQ (gq_client_hello_parse ((gq_slice) { e->ch + 4, e->chlen - 4 }, &c),
+            GQ_OK);
+  CHECK (!gq_ext_find (c.extensions, GQ_EXT_ENCRYPTED_CLIENT_HELLO, &v));
+  env_free (e);
+}
+
+static void
+test_ech_accepted (size_t chunk, int hrr, int cookie)
+{
+  struct env *e = ech_env ("example.test", "public.test", 0, NULL, 0, 1);
+
+  if (hrr)
+    {
+      e->peer.force_hrr = 1;
+      e->peer.hrr_group = GQ_GROUP_SECP256R1;
+      e->peer.hrr_cookie = cookie;
+    }
+  e->sink.verify_peer = sk_verify;
+  env_create (e);
+  run_handshake (e, chunk);
+  CHECK (e->peer.ech_accepted);
+  check_keys_agree (e);
+  CHECK_EQ (e->lg.verify_calls, 1);
+  CHECK_EQ (e->lg.chain_calls, 1);
+  CHECK (strcmp (e->lg.verify_name, "example.test") == 0);
+  CHECK_EQ (e->lg.info.ech, GQ_ECH_ACCEPTED);
+  CHECK_EQ (gq_tls_ech_status (e->tls), GQ_ECH_ACCEPTED);
+  CHECK_EQ (e->lg.info.hello_retry, hrr);
+  env_free (e);
+}
+
+/* After a HelloRetryRequest the second ClientHello has the same config, no
+   enc, and is opened by the same context; a confirmation that is wrong in
+   the ServerHello that follows is illegal.  */
+static void
+test_ech_retry_hello (void)
+{
+  struct env *e = ech_env ("example.test", "public.test", 0, NULL, 0, 1);
+  gq_client_hello c;
+  gq_ech_client_hello ech1, ech2;
+  uint8_t first[8192];
+  size_t first_len;
+  int r;
+
+  e->peer.force_hrr = 1;
+  e->peer.hrr_group = GQ_GROUP_SECP256R1;
+  env_create (e);
+  env_start (e);
+  ech_outer (e->ch, e->chlen, &c, &ech1);
+  first_len = e->chlen;
+  memcpy (first, e->ch, first_len);
+  env_server (e);
+  CHECK (e->peer.hrr_done);
+  CHECK_EQ (feed_flight (e, GQ_LEVEL_INITIAL, &e->initial, 0), GQ_OK);
+  e->chlen = take (e, GQ_LEVEL_INITIAL, e->ch);
+  CHECK (e->chlen > 4);
+  ech_outer (e->ch, e->chlen, &c, &ech2);
+  CHECK (ech2.outer);
+  CHECK_EQ (ech2.config_id, ech1.config_id);
+  CHECK_EQ (ech2.kdf_id, ech1.kdf_id);
+  CHECK_EQ (ech2.aead_id, ech1.aead_id);
+  CHECK_EQ (ech2.enc.len, 0);
+  CHECK (memcmp (first, e->ch, first_len < e->chlen ? first_len : e->chlen) != 0);
+  env_server (e);
+  CHECK (e->peer.ech_accepted);
+  env_free (e);
+
+  /* The ServerHello that does not confirm what the HelloRetryRequest did.  */
+  e = ech_env ("example.test", "public.test", 0, NULL, 0, 1);
+  e->peer.force_hrr = 1;
+  e->peer.hrr_group = GQ_GROUP_SECP256R1;
+  e->peer.ech_bad_sh = 1;
+  env_create (e);
+  env_start (e);
+  env_server (e);
+  CHECK_EQ (feed_flight (e, GQ_LEVEL_INITIAL, &e->initial, 0), GQ_OK);
+  e->chlen = take (e, GQ_LEVEL_INITIAL, e->ch);
+  env_server (e);
+  r = feed_flight (e, GQ_LEVEL_INITIAL, &e->initial, 0);
+  expect_fail (e, GQ_ERR_PROTOCOL, r, GQ_ALERT_ILLEGAL_PARAMETER);
+  env_free (e);
+
+  /* An extension in the HelloRetryRequest that is not eight octets.  */
+  e = ech_env ("example.test", "public.test", 0, NULL, 0, 1);
+  e->peer.force_hrr = 1;
+  e->peer.hrr_group = GQ_GROUP_SECP256R1;
+  e->peer.ech_hrr_len = 7;
+  env_create (e);
+  env_start (e);
+  env_server (e);
+  r = feed_flight (e, GQ_LEVEL_INITIAL, &e->initial, 0);
+  expect_fail (e, GQ_ERR_ENCODING, r, GQ_ALERT_DECODE_ERROR);
+  env_free (e);
+
+  /* Nor longer (a confirmation is exactly eight).  */
+  e = ech_env ("example.test", "public.test", 0, NULL, 0, 1);
+  e->peer.force_hrr = 1;
+  e->peer.hrr_group = GQ_GROUP_SECP256R1;
+  e->peer.ech_hrr_len = 9;
+  env_create (e);
+  env_start (e);
+  env_server (e);
+  r = feed_flight (e, GQ_LEVEL_INITIAL, &e->initial, 0);
+  expect_fail (e, GQ_ERR_ENCODING, r, GQ_ALERT_DECODE_ERROR);
+  env_free (e);
+}
+
+/* The server did not take it.  */
+static void
+ech_reject_run (struct env *e, int *r)
+{
+  env_create (e);
+  env_start (e);
+  env_server (e);
+  CHECK (!e->peer.ech_accepted);
+  CHECK_EQ (feed_flight (e, GQ_LEVEL_INITIAL, &e->initial, 0), GQ_OK);
+  *r = feed_flight (e, GQ_LEVEL_HANDSHAKE, &e->hs, 0);
+}
+
+static void
+test_ech_rejected (void)
+{
+  struct env *e;
+  const uint8_t *list;
+  size_t n, out_n;
+  uint8_t out[16384];
+  int r, serve;
+
+  /* A server that has never heard of ECH, and one with other keys: the
+     certificate is checked for the public name, then the connection is
+     given up with ech_required, after our Finished.  */
+  for (serve = 0; serve <= 2; serve += 2)
+    {
+      e = ech_env ("secret.test", "example.test", 0, NULL, 0, serve);
+      e->sink.verify_peer = sk_verify;
+      ech_reject_run (e, &r);
+      expect_fail (e, GQ_ERR_ECH_REJECTED, r, GQ_ALERT_ECH_REQUIRED);
+      CHECK_EQ (e->lg.verify_calls, 1);
+      /* The application is not told of a chain it was not to trust.  */
+      CHECK_EQ (e->lg.chain_calls, 0);
+      CHECK (strcmp (e->lg.verify_name, "example.test") == 0);
+      CHECK_EQ (gq_tls_ech_status (e->tls), GQ_ECH_REJECTED);
+      CHECK_EQ (gq_tls_ech_retry_configs (e->tls, &list, &n), GQ_OK);
+      CHECK_EQ (n, 0);			/* It sent none: ECH is off there.  */
+      CHECK_EQ (e->lg.info.ech, GQ_ECH_NONE);
+      /* We finished the outer handshake, on its transcript, and no keys for
+         application data were given.  */
+      out_n = take (e, GQ_LEVEL_HANDSHAKE, out);
+      CHECK (out_n > 0);
+      CHECK_EQ (peer_handle_client_flight (&e->peer, out, out_n), GQ_OK);
+      {
+        int k;
+
+        CHECK_EQ (e->lg.n_secrets, 2);
+        for (k = 0; k < e->lg.n_secrets; k++)
+          CHECK (e->lg.secrets[k].level == GQ_LEVEL_HANDSHAKE);
+      }
+      env_free (e);
+    }
+
+  /* With the configurations to retry with.  */
+  for (serve = 0; serve <= 2; serve += 2)
+    {
+      e = ech_env ("secret.test", "example.test", 0, NULL, 0, serve);
+      env_create (e);
+      e->peer.ech_retry = (gq_slice) { e->ech_list2, e->ech_list2_len };
+      env_start (e);
+      env_server (e);
+      CHECK_EQ (feed_flight (e, GQ_LEVEL_INITIAL, &e->initial, 0), GQ_OK);
+      r = feed_flight (e, GQ_LEVEL_HANDSHAKE, &e->hs, 0);
+      expect_fail (e, GQ_ERR_ECH_REJECTED, r, GQ_ALERT_ECH_REQUIRED);
+      CHECK_EQ (gq_tls_ech_retry_configs (e->tls, &list, &n), GQ_OK);
+      CHECK_EQ (n, e->ech_list2_len);
+      CHECK (memcmp (list, e->ech_list2, n) == 0);
+      env_free (e);
+    }
+
+  /* The same, in a handshake that went through a HelloRetryRequest.  */
+  e = ech_env ("secret.test", "example.test", 0, NULL, 0, 2);
+  e->peer.force_hrr = 1;
+  e->peer.hrr_group = GQ_GROUP_SECP256R1;
+  env_create (e);
+  env_start (e);
+  env_server (e);
+  CHECK_EQ (feed_flight (e, GQ_LEVEL_INITIAL, &e->initial, 0), GQ_OK);
+  e->chlen = take (e, GQ_LEVEL_INITIAL, e->ch);
+  env_server (e);
+  CHECK_EQ (feed_flight (e, GQ_LEVEL_INITIAL, &e->initial, 0), GQ_OK);
+  r = feed_flight (e, GQ_LEVEL_HANDSHAKE, &e->hs, 0);
+  expect_fail (e, GQ_ERR_ECH_REJECTED, r, GQ_ALERT_ECH_REQUIRED);
+  out_n = take (e, GQ_LEVEL_HANDSHAKE, out);
+  CHECK_EQ (peer_handle_client_flight (&e->peer, out, out_n), GQ_OK);
+  env_free (e);
+
+  /* A certificate that is not for the public name ends it there: that is the
+     failure, and what the server said for a retry is not to be believed.  */
+  e = ech_env ("example.test", "wrong.test", 0, NULL, 0, 0);
+  e->peer.ech_retry = (gq_slice) { e->ech_list2, e->ech_list2_len };
+  ech_reject_run (e, &r);
+  expect_fail (e, GQ_ERR_CERT, r, GQ_ALERT_BAD_CERTIFICATE);
+  CHECK_EQ (gq_tls_ech_retry_configs (e->tls, &list, &n), GQ_ERR_INVAL);
+  env_free (e);
+
+  /* Configurations that are not a list.  */
+  e = ech_env ("secret.test", "example.test", 0, NULL, 0, 0);
+  {
+    static const uint8_t bad[3] = { 0, 1, 7 };
+
+    e->peer.ech_retry = (gq_slice) { bad, 3 };
+    ech_reject_run (e, &r);
+    expect_fail (e, GQ_ERR_ENCODING, r, GQ_ALERT_DECODE_ERROR);
+  }
+  env_free (e);
+
+  /* Not asked for: not ours to take.  */
+  e = env_new ();
+  e->peer.ech_retry = (gq_slice) { (const uint8_t *) "\0\0", 2 };
+  env_create (e);
+  env_start (e);
+  env_server (e);
+  CHECK_EQ (feed_flight (e, GQ_LEVEL_INITIAL, &e->initial, 0), GQ_OK);
+  r = feed_flight (e, GQ_LEVEL_HANDSHAKE, &e->hs, 0);
+  expect_fail (e, GQ_ERR_PROTOCOL, r, GQ_ALERT_UNSUPPORTED_EXTENSION);
+  env_free (e);
+}
+
+static void
+test_ech_grease (void)
+{
+  struct env *e = env_new ();
+  gq_client_hello c;
+  gq_ech_client_hello ech, ech2;
+  gq_slice a, b;
+  const uint8_t *list;
+  size_t n;
+  int r;
+
+  e->cfg.ech_grease = 1;
+  e->peer.force_hrr = 1;
+  e->peer.hrr_group = GQ_GROUP_SECP256R1;
+  env_create (e);
+  env_start (e);
+  ech_outer (e->ch, e->chlen, &c, &ech);
+  CHECK (ech.outer);
+  CHECK_EQ (ech.enc.len, 32);
+  CHECK_EQ (ech.kdf_id, 1);
+  CHECK (ech.aead_id == 1 || ech.aead_id == 3);
+  CHECK_EQ (ech.payload.len % 32, 16);
+  CHECK (peer_ext_raw (c.extensions, GQ_EXT_ENCRYPTED_CLIENT_HELLO, &a));
+  env_server (e);
+  CHECK (!e->peer.ech_accepted);
+  CHECK_EQ (feed_flight (e, GQ_LEVEL_INITIAL, &e->initial, 0), GQ_OK);
+  e->chlen = take (e, GQ_LEVEL_INITIAL, e->ch);
+  /* After a HelloRetryRequest it is the same extension.  */
+  ech_outer (e->ch, e->chlen, &c, &ech2);
+  CHECK (peer_ext_raw (c.extensions, GQ_EXT_ENCRYPTED_CLIENT_HELLO, &b));
+  CHECK (a.len == b.len && memcmp (a.data, b.data, a.len) == 0);
+  env_server (e);
+  CHECK_EQ (feed_flight (e, GQ_LEVEL_INITIAL, &e->initial, 0), GQ_OK);
+  CHECK_EQ (feed_flight (e, GQ_LEVEL_HANDSHAKE, &e->hs, 0), GQ_OK);
+  CHECK (e->lg.complete);
+  CHECK_EQ (e->lg.info.ech, GQ_ECH_GREASE);
+  CHECK_EQ (gq_tls_ech_status (e->tls), GQ_ECH_GREASE);
+  env_free (e);
+
+  /* A server that sends retry configurations to it is not to be believed:
+     they are checked, and dropped.  */
+  e = env_new ();
+  e->cfg.ech_grease = 1;
+  {
+    struct env *f = ech_env ("example.test", "public.test", 0, NULL, 0, 0);
+
+    e->peer.ech_retry = (gq_slice) { f->ech_list2, f->ech_list2_len };
+    r = 0;
+    env_create (e);
+    run_handshake (e, 0);
+    CHECK (e->lg.complete);
+    CHECK_EQ (gq_tls_ech_retry_configs (e->tls, &list, &n), GQ_ERR_INVAL);
+    (void) r;
+    env_free (e);
+    env_free (f);
+  }
+  e = env_new ();
+  e->cfg.ech_grease = 1;
+  {
+    static const uint8_t bad[3] = { 0, 1, 7 };
+
+    e->peer.ech_retry = (gq_slice) { bad, 3 };
+    env_create (e);
+    env_start (e);
+    env_server (e);
+    CHECK_EQ (feed_flight (e, GQ_LEVEL_INITIAL, &e->initial, 0), GQ_OK);
+    r = feed_flight (e, GQ_LEVEL_HANDSHAKE, &e->hs, 0);
+    expect_fail (e, GQ_ERR_ENCODING, r, GQ_ALERT_DECODE_ERROR);
+  }
+  env_free (e);
+}
+
+static void
+test_ech_config_rules (void)
+{
+  static const uint8_t malformed[] = { 0, 5, 1, 2, 3, 4, 5 };
+  static const uint16_t neither[] = { 3, 1 };
+  gq_client_hello c;
+  gq_slice v;
+  struct env *e;
+
+  /* A list that is not one is the application's to hear of.  */
+  e = env_new ();
+  e->cfg.ech_config_list = malformed;
+  e->cfg.ech_config_list_len = sizeof malformed;
+  CHECK_EQ (gq_tls_client_new (&e->tls, &e->cfg, &e->sink), GQ_ERR_ENCODING);
+  env_free (e);
+
+  /* Nothing usable and required: the application is told before we start.  */
+  e = ech_env ("example.test", "public.test", 0, neither, 1, 0);
+  e->cfg.ech_required = 1;
+  CHECK_EQ (gq_tls_client_new (&e->tls, &e->cfg, &e->sink), GQ_ERR_UNSUPPORTED);
+  env_free (e);
+  e = env_new ();
+  e->cfg.ech_required = 1;			/* ...or no list at all.  */
+  CHECK_EQ (gq_tls_client_new (&e->tls, &e->cfg, &e->sink), GQ_ERR_INVAL);
+  env_free (e);
+
+  /* Nothing usable: no ECH extension, or a decoy if that is wanted.  */
+  e = ech_env ("example.test", "public.test", 0, neither, 1, 0);
+  env_create (e);
+  env_start (e);
+  CHECK_EQ (gq_client_hello_parse ((gq_slice) { e->ch + 4, e->chlen - 4 }, &c),
+            GQ_OK);
+  CHECK (!gq_ext_find (c.extensions, GQ_EXT_ENCRYPTED_CLIENT_HELLO, &v));
+  CHECK_EQ (gq_tls_ech_status (e->tls), GQ_ECH_NONE);
+  env_free (e);
+  e = ech_env ("example.test", "public.test", 0, neither, 1, 0);
+  e->cfg.ech_grease = 1;
+  env_create (e);
+  env_start (e);
+  CHECK_EQ (gq_client_hello_parse ((gq_slice) { e->ch + 4, e->chlen - 4 }, &c),
+            GQ_OK);
+  CHECK (gq_ext_find (c.extensions, GQ_EXT_ENCRYPTED_CLIENT_HELLO, &v));
+  CHECK_EQ (gq_tls_ech_status (e->tls), GQ_ECH_GREASE);
+  env_free (e);
+
+  /* ECH is for TLS 1.3 alone, and not DTLS (yet).  */
+  e = ech_env ("example.test", "public.test", 0, NULL, 0, 0);
+  e->cfg.also_tls12 = 1;
+  CHECK_EQ (gq_tls_client_new (&e->tls, &e->cfg, &e->sink), GQ_ERR_INVAL);
+  env_free (e);
+  e = ech_env ("example.test", "public.test", 0, NULL, 0, 0);
+  e->cfg.dtls = 1;
+  CHECK_EQ (gq_tls_client_new (&e->tls, &e->cfg, &e->sink), GQ_ERR_INVAL);
+  env_free (e);
+
+  /* A session to resume is not offered along with ECH, and is without it.  */
+  {
+    static gq_tls_session s;
+
+    memset (&s, 0, sizeof s);
+    s.ticket_len = 16;
+    s.cipher_suite = GQ_TLS_AES_128_GCM_SHA256;
+    s.hash = GQ_HASH_SHA256;
+    s.psk_len = 32;
+    s.lifetime = 3600;
+    s.received_ms = (uint64_t) time (NULL) * 1000;
+    s.server_name_len = 12;
+    memcpy (s.server_name, "example.test", 12);
+
+    e = env_new ();
+    e->cfg.resume = &s;
+    env_create (e);
+    env_start (e);
+    CHECK_EQ (gq_client_hello_parse ((gq_slice) { e->ch + 4, e->chlen - 4 }, &c),
+              GQ_OK);
+    CHECK (gq_ext_find (c.extensions, GQ_EXT_PRE_SHARED_KEY, &v));
+    env_free (e);
+
+    e = ech_env ("example.test", "public.test", 0, NULL, 0, 1);
+    e->cfg.resume = &s;
+    env_create (e);
+    env_start (e);
+    CHECK_EQ (gq_client_hello_parse ((gq_slice) { e->ch + 4, e->chlen - 4 }, &c),
+              GQ_OK);
+    CHECK (!gq_ext_find (c.extensions, GQ_EXT_PRE_SHARED_KEY, &v));
+    env_server (e);
+    CHECK (e->peer.ech_accepted);
+    CHECK_EQ (gq_client_hello_parse ((gq_slice) { e->peer.ech_inner + 4,
+                                                  e->peer.ech_inner_len - 4 },
+                                     &c), GQ_OK);
+    CHECK (!gq_ext_find (c.extensions, GQ_EXT_PRE_SHARED_KEY, &v));
+    env_free (e);
+  }
+}
+
 int
 main (void)
 {
@@ -1570,6 +2203,17 @@ main (void)
   test_hrr_failures ();
   test_creation_rules ();
   test_mutations (1500);
+
+  test_ech_offer ();
+  test_ech_suites ();
+  test_ech_accepted (0, 0, 0);
+  test_ech_accepted (7, 0, 0);
+  test_ech_accepted (0, 1, 0);
+  test_ech_accepted (5, 1, 1);
+  test_ech_retry_hello ();
+  test_ech_rejected ();
+  test_ech_grease ();
+  test_ech_config_rules ();
 
   TST_DONE ();
 }

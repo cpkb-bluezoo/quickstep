@@ -113,7 +113,8 @@ enum gq_alert
   GQ_ALERT_NO_RENEGOTIATION = 100,	/* TLS 1.2 only.  */
   GQ_ALERT_MISSING_EXTENSION = 109,
   GQ_ALERT_UNSUPPORTED_EXTENSION = 110,
-  GQ_ALERT_NO_APPLICATION_PROTOCOL = 120
+  GQ_ALERT_NO_APPLICATION_PROTOCOL = 120,
+  GQ_ALERT_ECH_REQUIRED = 121		/* RFC 9849.  */
 };
 
 /* A traffic secret for one direction at one level.  */
@@ -176,7 +177,23 @@ typedef struct gq_tls_info
      ends, or 0 if it was not compressed (or there was none: a resumed
      session).  */
   uint16_t cert_compression;
+  /* Encrypted Client Hello (RFC 9849): an enum gq_ech_status.  A connection
+     that completes has GQ_ECH_NONE, GQ_ECH_GREASE (we sent a decoy and the
+     server took no notice) or GQ_ECH_ACCEPTED; a rejected one does not
+     complete.  */
+  int ech;
 } gq_tls_info;
+
+/* What came of Encrypted Client Hello, as gq_tls_ech_status says.  */
+enum gq_ech_status
+{
+  GQ_ECH_NONE = 0,		/* Not offered.  */
+  GQ_ECH_GREASE = 1,		/* A decoy extension was sent (ech_grease).  */
+  GQ_ECH_ACCEPTED = 2,		/* The server answered the real ClientHello.  */
+  GQ_ECH_REJECTED = 3,		/* It did not: the handshake was with the outer
+				   ClientHello and has been abandoned.  */
+  GQ_ECH_OFFERED = 4		/* Offered, no answer yet.  */
+};
 
 /* A session ticket received from the server, with the PSK derived for
    it, ready to be stored for a later resumption.  */
@@ -346,6 +363,34 @@ typedef struct gq_tls_config
      algorithms built in (gq_certcomp_available) and accepts a compressed
      Certificate from the server.  Set this to offer none.  */
   int no_certificate_compression;
+  /* Encrypted Client Hello (RFC 9849), TLS 1.3 over a byte stream or QUIC:
+     the ECHConfigList the application got from DNS (an HTTPS or SVCB record)
+     or from a server's retry_configs, in the wire form of section 4: a
+     16-bit length and the configurations.  It must stay valid for the life of
+     the engine.  The first configuration we can use (KEM, a cipher suite, a
+     public name that is a host name) is taken, and the real ClientHello,
+     with the server_name and the ALPN protocols, is sealed to its key, inside
+     an outer one for its public name.  The inner ClientHello offers TLS 1.3
+     alone, and neither resumption nor 0-RTT (a ticket is not offered while
+     ECH is).  Refused together with also_tls12 and dtls.
+     
+     A malformed list is GQ_ERR_ENCODING from gq_tls_client_new.  One with
+     nothing we can use leaves us offering no ECH, unless ech_required is set
+     (GQ_ERR_UNSUPPORTED) or ech_grease is (a decoy).
+     
+     If the server does not accept it, the handshake is carried on with the
+     outer ClientHello and the certificate checked for the public name, and
+     if that works the connection is ended with an ech_required alert and the
+     status GQ_ERR_ECH_REJECTED: it never completes.  The configurations the
+     server sent for a retry are in gq_tls_ech_retry_configs.  */
+  const uint8_t *ech_config_list;
+  size_t ech_config_list_len;
+  /* Without a usable configuration, send a decoy encrypted_client_hello
+     extension, so that connections with and without ECH look alike (RFC 9849
+     section 6.2).  The server need take no notice of it and does not.  */
+  int ech_grease;
+  /* Refuse to run without a usable configuration in ech_config_list.  */
+  int ech_required;
   /* DTLS (RFC 9147 for the 1.3 engine, RFC 6347 for the 1.2 engine of
      tls12.h): set by gq_dtls and gq_dtls12, not by applications.  For 1.3:
      version 0xfefc, the legacy_cookie field, no compatibility session ID,
@@ -521,6 +566,20 @@ int gq_tls_early_data_offered (const gq_tls *tls);
    with both set to 0.  */
 int gq_tls_record_limits (const gq_tls *tls, uint16_t *send_limit,
                           uint16_t *recv_limit);
+
+/* Client: an enum gq_ech_status.  */
+int gq_tls_ech_status (const gq_tls *tls);
+
+/* Client: after the connection ended with GQ_ERR_ECH_REJECTED, the
+   configurations the server offered for a retry, as an ECHConfigList to give
+   a new engine as ech_config_list, which LIST and LEN are set to; LEN is 0 if
+   the server sent none, which means it has ECH switched off (RFC 9849
+   section 6.1.6), so that a connection without it may be tried.  The
+   configurations are the engine's, and last as long as it does.  They can be
+   believed only if the certificate was good for the public name, which is
+   the only case in which this is GQ_OK: GQ_ERR_INVAL otherwise.  */
+int gq_tls_ech_retry_configs (const gq_tls *tls, const uint8_t **list,
+                              size_t *len);
 
 /* Server: how many ciphertext bytes of declined 0-RTT may still arrive
    (the ticket limit plus record overhead).  */

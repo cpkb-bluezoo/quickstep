@@ -531,6 +531,7 @@ that everything excluded here is rejected.
 * TLS 1.2 hardening::
 * Record size limit::
 * Certificate compression::
+* Encrypted Client Hello::
 * DTLS 1.3::
 * DTLS 1.2::
 * QUIC policy::
@@ -833,6 +834,71 @@ names and extensions and an intermediate, which is more text, may be
 better.  ML-DSA chains, which are almost all key and signature, will save
 little.  The compression has been tested against the library's own
 client and server, and not against another stack.
+
+@node Encrypted Client Hello
+@section Encrypted Client Hello
+@cindex Encrypted Client Hello
+@cindex ECH
+@cindex RFC 9849
+@cindex HPKE
+
+A ClientHello shows the name of the server it is for, in the clear.
+Encrypted Client Hello (RFC 9849) seals the real ClientHello to a key the
+server publishes, and sends it inside an outer ClientHello that names only
+the server's @dfn{public name}, the name of the provider that fronts it.
+
+@strong{Only the client is done}, for TLS 1.3 over a byte stream
+(@code{gq_tlsconn}).  A server does not yet decrypt the inner ClientHello,
+so it answers the outer one and the client's connection ends as below;
+DTLS 1.3 refuses the options, and @code{gq_conn_config} does not take them
+yet.  There is no DNS here: the application brings the
+@code{ECHConfigList}, from an HTTPS or SVCB record or from the retry
+configurations of an earlier connection, and the library does the rest.
+
+Set @code{ech_config_list} and its length in @code{gq_tls_config}.  The
+first configuration in the list that the library can use is taken: HPKE
+with DHKEM(X25519) or DHKEM(P-256), a cipher suite of HKDF-SHA256 or
+HKDF-SHA384 with AES-GCM or ChaCha20-Poly1305, a @code{public_name} that is
+a host name (and cannot be read as an IPv4 address, RFC 9849 section 6.1.7),
+and no mandatory extension.  A list that is not one is
+@code{GQ_ERR_ENCODING}.  A list with nothing usable offers no ECH, unless
+@code{ech_required} is set (@code{GQ_ERR_UNSUPPORTED}); with
+@code{ech_grease} set the ClientHello then carries a decoy extension, so
+that connections with and without ECH look alike (section 6.2).  The decoy
+is also what a connection with no list at all sends if
+@code{ech_grease} is set.
+
+The inner ClientHello is padded as section 6.1.3 asks, to the
+@code{maximum_name_length} of the configuration and then to a multiple of 32,
+and the extensions that the outer ClientHello repeats are named in
+@code{ech_outer_extensions}, not copied.  With a real ECH offer no session
+is resumed and no early data is sent, since a ticket would be for the
+server we are not showing; a connection with only a decoy may still
+resume.  It also makes TLS 1.2 impossible, so @code{also_tls12} with a list
+is refused.  After a HelloRetryRequest the same HPKE context is used for
+the second ClientHello.
+
+@code{gq_tls_info.ech} and @code{gq_tls_ech_status} say what became of it:
+@code{GQ_ECH_ACCEPTED} if the server's hello confirmed the inner ClientHello
+(section 7.2: eight octets of the random, or in the HelloRetryRequest an
+extension), @code{GQ_ECH_REJECTED} if it answered the outer one, and
+@code{GQ_ECH_GREASE} or @code{GQ_ECH_NONE}.  When it is rejected the
+handshake goes on with the outer ClientHello, and the server's certificate
+has to be good for the public name, whatever @code{server_name} was (the
+@code{verify_peer} callback is asked about the public name, and
+@code{peer_chain} is not called); an empty client Certificate is sent if one
+is asked for; and then, after the Finished messages, the connection is given
+up with the @code{ech_required} alert and @code{GQ_ERR_ECH_REJECTED}, before
+there are keys for any data.  If the certificate was good,
+@code{gq_tls_ech_retry_configs} gives the @code{retry_configs} the server
+sent (none: the server has ECH off and a connection without it may be tried);
+they are not to be believed otherwise, and the function says
+@code{GQ_ERR_INVAL}.  The application makes the retry.
+
+The wire formats have been checked against RFC 9849, Hopf's implementation
+and the library's own tests, with a scripted server that opens the outer
+ClientHello and answers as RFC 9849 describes; it has not been tried against
+another stack.
 
 @node DTLS 1.3
 @section DTLS 1.3
@@ -2358,7 +2424,7 @@ client and server, in a separate repository or under @file{examples/}.
 
 Decided: nothing is vendored, gnulib included, if it can be avoided;
 portability shims are written here or taken from the system.  Open:
-Encrypted Client Hello, which Gumdrop has and is deferred here.  (The timer interface was
+the server side of Encrypted Client Hello (@pxref{Encrypted Client Hello}).  (The timer interface was
 decided: a ``next timeout'' query, for connections and endpoints alike.)
 
 Not implemented anywhere yet: the server's
@@ -2387,8 +2453,9 @@ plaintext IDs are not rotated for unlinkability.  Today a
 @code{gq_quiclb_config} is fixed for a connection's lifetime.
 
 @item
-Gaps found by comparing with Gumdrop and Hopf: Encrypted Client Hello
-(RFC 9849) including rotation and DTLS; the server's preferred_address;
+Gaps found by comparing with Gumdrop and Hopf: the server side of Encrypted
+Client Hello (RFC 9849), which includes rotation, and ECH for DTLS and QUIC (the
+client for TLS is done, @pxref{Encrypted Client Hello}); the server's preferred_address;
 asynchronous crypto offload; and a DANE/TLSA verifier.  The library also
 never sends STREAMS_BLOCKED, which RFC 9000 section 4.6 says an endpoint
 unable to open a stream for the peer's limit should send (the state to do

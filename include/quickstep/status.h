@@ -50,7 +50,9 @@ enum gq_status
   GQ_ERR_PROTOCOL = -11,	/* Well-formed but illegal (illegal_parameter).  */
   GQ_ERR_TIMEOUT = -12,		/* Retransmissions exhausted (DTLS).  */
   GQ_ERR_FLOW = -13,		/* QUIC: flow control limit exceeded.  */
-  GQ_ERR_FINAL_SIZE = -14	/* QUIC: stream final size violated.  */
+  GQ_ERR_FINAL_SIZE = -14,	/* QUIC: stream final size violated.  */
+  GQ_ERR_ECH_REJECTED = -15	/* TLS: the server did not accept Encrypted
+				   Client Hello (see gq_tls_ech_retry_configs).  */
 };
 
 /* Return a static, untranslated description of STATUS.  */

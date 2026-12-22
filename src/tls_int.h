@@ -26,6 +26,9 @@
 #include <quickstep/tlsmsg.h>
 #include <quickstep/transcript.h>
 
+#include "echconfig.h"
+#include "hpke.h"
+
 #define MAX_SUITES 8
 #define MAX_GROUPS 16
 #define MAX_SIGS 32
@@ -134,6 +137,24 @@ struct gq_tls
   uint16_t rsl_own;			/* record_size_limit: ours, as sent (client:
 					   0 if not offered).  */
   uint16_t rsl_peer;			/* Server: the client's, 0 if none.  */
+  /* Encrypted Client Hello, client (RFC 9849).  ECH is a gq_ech_status.
+     ECH_REAL stays set once we offered a real one, whatever came of it.  The
+     ClientHelloOuter is hashed in o256 and o384 until the server's first
+     hello says which of the two ClientHellos it answered; the loser's
+     transcript is then dropped.  */
+  int ech, ech_real;
+  gq_ech_config ech_cfg;		/* Points into cfg.ech_config_list.  */
+  unsigned ech_kdf, ech_aead;
+  gqi_hpke_ctx ech_ctx;
+  uint8_t ech_enc[GQI_HPKE_PK_MAX];
+  size_t ech_enc_len;
+  char ech_public[256];
+  uint8_t orandom[32];			/* The outer ClientHello's random.  */
+  gq_transcript *o256, *o384;
+  uint8_t *ech_retry;			/* retry_configs, whole (with its length).  */
+  size_t ech_retry_len;
+  uint8_t *grease;			/* The decoy extension, whole.  */
+  size_t grease_len;
   uint16_t cc_algs[2];			/* Certificate compression (RFC 8879),
 					   client: the algorithms offered, in
 					   order.  */

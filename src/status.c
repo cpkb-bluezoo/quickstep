@@ -45,6 +45,7 @@ gq_strerror (int status)
     case GQ_ERR_TIMEOUT:	return _("peer stopped answering");
     case GQ_ERR_FLOW:		return _("flow control limit exceeded");
     case GQ_ERR_FINAL_SIZE:	return _("stream final size violated");
+    case GQ_ERR_ECH_REJECTED:	return _("Encrypted Client Hello was not accepted");
     default:			return _("unknown status");
     }
 }
