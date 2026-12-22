@@ -574,6 +574,166 @@ gq_build_compressed_certificate (gq_wbuf *w, uint16_t algorithm,
   gq_wbuf_close (w);
 }
 
+/* ---- Encrypted Client Hello (RFC 9849) ---- */
+
+int
+gq_ech_config_parse (gq_slice raw, gq_ech_config *cfg)
+{
+  struct rd r = rd_of (raw);
+  unsigned version, id, kem, max_name;
+  gq_slice contents, pk, suites, name, exts;
+
+  TRY (rd_u16 (&r, &version));
+  TRY (rd_vec (&r, 2, &contents));
+  TRY (rd_end (&r));
+  if (version != GQ_ECH_VERSION)	/* Its contents are not ours to read.  */
+    return GQ_ERR_UNSUPPORTED;
+  r = rd_of (contents);
+  TRY (rd_u8 (&r, &id));
+  TRY (rd_u16 (&r, &kem));
+  TRY (rd_vec (&r, 2, &pk));
+  TRY (rd_vec (&r, 2, &suites));
+  TRY (rd_u8 (&r, &max_name));
+  TRY (rd_vec (&r, 1, &name));
+  TRY (rd_vec (&r, 2, &exts));
+  TRY (rd_end (&r));
+  /* public_key<1..>, cipher_suites<4..> of pairs, public_name<1..255>.  */
+  if (pk.len == 0 || suites.len < 4 || (suites.len & 3) != 0 || name.len == 0)
+    return GQ_ERR_ENCODING;
+  /* Extensions parse, and there is not one of a type twice (section 4.2).  */
+  if (gq_ext_validate (exts) != GQ_OK)
+    return GQ_ERR_ENCODING;
+  cfg->raw = raw;
+  cfg->config_id = (uint8_t) id;
+  cfg->kem_id = (uint16_t) kem;
+  cfg->public_key = pk;
+  cfg->cipher_suites = suites;
+  cfg->max_name_len = (uint8_t) max_name;
+  cfg->public_name = name;
+  cfg->extensions = exts;
+  return GQ_OK;
+}
+
+/* The next ECHConfig of REST, whatever its version, as the bytes that make it
+   up: 1, or 0 at the end, or a negative status if it is cut short.  *VERSION
+   is its version.  */
+static int
+ech_next_raw (gq_slice *rest, gq_slice *whole, unsigned *version)
+{
+  struct rd r = rd_of (*rest);
+  gq_slice body;
+
+  if (r.n == 0)
+    return 0;
+  TRY (rd_u16 (&r, version));
+  TRY (rd_vec (&r, 2, &body));
+  whole->data = rest->data;
+  whole->len = (size_t) (r.p - rest->data);
+  rest->data = r.p;
+  rest->len = r.n;
+  return 1;
+}
+
+int
+gq_ech_list_parse (gq_slice list, gq_slice *contents)
+{
+  struct rd r = rd_of (list);
+  gq_slice body, rest, whole;
+  gq_ech_config cfg;
+  unsigned version;
+  int n;
+
+  TRY (rd_vec (&r, 2, &body));
+  TRY (rd_end (&r));
+  if (body.len < 4)			/* ECHConfig ECHConfigList<4..2^16-1>.  */
+    return GQ_ERR_ENCODING;
+  rest = body;
+  while ((n = ech_next_raw (&rest, &whole, &version)) == 1)
+    if (version == GQ_ECH_VERSION)
+      TRY (gq_ech_config_parse (whole, &cfg));
+  if (n < 0)
+    return n;
+  *contents = body;
+  return GQ_OK;
+}
+
+int
+gq_ech_list_next (gq_slice *contents, gq_ech_config *cfg)
+{
+  gq_slice whole;
+  unsigned version;
+  int n;
+
+  while ((n = ech_next_raw (contents, &whole, &version)) == 1)
+    if (version == GQ_ECH_VERSION)
+      {
+        TRY (gq_ech_config_parse (whole, cfg));
+        return 1;
+      }
+  return n;
+}
+
+int
+gq_ech_config_has_suite (const gq_ech_config *cfg, unsigned kdf, unsigned aead)
+{
+  size_t i;
+
+  for (i = 0; i + 4 <= cfg->cipher_suites.len; i += 4)
+    {
+      const uint8_t *p = cfg->cipher_suites.data + i;
+
+      if ((unsigned) ((p[0] << 8) | p[1]) == kdf
+          && (unsigned) ((p[2] << 8) | p[3]) == aead)
+        return 1;
+    }
+  return 0;
+}
+
+int
+gq_ech_client_hello_parse (gq_slice value, gq_ech_client_hello *out)
+{
+  struct rd r = rd_of (value);
+  unsigned type, kdf, aead, id;
+  gq_slice enc, payload;
+
+  memset (out, 0, sizeof *out);
+  TRY (rd_u8 (&r, &type));
+  if (type == 1)			/* inner: nothing more.  */
+    return rd_end (&r);
+  if (type != 0)
+    return GQ_ERR_PROTOCOL;
+  TRY (rd_u16 (&r, &kdf));
+  TRY (rd_u16 (&r, &aead));
+  TRY (rd_u8 (&r, &id));
+  TRY (rd_vec (&r, 2, &enc));
+  TRY (rd_vec (&r, 2, &payload));
+  TRY (rd_end (&r));
+  if (payload.len == 0)			/* opaque payload<1..2^16-1>.  */
+    return GQ_ERR_ENCODING;
+  out->outer = 1;
+  out->kdf_id = (uint16_t) kdf;
+  out->aead_id = (uint16_t) aead;
+  out->config_id = (uint8_t) id;
+  out->enc = enc;
+  out->payload = payload;
+  return GQ_OK;
+}
+
+int
+gq_ech_retry_parse (gq_slice value, gq_slice *contents)
+{
+  return gq_ech_list_parse (value, contents);
+}
+
+int
+gq_ech_hrr_parse (gq_slice value, uint8_t confirmation[8])
+{
+  if (value.len != 8)
+    return GQ_ERR_ENCODING;
+  memcpy (confirmation, value.data, 8);
+  return GQ_OK;
+}
+
 int
 gq_certificate_request_parse (gq_slice body, gq_slice *context,
                               gq_slice *exts)
@@ -835,6 +995,91 @@ gq_build_encrypted_extensions (gq_wbuf *w, const gq_ext *exts, size_t n)
 {
   gq_wbuf_hs_open (w, GQ_HS_ENCRYPTED_EXTENSIONS);
   put_exts (w, exts, n);
+  gq_wbuf_close (w);
+}
+
+/* ---- Encrypted Client Hello (RFC 9849) ---- */
+
+void
+gq_build_ech_config (gq_wbuf *w, uint8_t config_id, unsigned kem_id,
+                     gq_slice public_key, const uint16_t *suites,
+                     size_t n_suites, unsigned max_name_len,
+                     gq_slice public_name, const gq_ext *exts, size_t n_exts)
+{
+  size_t i;
+
+  gq_wbuf_u16 (w, GQ_ECH_VERSION);
+  gq_wbuf_open (w, 2);
+  gq_wbuf_u8 (w, config_id);
+  gq_wbuf_u16 (w, kem_id);
+  gq_wbuf_open (w, 2);
+  gq_wbuf_slice (w, public_key);
+  gq_wbuf_close (w);
+  gq_wbuf_open (w, 2);
+  for (i = 0; i < n_suites; i++)
+    {
+      gq_wbuf_u16 (w, suites[2 * i]);
+      gq_wbuf_u16 (w, suites[2 * i + 1]);
+    }
+  gq_wbuf_close (w);
+  gq_wbuf_u8 (w, max_name_len);
+  gq_wbuf_open (w, 1);
+  gq_wbuf_slice (w, public_name);
+  gq_wbuf_close (w);
+  put_exts (w, exts, n_exts);
+  gq_wbuf_close (w);
+}
+
+void
+gq_build_ech_config_list (gq_wbuf *w, const gq_slice *configs, size_t n)
+{
+  size_t i;
+
+  gq_wbuf_open (w, 2);
+  for (i = 0; i < n; i++)
+    gq_wbuf_slice (w, configs[i]);
+  gq_wbuf_close (w);
+}
+
+void
+gq_build_ech_inner_ext (gq_wbuf *w)
+{
+  gq_wbuf_ext_open (w, GQ_EXT_ENCRYPTED_CLIENT_HELLO);
+  gq_wbuf_u8 (w, 1);
+  gq_wbuf_close (w);
+}
+
+void
+gq_build_ech_outer_ext (gq_wbuf *w, unsigned kdf_id, unsigned aead_id,
+                        unsigned config_id, gq_slice enc, gq_slice payload)
+{
+  gq_wbuf_ext_open (w, GQ_EXT_ENCRYPTED_CLIENT_HELLO);
+  gq_wbuf_u8 (w, 0);
+  gq_wbuf_u16 (w, kdf_id);
+  gq_wbuf_u16 (w, aead_id);
+  gq_wbuf_u8 (w, config_id);
+  gq_wbuf_open (w, 2);
+  gq_wbuf_slice (w, enc);
+  gq_wbuf_close (w);
+  gq_wbuf_open (w, 2);
+  gq_wbuf_slice (w, payload);
+  gq_wbuf_close (w);
+  gq_wbuf_close (w);
+}
+
+void
+gq_build_ech_retry_ext (gq_wbuf *w, gq_slice config_list)
+{
+  gq_wbuf_ext_open (w, GQ_EXT_ENCRYPTED_CLIENT_HELLO);
+  gq_wbuf_slice (w, config_list);
+  gq_wbuf_close (w);
+}
+
+void
+gq_build_ech_hrr_ext (gq_wbuf *w, const uint8_t confirmation[8])
+{
+  gq_wbuf_ext_open (w, GQ_EXT_ENCRYPTED_CLIENT_HELLO);
+  gq_wbuf_bytes (w, confirmation, 8);
   gq_wbuf_close (w);
 }
 

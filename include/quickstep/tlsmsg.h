@@ -73,6 +73,7 @@ enum gq_ext_type
   GQ_EXT_ALPN = 16,
   GQ_EXT_COMPRESS_CERTIFICATE = 27,
   GQ_EXT_RECORD_SIZE_LIMIT = 28,
+  GQ_EXT_ENCRYPTED_CLIENT_HELLO = 0xfe0d,
   GQ_EXT_PRE_SHARED_KEY = 41,
   GQ_EXT_EARLY_DATA = 42,
   GQ_EXT_SUPPORTED_VERSIONS = 43,
@@ -302,6 +303,95 @@ void gq_build_certificate (gq_wbuf *w, gq_slice context,
 void gq_build_compressed_certificate (gq_wbuf *w, uint16_t algorithm,
                                       size_t uncompressed_length,
                                       gq_slice compressed);
+
+/* ---- Encrypted Client Hello (RFC 9849) ---- */
+
+/* The only ECHConfig version there is, which is also the code point of the
+   extension.  */
+#define GQ_ECH_VERSION 0xfe0d
+
+/* A parsed ECHConfig (section 4).  The slices point into what was parsed.  */
+typedef struct gq_ech_config
+{
+  gq_slice raw;			/* The whole structure, from its version: what
+				   HPKE takes as part of its info.  */
+  uint8_t config_id;
+  uint16_t kem_id;
+  gq_slice public_key;
+  gq_slice cipher_suites;	/* Pairs of uint16: a KDF and an AEAD.  */
+  uint8_t max_name_len;
+  gq_slice public_name;
+  gq_slice extensions;		/* The contents of the vector.  */
+} gq_ech_config;
+
+/* One ECHConfig, from its version on.  GQ_ERR_UNSUPPORTED for a version other
+   than GQ_ECH_VERSION (whose contents are not read), GQ_ERR_ENCODING for
+   anything malformed: a length that is not the structure's, an empty key, a
+   list of cipher suites that is not a whole number of pairs or has none, a
+   name of no octets, extensions that do not parse or have a type twice.  */
+int gq_ech_config_parse (gq_slice raw, gq_ech_config *cfg);
+
+/* An ECHConfigList (section 4): a vector of configs behind a two octet length,
+   at least four octets long.  CONTENTS gets the configs, which gq_ech_list_next
+   walks.  Every config of a version we know is parsed, and one that is
+   malformed makes the list malformed (GQ_ERR_ENCODING); one of another version
+   is only skipped, as the RFC asks.  */
+int gq_ech_list_parse (gq_slice list, gq_slice *contents);
+
+/* The next ECHConfig of the contents of a list that gq_ech_list_parse has
+   passed, skipping versions we do not know: 1 with CFG filled in, 0 at the
+   end.  The rest of the list is left in *CONTENTS.  */
+int gq_ech_list_next (gq_slice *contents, gq_ech_config *cfg);
+
+/* Does CFG list the pair of KDF and AEAD in its cipher_suites?  */
+int gq_ech_config_has_suite (const gq_ech_config *cfg, unsigned kdf,
+                             unsigned aead);
+
+/* The payload of the encrypted_client_hello extension sent by a client
+   (section 5), the outer form or the inner, which has nothing but its type.  */
+typedef struct gq_ech_client_hello
+{
+  int outer;
+  uint16_t kdf_id, aead_id;	/* Outer only, from here on.  */
+  uint8_t config_id;
+  gq_slice enc;			/* Empty in the ClientHelloOuter that follows a
+				   HelloRetryRequest.  */
+  gq_slice payload;
+} gq_ech_client_hello;
+
+/* GQ_ERR_ENCODING for a structure that is malformed, GQ_ERR_PROTOCOL for a type
+   that is neither outer nor inner (RFC 9849 section 7: illegal_parameter).  */
+int gq_ech_client_hello_parse (gq_slice value, gq_ech_client_hello *out);
+
+/* The payload of the extension in an EncryptedExtensions: an ECHConfigList.
+   It is checked as gq_ech_list_parse does; CONTENTS is as there.  */
+int gq_ech_retry_parse (gq_slice value, gq_slice *contents);
+
+/* The payload of the extension in a HelloRetryRequest: eight octets.  */
+int gq_ech_hrr_parse (gq_slice value, uint8_t confirmation[8]);
+/* An ECHConfig (section 4) into W.  SUITES is N_SUITES pairs of uint16, a KDF
+   then an AEAD; EXTS is N_EXTS extensions, in the order given.  */
+void gq_build_ech_config (gq_wbuf *w, uint8_t config_id, unsigned kem_id,
+                          gq_slice public_key, const uint16_t *suites,
+                          size_t n_suites, unsigned max_name_len,
+                          gq_slice public_name, const gq_ext *exts,
+                          size_t n_exts);
+
+/* An ECHConfigList of the N configs, each a whole ECHConfig.  */
+void gq_build_ech_config_list (gq_wbuf *w, const gq_slice *configs, size_t n);
+
+/* The encrypted_client_hello extension, whole, with its type and length:
+   the inner form, the outer form, the answer in EncryptedExtensions that
+   carries the retry configurations (CONFIG_LIST is an ECHConfigList with its
+   length, as gq_build_ech_config_list makes it), and the one in a
+   HelloRetryRequest.  */
+void gq_build_ech_inner_ext (gq_wbuf *w);
+void gq_build_ech_outer_ext (gq_wbuf *w, unsigned kdf_id, unsigned aead_id,
+                             unsigned config_id, gq_slice enc,
+                             gq_slice payload);
+void gq_build_ech_retry_ext (gq_wbuf *w, gq_slice config_list);
+void gq_build_ech_hrr_ext (gq_wbuf *w, const uint8_t confirmation[8]);
+
 void gq_build_certificate_verify (gq_wbuf *w, uint16_t scheme, gq_slice sig);
 void gq_build_finished (gq_wbuf *w, gq_slice verify);
 void gq_build_new_session_ticket (gq_wbuf *w, uint32_t lifetime,

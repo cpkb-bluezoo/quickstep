@@ -605,9 +605,357 @@ test_compressed_certificate (void)
   }
 }
 
+/* ---- Encrypted Client Hello (RFC 9849): ECHConfig and the extension ---- */
+
+/* An ECHConfig into BUF, of KEM with a key of PK_LEN octets (0x11) and the
+   N_SUITES pairs of SUITES, for the public name NAME.  Returns its length.  */
+static size_t
+ech_cfg (uint8_t *buf, size_t cap, unsigned id, unsigned kem, size_t pk_len,
+         const uint16_t *suites, size_t n_suites, const char *name,
+         const gq_ext *exts, size_t n_exts)
+{
+  uint8_t pk[200];
+  gq_wbuf w;
+
+  memset (pk, 0x11, sizeof pk);
+  gq_wbuf_init (&w, buf, cap);
+  gq_build_ech_config (&w, (uint8_t) id, kem, sl (pk, pk_len), suites,
+                       n_suites, 0, sl ((const uint8_t *) name, strlen (name)),
+                       exts, n_exts);
+  CHECK_EQ (gq_wbuf_status (&w), GQ_OK);
+  return w.len;
+}
+
+/* A config in which the cipher suites are N bytes (what they say and what
+   they are), and all else is as it should be, to see that this alone is what
+   is refused.  */
+static size_t
+ech_cfg_suite_bytes (uint8_t *buf, size_t cap, size_t n)
+{
+  static const uint8_t zeros[64] = { 0 };
+  uint8_t suites[16];
+  gq_wbuf w;
+
+  memset (suites, 1, sizeof suites);
+  gq_wbuf_init (&w, buf, cap);
+  gq_wbuf_u16 (&w, GQ_ECH_VERSION);
+  gq_wbuf_open (&w, 2);
+  gq_wbuf_u8 (&w, 1);
+  gq_wbuf_u16 (&w, 0x20);
+  gq_wbuf_open (&w, 2);
+  gq_wbuf_bytes (&w, zeros, 32);
+  gq_wbuf_close (&w);
+  gq_wbuf_open (&w, 2);
+  gq_wbuf_bytes (&w, suites, n);
+  gq_wbuf_close (&w);
+  gq_wbuf_u8 (&w, 0);
+  gq_wbuf_open (&w, 1);
+  gq_wbuf_bytes (&w, "a.example", 9);
+  gq_wbuf_close (&w);
+  gq_wbuf_open (&w, 2);
+  gq_wbuf_close (&w);
+  gq_wbuf_close (&w);
+  CHECK_EQ (gq_wbuf_status (&w), GQ_OK);
+  return w.len;
+}
+
+static void
+test_ech_config (void)
+{
+  static const uint16_t suites[] = { 1, 1, 1, 3 };
+  static const uint16_t one[] = { 1, 1 };
+  uint8_t c[512], d[512], a[512], b[512];
+  size_t n, an, bn, k;
+  gq_ech_config cfg;
+  uint8_t want[64];
+
+  memset (&cfg, 0, sizeof cfg);
+  /* The bytes: version, length, then config_id, kem, the key behind its
+     length, the pairs behind theirs, maximum_name_length, the name and no
+     extensions.  */
+  n = ech_cfg (c, sizeof c, 0x2a, 0x0020, 32, suites, 2, "a.example", NULL, 0);
+  memset (want, 0, sizeof want);
+  want[0] = 0xfe; want[1] = 0x0d; want[2] = 0; want[3] = 60;
+  want[4] = 0x2a; want[5] = 0; want[6] = 0x20; want[7] = 0; want[8] = 32;
+  memset (want + 9, 0x11, 32);
+  want[41] = 0; want[42] = 8;
+  want[43] = 0; want[44] = 1; want[45] = 0; want[46] = 1;
+  want[47] = 0; want[48] = 1; want[49] = 0; want[50] = 3;
+  want[51] = 0;				/* maximum_name_length.  */
+  want[52] = 9;
+  memcpy (want + 53, "a.example", 9);
+  want[62] = 0; want[63] = 0;		/* Extensions.  */
+  CHECK_EQ (n, 64);
+  CHECK (memcmp (c, want, 64) == 0);
+
+  CHECK_EQ (gq_ech_config_parse (sl (c, n), &cfg), GQ_OK);
+  CHECK_EQ (cfg.raw.len, n);
+  CHECK_EQ (cfg.config_id, 0x2a);
+  CHECK_EQ (cfg.kem_id, 0x20);
+  CHECK_EQ (cfg.public_key.len, 32);
+  CHECK_EQ (cfg.cipher_suites.len, 8);
+  CHECK_EQ (cfg.max_name_len, 0);
+  CHECK_EQ (cfg.public_name.len, 9);
+  CHECK (memcmp (cfg.public_name.data, "a.example", 9) == 0);
+  CHECK_EQ (cfg.extensions.len, 0);
+  CHECK (gq_ech_config_has_suite (&cfg, 1, 1));
+  CHECK (gq_ech_config_has_suite (&cfg, 1, 3));
+  CHECK (!gq_ech_config_has_suite (&cfg, 1, 2));
+  CHECK (!gq_ech_config_has_suite (&cfg, 2, 1));
+  CHECK (!gq_ech_config_has_suite (&cfg, 3, 3));
+
+  /* Nothing short of the whole of it parses.  */
+  for (k = 0; k < n; k++)
+    CHECK_EQ (gq_ech_config_parse (sl (c, k), &cfg), GQ_ERR_ENCODING);
+  /* A length that is not the rest, either way, and a byte after it.  */
+  memcpy (d, c, n);
+  d[3]++;
+  CHECK_EQ (gq_ech_config_parse (sl (d, n), &cfg), GQ_ERR_ENCODING);
+  d[3] -= 2;
+  CHECK_EQ (gq_ech_config_parse (sl (d, n), &cfg), GQ_ERR_ENCODING);
+  memcpy (d, c, n);
+  d[n] = 0;
+  CHECK_EQ (gq_ech_config_parse (sl (d, n + 1), &cfg), GQ_ERR_ENCODING);
+
+  /* Another version is another version's affair, however it is made.  */
+  memcpy (d, c, n);
+  d[1] = 0x0e;
+  CHECK_EQ (gq_ech_config_parse (sl (d, n), &cfg), GQ_ERR_UNSUPPORTED);
+  memset (d + 4, 0xff, n - 4);
+  CHECK_EQ (gq_ech_config_parse (sl (d, n), &cfg), GQ_ERR_UNSUPPORTED);
+
+  /* Structures that cannot be: an empty key, no pairs (the vector is at
+     least 4 octets), a pair and a half, no name.  */
+  n = ech_cfg (d, sizeof d, 1, 0x20, 0, suites, 2, "a.example", NULL, 0);
+  CHECK_EQ (gq_ech_config_parse (sl (d, n), &cfg), GQ_ERR_ENCODING);
+  n = ech_cfg (d, sizeof d, 1, 0x20, 32, suites, 0, "a.example", NULL, 0);
+  CHECK_EQ (gq_ech_config_parse (sl (d, n), &cfg), GQ_ERR_ENCODING);
+  n = ech_cfg (d, sizeof d, 1, 0x20, 32, one, 1, "a.example", NULL, 0);
+  CHECK_EQ (gq_ech_config_parse (sl (d, n), &cfg), GQ_OK);
+  memcpy (d, c, 64);
+  d[42] = 6;				/* The pairs now end mid-pair.  */
+  CHECK_EQ (gq_ech_config_parse (sl (d, 64), &cfg), GQ_ERR_ENCODING);
+  n = ech_cfg (d, sizeof d, 1, 0x20, 32, suites, 2, "", NULL, 0);
+  CHECK_EQ (gq_ech_config_parse (sl (d, n), &cfg), GQ_ERR_ENCODING);
+  /* The suites alone: 4 and 8 octets are pairs of pairs, the rest are not
+     (and nothing under 4 is a vector of them).  */
+  for (k = 0; k <= 12; k++)
+    {
+      n = ech_cfg_suite_bytes (d, sizeof d, k);
+      CHECK_EQ (gq_ech_config_parse (sl (d, n), &cfg),
+                (k >= 4 && k % 4 == 0) ? GQ_OK : GQ_ERR_ENCODING);
+    }
+
+  /* Extensions: any, in any order, mandatory or not, and the codec only
+     passes them on; one type twice or one that does not parse is not a
+     config.  */
+  {
+    static const uint8_t v1[] = { 9, 9 };
+    gq_ext e[2];
+
+    e[0].type = 0x0001; e[0].value = sl (v1, 2);
+    e[1].type = 0x8002; e[1].value = sl (v1, 0);
+    n = ech_cfg (d, sizeof d, 1, 0x20, 32, suites, 2, "a.example", e, 2);
+    CHECK_EQ (gq_ech_config_parse (sl (d, n), &cfg), GQ_OK);
+    CHECK_EQ (cfg.extensions.len, 4 + 2 + 4);
+    e[1].type = 0x0001;
+    n = ech_cfg (d, sizeof d, 1, 0x20, 32, suites, 2, "a.example", e, 2);
+    CHECK_EQ (gq_ech_config_parse (sl (d, n), &cfg), GQ_ERR_ENCODING);
+    e[1].type = 0x0002;
+    n = ech_cfg (d, sizeof d, 1, 0x20, 32, suites, 2, "a.example", e, 2);
+    d[n - 1] = 5;			/* The last extension is cut short.  */
+    CHECK_EQ (gq_ech_config_parse (sl (d, n), &cfg), GQ_ERR_ENCODING);
+  }
+
+  /* A list: configs of a version we do not know are passed over.  */
+  {
+    static const uint8_t other[] = { 0xfe, 0x0e, 0, 3, 7, 7, 7 };
+    gq_slice cfgs[3], contents, rest;
+    gq_wbuf w;
+    uint8_t list[1024];
+
+    an = ech_cfg (a, sizeof a, 1, 0x20, 32, suites, 2, "a.example", NULL, 0);
+    bn = ech_cfg (b, sizeof b, 2, 0x10, 65, one, 1, "b.example", NULL, 0);
+    cfgs[0] = sl (other, sizeof other);
+    cfgs[1] = sl (a, an);
+    cfgs[2] = sl (b, bn);
+    gq_wbuf_init (&w, list, sizeof list);
+    gq_build_ech_config_list (&w, cfgs, 3);
+    CHECK_EQ (gq_wbuf_status (&w), GQ_OK);
+    CHECK_EQ (w.len, 2 + sizeof other + an + bn);
+    CHECK_EQ (list[0], 0);
+    CHECK_EQ (list[1], sizeof other + an + bn);
+    CHECK_EQ (gq_ech_list_parse (sl (list, w.len), &contents), GQ_OK);
+    CHECK_EQ (contents.len, w.len - 2);
+    rest = contents;
+    CHECK_EQ (gq_ech_list_next (&rest, &cfg), 1);
+    CHECK_EQ (cfg.config_id, 1);
+    CHECK_EQ (cfg.kem_id, 0x20);
+    CHECK_EQ (gq_ech_list_next (&rest, &cfg), 1);
+    CHECK_EQ (cfg.config_id, 2);
+    CHECK_EQ (cfg.kem_id, 0x10);
+    CHECK_EQ (cfg.public_key.len, 65);
+    CHECK_EQ (gq_ech_list_next (&rest, &cfg), 0);
+
+    /* Nothing but strangers is a list, and an empty one of them.  */
+    gq_wbuf_init (&w, list, sizeof list);
+    gq_build_ech_config_list (&w, cfgs, 1);
+    CHECK_EQ (gq_ech_list_parse (sl (list, w.len), &contents), GQ_OK);
+    rest = contents;
+    CHECK_EQ (gq_ech_list_next (&rest, &cfg), 0);
+
+    /* Framing: its own length wrong either way, shorter than four, empty,
+       a config that runs past the end, or one of ours that is malformed.  */
+    gq_wbuf_init (&w, list, sizeof list);
+    gq_build_ech_config_list (&w, cfgs + 1, 2);
+    n = w.len;
+    CHECK_EQ (gq_ech_list_parse (sl (list, n), &contents), GQ_OK);
+    CHECK_EQ (gq_ech_list_parse (sl (list, n - 1), &contents), GQ_ERR_ENCODING);
+    list[n] = 0;
+    CHECK_EQ (gq_ech_list_parse (sl (list, n + 1), &contents), GQ_ERR_ENCODING);
+    for (k = 0; k < 4; k++)
+      CHECK_EQ (gq_ech_list_parse (sl (list, k), &contents), GQ_ERR_ENCODING);
+    {
+      static const uint8_t two[] = { 0, 2, 0xfe, 0x0d };
+      static const uint8_t empty[] = { 0, 0 };
+      static const uint8_t over[] = { 0, 5, 0xfe, 0x0d, 0, 9, 1 };
+
+      CHECK_EQ (gq_ech_list_parse (sl (two, 4), &contents), GQ_ERR_ENCODING);
+      CHECK_EQ (gq_ech_list_parse (sl (empty, 2), &contents), GQ_ERR_ENCODING);
+      CHECK_EQ (gq_ech_list_parse (sl (over, 7), &contents), GQ_ERR_ENCODING);
+    }
+    gq_wbuf_init (&w, list, sizeof list);
+    cfgs[1] = sl (a, 30);			/* Half of the first config.  */
+    a[3] = 26;				/* ... with a length that fits it.  */
+    gq_build_ech_config_list (&w, cfgs + 1, 1);
+    CHECK_EQ (gq_ech_list_parse (sl (list, w.len), &contents), GQ_ERR_ENCODING);
+  }
+}
+
+static void
+test_ech_extensions (void)
+{
+  static const uint8_t enc[3] = { 1, 2, 3 };
+  uint8_t pay[300], buf[600], conf[8] = { 1, 2, 3, 4, 5, 6, 7, 8 }, got[8];
+  gq_slice rest, value;
+  unsigned type;
+  gq_wbuf w;
+  gq_ech_client_hello ch;
+  size_t k, n;
+
+  memset (pay, 0xaa, sizeof pay);
+
+  /* The outer form, whole, then read back.  */
+  gq_wbuf_init (&w, buf, sizeof buf);
+  gq_build_ech_outer_ext (&w, 1, 3, 0x42, sl (enc, 3), sl (pay, 300));
+  CHECK_EQ (gq_wbuf_status (&w), GQ_OK);
+  n = w.len;
+  CHECK_EQ (n, 4 + 1 + 4 + 1 + 2 + 3 + 2 + 300);
+  CHECK_EQ (buf[0], 0xfe); CHECK_EQ (buf[1], 0x0d);
+  CHECK_EQ (((unsigned) buf[2] << 8) | buf[3], n - 4);
+  CHECK_EQ (buf[4], 0);					/* outer.  */
+  rest = sl (buf, n);
+  CHECK_EQ (gq_ext_next (&rest, &type, &value), 1);
+  CHECK_EQ (type, GQ_EXT_ENCRYPTED_CLIENT_HELLO);
+  CHECK_EQ (rest.len, 0);
+  CHECK_EQ (gq_ech_client_hello_parse (value, &ch), GQ_OK);
+  CHECK (ch.outer);
+  CHECK_EQ (ch.kdf_id, 1);
+  CHECK_EQ (ch.aead_id, 3);
+  CHECK_EQ (ch.config_id, 0x42);
+  CHECK_EQ (ch.enc.len, 3);
+  CHECK (memcmp (ch.enc.data, enc, 3) == 0);
+  CHECK_EQ (ch.payload.len, 300);
+  CHECK (memcmp (ch.payload.data, pay, 300) == 0);
+  /* Cut anywhere, it is not one.  */
+  for (k = 0; k < value.len; k++)
+    CHECK_EQ (gq_ech_client_hello_parse (sl (value.data, k), &ch),
+              GQ_ERR_ENCODING);
+  /* Something after it.  */
+  buf[n] = 0;
+  CHECK_EQ (gq_ech_client_hello_parse (sl (value.data, value.len + 1), &ch),
+            GQ_ERR_ENCODING);
+
+  /* The one that follows a HelloRetryRequest has no enc; one with no payload
+     is not allowed (it is 1..2^16-1).  */
+  gq_wbuf_init (&w, buf, sizeof buf);
+  gq_build_ech_outer_ext (&w, 1, 1, 7, sl (enc, 0), sl (pay, 40));
+  rest = sl (buf, w.len);
+  CHECK_EQ (gq_ext_next (&rest, &type, &value), 1);
+  CHECK_EQ (gq_ech_client_hello_parse (value, &ch), GQ_OK);
+  CHECK_EQ (ch.enc.len, 0);
+  CHECK_EQ (ch.payload.len, 40);
+  gq_wbuf_init (&w, buf, sizeof buf);
+  gq_build_ech_outer_ext (&w, 1, 1, 7, sl (enc, 3), sl (pay, 0));
+  rest = sl (buf, w.len);
+  CHECK_EQ (gq_ext_next (&rest, &type, &value), 1);
+  CHECK_EQ (gq_ech_client_hello_parse (value, &ch), GQ_ERR_ENCODING);
+
+  /* The inner form is its type and no more.  */
+  gq_wbuf_init (&w, buf, sizeof buf);
+  gq_build_ech_inner_ext (&w);
+  CHECK_EQ (w.len, 5);
+  CHECK_EQ (buf[0], 0xfe); CHECK_EQ (buf[1], 0x0d);
+  CHECK_EQ (buf[2], 0); CHECK_EQ (buf[3], 1); CHECK_EQ (buf[4], 1);
+  rest = sl (buf, w.len);
+  CHECK_EQ (gq_ext_next (&rest, &type, &value), 1);
+  CHECK_EQ (gq_ech_client_hello_parse (value, &ch), GQ_OK);
+  CHECK (!ch.outer);
+  buf[5] = 0;
+  CHECK_EQ (gq_ech_client_hello_parse (sl (value.data, 2), &ch),
+            GQ_ERR_ENCODING);
+  CHECK_EQ (gq_ech_client_hello_parse (sl (value.data, 0), &ch),
+            GQ_ERR_ENCODING);
+  buf[4] = 2;				/* A type there is not: section 7 has
+					   it illegal_parameter.  */
+  CHECK_EQ (gq_ech_client_hello_parse (sl (value.data, 1), &ch),
+            GQ_ERR_PROTOCOL);
+
+  /* The retry configurations: an ECHConfigList, which is checked.  */
+  {
+    static const uint16_t suites[] = { 1, 1 };
+    uint8_t cfg[200], list[300];
+    gq_slice cfgs[1], contents;
+    size_t cn;
+    gq_wbuf lw;
+
+    cn = ech_cfg (cfg, sizeof cfg, 5, 0x20, 32, suites, 1, "p.example", NULL, 0);
+    cfgs[0] = sl (cfg, cn);
+    gq_wbuf_init (&lw, list, sizeof list);
+    gq_build_ech_config_list (&lw, cfgs, 1);
+    gq_wbuf_init (&w, buf, sizeof buf);
+    gq_build_ech_retry_ext (&w, sl (list, lw.len));
+    CHECK_EQ (w.len, 4 + lw.len);
+    rest = sl (buf, w.len);
+    CHECK_EQ (gq_ext_next (&rest, &type, &value), 1);
+    CHECK_EQ (type, GQ_EXT_ENCRYPTED_CLIENT_HELLO);
+    CHECK_EQ (gq_ech_retry_parse (value, &contents), GQ_OK);
+    CHECK_EQ (contents.len, cn);
+    CHECK_EQ (gq_ech_retry_parse (sl (value.data, value.len - 1), &contents),
+              GQ_ERR_ENCODING);
+    CHECK_EQ (gq_ech_retry_parse (sl (value.data, 0), &contents),
+              GQ_ERR_ENCODING);
+  }
+
+  /* The confirmation in a HelloRetryRequest is eight octets.  */
+  gq_wbuf_init (&w, buf, sizeof buf);
+  gq_build_ech_hrr_ext (&w, conf);
+  CHECK_EQ (w.len, 4 + 8);
+  rest = sl (buf, w.len);
+  CHECK_EQ (gq_ext_next (&rest, &type, &value), 1);
+  CHECK_EQ (type, GQ_EXT_ENCRYPTED_CLIENT_HELLO);
+  CHECK_EQ (gq_ech_hrr_parse (value, got), GQ_OK);
+  CHECK (memcmp (got, conf, 8) == 0);
+  CHECK_EQ (gq_ech_hrr_parse (sl (value.data, 7), got), GQ_ERR_ENCODING);
+  buf[w.len] = 0;
+  CHECK_EQ (gq_ech_hrr_parse (sl (value.data, 9), got), GQ_ERR_ENCODING);
+}
+
 int
 main (void)
 {
+  test_ech_config ();
+  test_ech_extensions ();
   test_compressed_certificate ();
   test_framing ();
   test_client_hello ();
