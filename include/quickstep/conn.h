@@ -170,6 +170,13 @@ typedef struct gq_conn_events
   void (*stream_writable) (void *user, uint64_t id);
   /* Both halves of the stream are finished and its state was released.  */
   void (*stream_closed) (void *user, uint64_t id);
+  /* The peer allowed more streams (MAX_STREAMS) after gq_conn_stream_open
+     had refused one with GQ_ERR_RANGE because it had used them all: COUNT
+     streams of the kind (BIDI nonzero for bidirectional) can be opened now,
+     which is gq_conn_streams_available.  Told once for each time the limit
+     was hit, not for every increase, so a peer that raises it with every
+     stream that closes does not call this for each one.  */
+  void (*streams_available) (void *user, int bidi, uint64_t count);
   /* The connection ended (closing or draining).  Called at most once.  */
   void (*closed) (void *user, const gq_conn_close_info *info);
   /* Connection IDs we accept: for the endpoint's routing table.  The

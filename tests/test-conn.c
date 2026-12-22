@@ -91,6 +91,8 @@ struct app
   int have_sess;
   uint32_t sess_version;
   int pv, pf, mig;		/* Path events.  */
+  int streams_avail[2];		/* streams_available events, by uni/bidi.  */
+  uint64_t streams_avail_n[2];	/* The count the last one gave.  */
   int pref_events, pref_take;	/* Preferred address offers; take up.  */
   gq_preferred_address pref;
   int early_bytes, early_result, early_dg;
@@ -317,6 +319,15 @@ static void
 ev_stream_closed (void *u, uint64_t id)
 {
   sb_get (u, id)->closed = 1;
+}
+
+static void
+ev_streams_available (void *u, int bidi, uint64_t count)
+{
+  struct app *a = u;
+
+  a->streams_avail[bidi != 0]++;
+  a->streams_avail_n[bidi != 0] = count;
 }
 
 static void
@@ -1064,6 +1075,7 @@ fill_events (gq_conn_events *e, struct app *a)
   e->stream_reset = ev_reset;
   e->stream_stopped = ev_stopped;
   e->stream_writable = ev_writable;
+  e->streams_available = ev_streams_available;
   e->stream_closed = ev_stream_closed;
   e->closed = ev_closed;
   e->cid_issued = ev_cid;
@@ -4035,6 +4047,64 @@ test_streams_misc (void)
   pair_free (p);
 }
 
+/* A peer that has been refused a stream because it used all it was allowed
+   is told when the limit is raised: once, however many MAX_STREAMS follow,
+   and not at all if it never hit the limit.  */
+static void
+test_streams_available (void)
+{
+  struct pair *p;
+  gq_conn_config sc;
+  uint64_t id;
+  struct sbuf *s;
+  int i;
+
+  memset (&sc, 0, sizeof sc);
+  sc.initial_max_streams_bidi = 3;
+  sc.initial_max_streams_uni = 1;
+  p = pair_new (NULL, &sc, 0, 41);
+  p->srv.respond = 100;
+  CHECK (run (&p->net, both_connected, 30000000));
+  CHECK_EQ (gq_conn_streams_available (p->cli.c, 1), 3);
+  /* Using the streams up is not being refused.  */
+  for (i = 0; i < 3; i++)
+    {
+      CHECK_EQ (gq_conn_stream_open (p->cli.c, 1, &id), GQ_OK);
+      s = sb_get (&p->cli, id);
+      s->out_total = 100;
+      s->out_fin = 1;
+    }
+  CHECK_EQ (p->cli.streams_avail[1], 0);
+  /* The fourth is refused, and the application wants to know when.  */
+  CHECK_EQ (gq_conn_stream_open (p->cli.c, 1, &id), GQ_ERR_RANGE);
+  run (&p->net, NULL, 3000000);
+  /* The requests were answered and their streams closed, and the server
+     raised the limit as they did: told once.  */
+  CHECK_EQ (p->cli.streams_avail[1], 1);
+  CHECK (p->cli.streams_avail_n[1] >= 1);
+  CHECK (p->cli.streams_avail_n[1] <= gq_conn_streams_available (p->cli.c, 1));
+  CHECK_EQ (p->cli.streams_avail[0], 0);
+  CHECK_EQ (gq_conn_stream_open (p->cli.c, 1, &id), GQ_OK);
+  /* A raise the application was not waiting for is not told.  */
+  s = sb_get (&p->cli, id);
+  s->out_total = 100;
+  s->out_fin = 1;
+  run (&p->net, NULL, 3000000);
+  CHECK_EQ (p->cli.streams_avail[1], 1);
+  /* The same for the unidirectional ones.  */
+  CHECK_EQ (gq_conn_stream_open (p->cli.c, 0, &id), GQ_OK);
+  s = sb_get (&p->cli, id);
+  s->out_total = 10;
+  s->out_fin = 1;
+  CHECK_EQ (gq_conn_stream_open (p->cli.c, 0, &id), GQ_ERR_RANGE);
+  run (&p->net, NULL, 3000000);
+  CHECK_EQ (p->cli.streams_avail[0], 1);
+  CHECK (p->cli.streams_avail_n[0] >= 1);
+  CHECK_EQ (gq_conn_stream_open (p->cli.c, 0, &id), GQ_OK);
+  CHECK_EQ (p->cli.closed + p->srv.closed, 0);
+  pair_free (p);
+}
+
 /* The credit of one stream can be withheld: the peer stops on it when it has
    used its window, another stream goes on, and letting go lets the held one
    finish.  */
@@ -4240,6 +4310,7 @@ main (void)
   test_idle ();
   test_streams_misc ();
   test_stream_hold ();
+  test_streams_available ();
   test_key_update (0);
   test_key_update (GQ_VERSION_2);
   {

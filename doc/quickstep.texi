@@ -254,9 +254,8 @@ supported library has one file that implements it:
 GnuTLS.  @command{configure} picks the file: @option{--with-crypto=gcrypt}
 (the only value so far, and the default) for hashes, MACs, ciphers, random
 numbers, key exchange, ML-KEM and ML-DSA, and @option{--with-x509=gnutls}
-or @option{--with-x509=no} for certificates, keys and chain validation
-(@option{--with-gnutls} and @option{--without-gnutls} are the older
-spellings).  An unknown value is refused.  No public header names a type
+or @option{--with-x509=no} for certificates, keys and chain validation.
+An unknown value is refused.  No public header names a type
 of either library, so a backend is invisible to applications.
 
 @subheading What a backend does and does not do
@@ -1248,6 +1247,21 @@ because it has no timers of its own: a caller that wants to give up on a
 peer that grants no credit uses its own, and resets the stream or closes the
 connection.  @code{send_buffer} also bounds the data in flight on one
 stream, so a path with a large bandwidth-delay product needs it raised.
+
+@heading Opening streams
+@code{gq_conn_stream_open} refuses with @code{GQ_ERR_RANGE} when the peer's
+MAX_STREAMS limit is used up, and @code{gq_conn_streams_available} says how
+many may be opened now.  An application that was refused and wants to open
+the stream when it can sets nothing: the library notes the refusal, and when
+a MAX_STREAMS raises the limit it calls @code{streams_available} with the
+kind (bidirectional or not) and how many may be opened.  The event is told
+once for each time the application was refused, not for every increase, so a
+peer that raises the limit with every stream it sees closed (as the library
+itself does) does not call it each time; an application that has not been
+refused is not told.  It is called before the next frame is handled, and
+opening a stream in it is allowed.  The event is not given for the limit
+the peer's transport parameters set, which is in force before the first
+stream is opened, nor after the connection has closed.
 
 @heading Streams
 @file{stream.h} holds the two halves of a stream as separate objects.
@@ -2261,13 +2275,15 @@ plaintext IDs are not rotated for unlinkability.  Today a
 @item
 Gaps found by comparing with Gumdrop and Hopf: certificate compression
 (RFC 8879); @code{record_size_limit} (RFC 8449); Encrypted Client Hello
-(RFC 9849) including rotation and DTLS; a streams-available event when
-MAX_STREAMS raises the limit; the server's preferred_address; asynchronous
-crypto offload; and a DANE/TLSA verifier.
+(RFC 9849) including rotation and DTLS; the server's preferred_address;
+asynchronous crypto offload; and a DANE/TLSA verifier.  The library also
+never sends STREAMS_BLOCKED, which RFC 9000 section 4.6 says an endpoint
+unable to open a stream for the peer's limit should send (the state to do
+it is kept, but nothing sends it).
 Whether to send Retry by default is also open.  Done since: the QUIC
-keep-alive PING (@pxref{QUIC connections}), and segmentation
-offload, which the library leaves to the application and which
-@ref{Running a server} describes.
+keep-alive PING (@pxref{QUIC connections}), the streams-available event
+(@pxref{QUIC connections}), and segmentation offload, which the library
+leaves to the application and which @ref{Running a server} describes.
 @end itemize
 
 @node Internationalization

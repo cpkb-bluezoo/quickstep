@@ -6,9 +6,15 @@ quickstep NEWS - history of user-visible changes.
 header, src/backend.h, with one file for each (src/be_gcrypt.c,
 src/be_gnutls.c), so that a further library can be added without touching
 the protocol code.  configure gains --with-crypto=gcrypt (the default and
-only value so far) and --with-x509=gnutls|no; --with-gnutls and
---without-gnutls still work.  Nothing changes for applications.  The
-manual's "Crypto backends" section says what a backend must do.
+only value so far) and --with-x509=gnutls|no.  The options --with-gnutls
+and --without-gnutls are gone: use --with-x509=gnutls and --with-x509=no.
+Nothing changes for applications.  The manual's "Crypto backends" section
+says what a backend must do.
+
+** API: gq_conn_events gains streams_available, called when the peer raises
+its MAX_STREAMS limit after gq_conn_stream_open had refused a stream for it:
+once for each time the application was refused, with how many can now be
+opened.  Applications that do not set it see no change.
 
 ** QUIC, catching up with Gumdrop and Hopf (docs/ of those projects).
 ** API: gq_admit_config gains host_of.  A NEW_TOKEN token was bound to the

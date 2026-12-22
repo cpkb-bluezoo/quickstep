@@ -442,9 +442,21 @@ stream_handle_frame (gq_conn *c, const gq_frame *f)
         int t = f->u.max_streams.bidi ? 1 : 0;
 
         if (f->u.max_streams.max > c->max_streams_peer[t])
-          c->max_streams_peer[t] = f->u.max_streams.max;
+          {
+            c->max_streams_peer[t] = f->u.max_streams.max;
+            /* Told once for each time the application was refused, and
+               before the callback, since it may open a stream in it and be
+               refused again.  */
+            if (c->streams_wanted[t])
+              {
+                c->streams_wanted[t] = 0;
+                if (c->ev.streams_available)
+                  c->ev.streams_available (c->ev.user, t,
+                                           gq_conn_streams_available (c, t));
+              }
+          }
       }
-      return 0;
+      return c->state >= GQ_CONN_CLOSING;
     case GQ_FRAME_STREAM_DATA_BLOCKED:
       id = f->u.stream_data_blocked.id;
       if ((id & 2) && locally_initiated (c, id))
@@ -477,6 +489,7 @@ gq_conn_stream_open (gq_conn *c, int bidi, uint64_t *id)
   if (c->next_local_stream[t] >= c->max_streams_peer[t])
     {
       c->streams_blocked_pending[t] = 1;
+      c->streams_wanted[t] = 1;
       return GQ_ERR_RANGE;
     }
   nid = (c->next_local_stream[t] << 2) | (bidi ? 0 : 2)

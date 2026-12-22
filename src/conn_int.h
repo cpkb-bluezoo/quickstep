@@ -433,6 +433,8 @@ struct gq_conn
   uint64_t next_peer_stream[2];		/* Next peer index expected.  */
   uint64_t closed_peer_streams[2];	/* Peer streams fully closed.  */
   uint8_t streams_blocked_pending[2];
+  uint8_t streams_wanted[2];	/* gq_conn_stream_open was refused for the
+				   limit; tell when it is raised.  */
 
   stream **streams;		/* Sorted by id.  */
   size_t n_streams, cap_streams, rr;

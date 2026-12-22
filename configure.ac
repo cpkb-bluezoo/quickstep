@@ -92,20 +92,12 @@ AS_CASE([$with_crypto],
 AM_CONDITIONAL([CRYPTO_GCRYPT], [test "x$with_crypto" = xgcrypt])
 
 dnl Certificate loading, signatures with certificate keys and path
-dnl validation (src/sign.c, src/trust.c).  --with-gnutls and --without-gnutls
-dnl are the older spelling of --with-x509=gnutls and --with-x509=no.
+dnl validation (src/sign.c, src/trust.c).
 AC_ARG_WITH([x509],
   [AS_HELP_STRING([--with-x509=LIB],
      [library for X.509 keys, signatures and validation:
       gnutls, or no for none @<:@default=gnutls@:>@])],
-  [], [with_x509=check])
-AC_ARG_WITH([gnutls],
-  [AS_HELP_STRING([--with-gnutls],
-     [same as --with-x509=gnutls (--without-gnutls: --with-x509=no)])],
-  [AS_IF([test "x$with_x509" = xcheck],
-     [AS_IF([test "x$with_gnutls" = xno], [with_x509=no], [with_x509=gnutls])])],
-  [])
-AS_IF([test "x$with_x509" = xcheck], [with_x509=gnutls])
+  [], [with_x509=gnutls])
 AS_CASE([$with_x509],
   [gnutls],
     [PKG_CHECK_MODULES([GNUTLS], [gnutls >= 3.8.0],
