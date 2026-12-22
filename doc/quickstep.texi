@@ -2138,9 +2138,10 @@ Examples: an HTTP/3 (QPACK) client and server and a DoQ (RFC 9250)
 client and server, in a separate repository or under @file{examples/}.
 @end enumerate
 
-Open decisions: whether to vendor gnulib (probably yes once portability
-shims are needed); Encrypted Client Hello and certificate compression,
-which Gumdrop has and are deferred here.  (The timer interface was
+Decided: nothing is vendored, gnulib included, if it can be avoided;
+portability shims are written here or taken from the system.  Open:
+Encrypted Client Hello and certificate compression, which Gumdrop has and
+are deferred here.  (The timer interface was
 decided: a ``next timeout'' query, for connections and endpoints alike.)
 
 Not implemented anywhere yet: the server's
@@ -2148,6 +2149,17 @@ preferred_address, multipath, and DTLS 1.3 connection IDs.
 
 @subheading Planned
 @itemize @bullet
+@item
+A crypto backend interface: every call into libgcrypt and GnuTLS made
+behind one internal header, so that another library such as AWS-LC can
+replace them at configure time.  Only six files include either library
+today and no public header exposes a type of either; the work is to name
+the operations they need (AEAD and header protection, hashes and HMAC,
+HKDF, random numbers, key exchange and KEM, signatures, and X.509
+parsing and verification) and move each library's calls into a file of
+its own.  Caching AEAD handles and asynchronous crypto offload, below,
+depend on it.
+
 @item
 QUIC-LB configuration rotation (@ref{Endpoint}): when a server adopts a
 @code{gq_quiclb_config} with a different config id, re-issue enough
@@ -2161,11 +2173,13 @@ plaintext IDs are not rotated for unlinkability.  Today a
 @item
 Gaps found by comparing with Gumdrop and Hopf: certificate compression
 (RFC 8879); @code{record_size_limit} (RFC 8449); Encrypted Client Hello
-(RFC 9849) including rotation and DTLS; QUIC keep-alive PING; a streams-available event when
-MAX_STREAMS raises the limit; segmentation
-offload; the server's preferred_address; caching AEAD
+(RFC 9849) including rotation and DTLS; a streams-available event when
+MAX_STREAMS raises the limit; the server's preferred_address; caching AEAD
 handles for speed; asynchronous crypto offload; and a DANE/TLSA verifier.
-Whether to send Retry by default is also open.
+Whether to send Retry by default is also open.  Done since: the QUIC
+keep-alive PING (@pxref{QUIC connections}), and segmentation
+offload, which the library leaves to the application and which
+@ref{Running a server} describes.
 @end itemize
 
 @node Internationalization

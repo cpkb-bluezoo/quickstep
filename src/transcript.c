@@ -23,17 +23,16 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include <gcrypt.h>
-
 #include <quickstep/status.h>
 #include <quickstep/transcript.h>
 #include <quickstep/tlsmsg.h>
 
+#include "backend.h"
+
 struct gq_transcript
 {
-  gcry_md_hd_t md;
+  gqb_md *md;
   enum gq_hash alg;
-  int algo;
 };
 
 int
@@ -52,8 +51,8 @@ gq_transcript_new (gq_transcript **out, enum gq_hash alg)
   if (t == NULL)
     return GQ_ERR_NOMEM;
   t->alg = alg;
-  t->algo = alg == GQ_HASH_SHA256 ? GCRY_MD_SHA256 : GCRY_MD_SHA384;
-  if (gcry_md_open (&t->md, t->algo, 0))
+  t->md = gqb_md_new (alg);
+  if (t->md == NULL)
     {
       free (t);
       return GQ_ERR_NOMEM;
@@ -67,7 +66,7 @@ gq_transcript_free (gq_transcript *t)
 {
   if (t == NULL)
     return;
-  gcry_md_close (t->md);
+  gqb_md_free (t->md);
   free (t);
 }
 
@@ -76,7 +75,7 @@ gq_transcript_update (gq_transcript *t, const void *data, size_t len)
 {
   if (t == NULL || (data == NULL && len > 0))
     return GQ_ERR_INVAL;
-  gcry_md_write (t->md, data, len);
+  gqb_md_write (t->md, data, len);
   return GQ_OK;
 }
 
@@ -90,8 +89,9 @@ gq_transcript_copy (const gq_transcript *t, gq_transcript **out)
   c = calloc (1, sizeof *c);
   if (c == NULL)
     return GQ_ERR_NOMEM;
-  *c = *t;
-  if (gcry_md_copy (&c->md, t->md))
+  c->alg = t->alg;
+  c->md = gqb_md_copy (t->md);
+  if (c->md == NULL)
     {
       free (c);
       return GQ_ERR_NOMEM;
@@ -103,18 +103,9 @@ gq_transcript_copy (const gq_transcript *t, gq_transcript **out)
 int
 gq_transcript_hash (const gq_transcript *t, uint8_t *out, size_t outlen)
 {
-  gcry_md_hd_t c;
-  const uint8_t *d;
-
   if (t == NULL || out == NULL || outlen != gq_hash_size (t->alg))
     return GQ_ERR_INVAL;
-  /* Reading finalizes a context, so read a copy.  */
-  if (gcry_md_copy (&c, t->md))
-    return GQ_ERR_NOMEM;
-  d = gcry_md_read (c, t->algo);
-  memcpy (out, d, outlen);
-  gcry_md_close (c);
-  return GQ_OK;
+  return gqb_md_peek (t->md, out);
 }
 
 int
@@ -134,7 +125,7 @@ gq_transcript_hello_retry (gq_transcript *t)
   r = gq_transcript_hash (t, msg + 4, hl);
   if (r != GQ_OK)
     return r;
-  gcry_md_reset (t->md);
-  gcry_md_write (t->md, msg, 4 + hl);
+  gqb_md_reset (t->md);
+  gqb_md_write (t->md, msg, 4 + hl);
   return GQ_OK;
 }

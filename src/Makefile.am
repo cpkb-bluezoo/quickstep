@@ -28,6 +28,8 @@ libquickstep_la_SOURCES = \
   qlog.c \
   conn_qlog.c \
   qlog.h \
+  backend.h \
+  be_gcrypt.c \
   crypto.c \
   crypto_int.h \
   dtls.c \
