@@ -1436,7 +1436,10 @@ shows the peer received a marked packet and counted it, with counts that
 add up.  It fails, and marking ends, if the counts are missing, fall, add
 up to less than the marked packets newly acknowledged, include ECT(1), or
 come to more than were sent, or if all of the test packets are lost.  A new
-path starts the test again.  Once it has passed, an increase in the CE
+path starts the test again.  An endpoint that is only downloading sends
+nothing but ACK frames, which the peer answers only with something else, so
+the last packet of the test then carries a PING: the answer to it covers all
+ten.  Once it has passed, an increase in the CE
 count is a congestion event like a loss, with the window reduced once for
 the round trip (never persistent congestion).  @code{gq_conn_get_stats}
 reports @code{ecn_state}, @code{ecn_marked_sent} and the counts received,

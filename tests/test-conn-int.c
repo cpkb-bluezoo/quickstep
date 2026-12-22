@@ -3729,6 +3729,40 @@ ecn_transfer (struct ecn_obs *obs, void (*setup) (struct net *), size_t resp)
   return p;
 }
 
+/* As ecn_transfer, with the request sent in the event of the client's
+   handshake, as a client does: it goes in the datagram of the client's
+   Finished, which is not marked, and not in a packet of the test.  */
+static struct pair *
+ecn_transfer_early (struct ecn_obs *obs, size_t resp)
+{
+  gq_conn_config cfg;
+  struct pair *p;
+  struct sbuf *s;
+
+  memset (&cfg, 0, sizeof cfg);
+  cfg.initial_max_data = 100u << 20;
+  cfg.initial_max_stream_data = 100u << 20;
+  /* A peer that takes no ACK_FREQUENCY, as most do: it is a frame that
+     wants an acknowledgement, and would answer the test by itself.  */
+  cfg.no_ack_frequency = 1;
+  p = pair_new (&cfg, &cfg, 0, 68);
+  p->qlog_sink[0].keep = p->qlog_sink[1].keep = 1;
+  p->net.latency = 20000;
+  memset (obs, 0, sizeof *obs);
+  p->net.snoop = ecn_snoop;
+  p->net.snoop_user = obs;
+  p->srv.respond = resp;
+  p->cli.request_on_connect = 1;
+  CHECK (run (&p->net, both_connected, 30000000));
+  /* The client's first bidirectional stream.  */
+  s = sb_get (&p->cli, 0);
+  CHECK (wait_for_stream (p, s, resp, 60000000));
+  run (&p->net, NULL, 500000);
+  CHECK_EQ (p->cli.bad + p->srv.bad, 0);
+  CHECK_EQ (p->cli.closed + p->srv.closed, 0);
+  return p;
+}
+
 static int
 ecn_state_of (const gq_conn *c)
 {
@@ -3791,6 +3825,35 @@ test_ecn_validates (void)
       }
     CHECK_EQ (ect0, obs.marked[1]);
   }
+  pair_free (p);
+}
+
+/* An endpoint that only downloads sends nothing but acknowledgements, and
+   the peer does not acknowledge those, so the ten marked packets of the test
+   would go unanswered and the path stay unknown (the interop runner's ecn
+   case with a 100 KB download).  The last packet of the test then carries a
+   PING, which the peer does answer, with counts that cover the ten.  The
+   transfer here ends before the first path MTU probe, a second after the
+   handshake, which used to be what drew that answer.  */
+static void
+test_ecn_validates_when_downloading (void)
+{
+  struct ecn_obs obs;
+  struct pair *p = ecn_transfer_early (&obs, 100000);
+  char st[128];
+  gq_conn_stats cs;
+
+  /* Over before the first probe, which waits a second from the handshake
+     (the clock starts at one second).  */
+  CHECK (p->net.now < 1000000 + 900000);
+  CHECK_EQ (ecn_state_of (p->cli.c), GQ_ECN_CAPABLE);
+  CHECK_EQ (ecn_state_of (p->srv.c), GQ_ECN_CAPABLE);
+  ecn_states (&p->qlog_sink[0], st, sizeof st);
+  CHECK (!strncmp (st, "testing,", 8));
+  CHECK (strstr (st, "capable") != NULL);
+  CHECK (strstr (st, "failed") == NULL);
+  gq_conn_get_stats (p->cli.c, &cs);
+  CHECK (cs.ecn_marked_sent >= 10);
   pair_free (p);
 }
 
@@ -5789,6 +5852,7 @@ main (void)
   test_ecn_ce_acked_at_once ();
   test_ecn_receive_transfer ();
   test_ecn_validates ();
+  test_ecn_validates_when_downloading ();
   test_ecn_off_without_the_api ();
   test_ecn_bleached_path ();
   test_ecn_dropping_path ();

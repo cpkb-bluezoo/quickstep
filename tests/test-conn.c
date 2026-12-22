@@ -80,6 +80,7 @@ struct app
   gq_conn_close_info ci;
   int cids, retired, opened;
   size_t respond;		/* Server: bytes to answer each request with.  */
+  int request_on_connect;	/* Client: send a request in the connected event.  */
   size_t total_in;
   gq_tls_info info;
   uint8_t token[512];
@@ -236,6 +237,16 @@ ev_connected (void *u, const gq_tls_info *i)
 
   a->connected = 1;
   a->info = *i;
+  if (a->request_on_connect && a->idx == 0)
+    {
+      uint64_t id;
+      struct sbuf *s;
+
+      CHECK_EQ (gq_conn_stream_open (a->c, 1, &id), GQ_OK);
+      s = sb_get (a, id);
+      s->out_total = 10;
+      s->out_fin = 1;
+    }
 }
 
 static void

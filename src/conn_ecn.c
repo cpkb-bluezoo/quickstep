@@ -88,6 +88,23 @@ conn_ecn_marks (gq_conn *c, int dest, const int *spaces, const uint8_t *early,
   return c->ecn_state == GQ_ECN_TESTING || c->ecn_state == GQ_ECN_CAPABLE;
 }
 
+/* Whether the next packet of the application space wants a PING in it.  An
+   endpoint that is downloading sends nothing but acknowledgements, and the
+   peer acknowledges those only with something else, so ten marked packets
+   that are all of that go unanswered and the path stays unknown.  The last
+   packet of the test is then made ack-eliciting: the peer's answer covers
+   all ten, with counts, and the test has an ack-eliciting packet to lose
+   (check_all_lost).  Another packet sent that is not marked, for the path is
+   not the current one or it is a probe, does the test no good and costs a
+   byte, so the next that can be goes the same.  */
+int
+conn_ecn_wants_ping (const gq_conn *c)
+{
+  return c->tx_ecn_ok && c->ecn_state == GQ_ECN_TESTING
+         && c->ecn_test_ae == 0 && c->ecn_test_sent + 1 >= ECN_TEST_PACKETS
+         && c->state < GQ_CONN_CLOSING;
+}
+
 /* One packet of ours, number PN, AE if ack-eliciting, went out marked.
    Returns the generation to keep with it if it is tracked, else 0.  A packet
    of the test that is not ack-eliciting (an endpoint that is downloading

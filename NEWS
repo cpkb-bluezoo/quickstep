@@ -9,6 +9,13 @@ another port (nearly always) was never helped by it.  host_of says what the
 host part of an address is, and NEW_TOKEN tokens are bound to that; a Retry
 token is still bound to the whole address.  Without it nothing changes.
 
+** QUIC: an endpoint that only downloaded never finished the ECN test.  The
+ten marked packets were all ACK frames, which the peer does not acknowledge,
+so the path stayed unknown; on 0.0.4 the first path MTU probe happened to
+draw the acknowledgement, and the one second wait added before it removed
+that (the interop runner's ecn case failed against lsquic and ngtcp2 as
+servers).  The last packet of the test now carries a PING when none of the
+ten wants an answer.
 ** QUIC: BBR stayed in Startup, pacing at 2.77 times the bandwidth, when
 the peer's flow control (not the path) held a sender back: every rate sample
 was taken for application-limited, and the controller leaves Startup only

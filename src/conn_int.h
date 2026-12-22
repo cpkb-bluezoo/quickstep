@@ -508,6 +508,7 @@ void conn_pmtu_on_timeout (gq_conn *c, uint64_t now);
 void conn_ecn_restart (gq_conn *c);
 int conn_ecn_marks (gq_conn *c, int dest, const int *spaces,
                     const uint8_t *early, int n);
+int conn_ecn_wants_ping (const gq_conn *c);
 uint32_t conn_ecn_sent (gq_conn *c, int ae, uint64_t pn);
 void conn_ecn_datagram_sent (gq_conn *c);
 void conn_ecn_lost (gq_conn *c, const sent_pkt *p);

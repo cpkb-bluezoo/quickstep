@@ -930,6 +930,15 @@ assemble (gq_conn *c, int sp, uint64_t now, size_t budget, size_t maxdg,
                   c->keepalive_sent = 1;
                 }
             }
+          /* The last packet of the ECN test is to be answered.  */
+          if (!p->ae && conn_ecn_wants_ping (c) && room (p) >= 1)
+            {
+              gq_frame f;
+
+              memset (&f, 0, sizeof f);
+              f.type = GQ_FRAME_PING;
+              add (p, &f, 1, NULL);
+            }
         }
     }
   if (s->probes)
