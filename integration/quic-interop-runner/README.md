@@ -77,6 +77,22 @@ two datagrams can be left waiting. That is what the runner's amplification
 limit case, which drops the second datagram, does to the default (hybrid)
 ClientHello.
 
+With nginx as the server, the runner's `rebind-port` and `rebind-addr` cases
+can fail with "First server packet on new path did not contain a
+PATH_CHALLENGE frame" although the transfer completes. This is nginx's
+doing, not the client's. After a rebinding it first challenges the old
+path, with two datagrams padded to 1200 bytes, and then the new one; its
+send routine drops a frame without an error when the congestion window is
+full (`ngx_quic_frame_sendto`, which the challenge does not exempt, and
+`ngx_quic_validate_path` ignores the result), so whether the new path is
+challenged depends on how much nginx has in flight at that moment, which
+the client's acknowledgements and flow control credit influence. A client
+that does not grow its stream windows, as quickstep 0.0.4 did not, can
+leave nginx with room and pass `rebind-port`; one that does can fail it.
+Both cases failed with the current client and nginx 1.29.4 in every run
+made, and `rebind-addr` also fails with 0.0.4. That the congestion window
+was full at the time has not been confirmed from nginx's own logs.
+
 ## qlog
 
 The runner sets `QLOGDIR` (to `/logs/qlog/`) for both endpoints and keeps what
