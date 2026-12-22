@@ -24,63 +24,38 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include <gcrypt.h>
-
 #include <quickstep/status.h>
 #include <quickstep/policy.h>
 #include <quickstep/crypto.h>
 
+#include "backend.h"
 #include "mldsa.h"
-
-/* How libgcrypt is driven (libgcrypt 1.12, cipher/pubkey-dilithium.c):
-
-   Algorithm names are "dilithium2", "dilithium3" and "dilithium5" for
-   ML-DSA-44, -65 and -87.
-
-   Key generation: (genkey (NAME (S <seed>))) gives
-   (key-data (public-key (NAME (p <pk>)))
-             (private-key (NAME (p <pk>) (s <sk>) (S <seed>)))), the
-   deterministic KeyGen_internal of FIPS 204; without the S item it draws a
-   seed of its own.
-
-   Signing: (data (raw) (flags no-prefix) (value <M'>) [(random-override
-   <rnd>)]) with (private-key (NAME (s <sk>))) is ML-DSA.Sign_internal, the
-   hedged one unless rnd is given.  Without the no-prefix flag libgcrypt
-   forms M' itself from a (label <ctx>), but an empty label is refused (a
-   zero-length atom reads back as absent, and an absent one is an error), and
-   the empty context is the one TLS uses.  So M' = 0 || |ctx| || ctx || M of
-   algorithm 2 is formed here, for every context, and always signed with
-   no-prefix: one path, and the same bytes as libgcrypt makes with a label
-   (the tests check the signatures against NIST's).
-
-   Verifying: (sig-val (NAME (s <sig>))) and (public-key (NAME (p <pk>)))
-   with the same data.  Sizes are checked here first, since libgcrypt says
-   only "bad signature" or "bad key".  */
 
 static int mldsa_enabled = 1;
 
 static const struct
 {
   unsigned scheme;
-  const char *name;
+  enum gqb_mldsa level;
   uint8_t oid_last;		/* The last arc of 2.16.840.1.101.3.4.3.n.  */
 } algos[] = {
-  { GQ_SIG_MLDSA44, "dilithium2", 17 },
-  { GQ_SIG_MLDSA65, "dilithium3", 18 },
-  { GQ_SIG_MLDSA87, "dilithium5", 19 }
+  { GQ_SIG_MLDSA44, GQB_MLDSA44, 17 },
+  { GQ_SIG_MLDSA65, GQB_MLDSA65, 18 },
+  { GQ_SIG_MLDSA87, GQB_MLDSA87, 19 }
 };
 
 #define N_ALGOS (sizeof algos / sizeof algos[0])
 
-static const char *
-name_of (unsigned scheme)
+/* The backend's level of a scheme, or 0 if it is not an ML-DSA one.  */
+static enum gqb_mldsa
+level_of (unsigned scheme)
 {
   size_t i;
 
   for (i = 0; i < N_ALGOS; i++)
     if (algos[i].scheme == scheme)
-      return algos[i].name;
-  return NULL;
+      return algos[i].level;
+  return 0;
 }
 
 size_t
@@ -88,9 +63,9 @@ gqi_mldsa_pk_len (unsigned scheme)
 {
   switch (scheme)
     {
-    case GQ_SIG_MLDSA44: return 1312;
-    case GQ_SIG_MLDSA65: return 1952;
-    case GQ_SIG_MLDSA87: return 2592;
+    case GQ_SIG_MLDSA44: return GQB_MLDSA44_PK;
+    case GQ_SIG_MLDSA65: return GQB_MLDSA65_PK;
+    case GQ_SIG_MLDSA87: return GQB_MLDSA87_PK;
     default: return 0;
     }
 }
@@ -100,9 +75,9 @@ gqi_mldsa_sk_len (unsigned scheme)
 {
   switch (scheme)
     {
-    case GQ_SIG_MLDSA44: return 2560;
-    case GQ_SIG_MLDSA65: return 4032;
-    case GQ_SIG_MLDSA87: return 4896;
+    case GQ_SIG_MLDSA44: return GQB_MLDSA44_SK;
+    case GQ_SIG_MLDSA65: return GQB_MLDSA65_SK;
+    case GQ_SIG_MLDSA87: return GQB_MLDSA87_SK;
     default: return 0;
     }
 }
@@ -112,9 +87,9 @@ gqi_mldsa_sig_len (unsigned scheme)
 {
   switch (scheme)
     {
-    case GQ_SIG_MLDSA44: return 2420;
-    case GQ_SIG_MLDSA65: return 3309;
-    case GQ_SIG_MLDSA87: return 4627;
+    case GQ_SIG_MLDSA44: return GQB_MLDSA44_SIG;
+    case GQ_SIG_MLDSA65: return GQB_MLDSA65_SIG;
+    case GQ_SIG_MLDSA87: return GQB_MLDSA87_SIG;
     default: return 0;
     }
 }
@@ -124,7 +99,7 @@ gqi_mldsa_usable (void)
 {
   if (!mldsa_enabled || gq_crypto_init () != GQ_OK)
     return 0;
-  return gcry_pk_test_algo (GCRY_PK_MLDSA) == 0;
+  return gqb_mldsa_usable ();
 }
 
 void
@@ -133,62 +108,19 @@ gqi_mldsa_enable (int on)
   mldsa_enabled = on != 0;
 }
 
-/* The bytes of the item TOKEN ("p", "s" or "S", all of one size) of the
-   list NAME-list of KEY, copied to OUT.  */
-static int
-item_bytes (gcry_sexp_t list, const char *token, uint8_t *out, size_t want)
-{
-  gcry_mpi_t m = NULL;
-  const void *d;
-  unsigned int nbits = 0;
-  int r = GQ_ERR_CRYPTO;
-
-  if (gcry_sexp_extract_param (list, NULL, token, &m, NULL) != 0 || m == NULL)
-    return GQ_ERR_CRYPTO;
-  d = gcry_mpi_get_opaque (m, &nbits);
-  if (d != NULL && (nbits + 7) / 8 == want)
-    {
-      memcpy (out, d, want);
-      r = GQ_OK;
-    }
-  gcry_mpi_release (m);
-  return r;
-}
-
 int
 gqi_mldsa_keygen (unsigned scheme, const uint8_t seed[GQI_MLDSA_SEED_LEN],
                   uint8_t *pk, uint8_t *sk)
 {
-  const char *name = name_of (scheme);
-  gcry_sexp_t param = NULL, key = NULL, priv = NULL, body = NULL;
-  int r;
+  enum gqb_mldsa level = level_of (scheme);
 
-  if (name == NULL)
+  if (level == 0)
     return GQ_ERR_UNSUPPORTED;
   if (seed == NULL || pk == NULL || sk == NULL)
     return GQ_ERR_INVAL;
   if (!gqi_mldsa_usable ())
     return GQ_ERR_UNSUPPORTED;
-  if (gcry_sexp_build (&param, NULL, "(genkey(%s(S%b)))", name,
-                       (int) GQI_MLDSA_SEED_LEN, seed) != 0)
-    return GQ_ERR_NOMEM;
-  r = gcry_pk_genkey (&key, param) == 0 ? GQ_OK : GQ_ERR_CRYPTO;
-  if (r == GQ_OK)
-    {
-      priv = gcry_sexp_find_token (key, "private-key", 0);
-      body = priv ? gcry_sexp_nth (priv, 1) : NULL;
-      if (body == NULL)
-        r = GQ_ERR_CRYPTO;
-    }
-  if (r == GQ_OK)
-    r = item_bytes (body, "/p", pk, gqi_mldsa_pk_len (scheme));
-  if (r == GQ_OK)
-    r = item_bytes (body, "/s", sk, gqi_mldsa_sk_len (scheme));
-  gcry_sexp_release (body);
-  gcry_sexp_release (priv);
-  gcry_sexp_release (key);
-  gcry_sexp_release (param);
-  return r;
+  return gqb_mldsa_keygen (level, seed, pk, sk);
 }
 
 int
@@ -196,12 +128,11 @@ gqi_mldsa_sign_internal (unsigned scheme, const uint8_t *sk,
                          const uint8_t *msg, size_t len, const uint8_t *rnd,
                          uint8_t *sig, size_t cap, size_t *sig_len)
 {
-  const char *name = name_of (scheme);
-  gcry_sexp_t skey = NULL, data = NULL, res = NULL, body = NULL;
+  enum gqb_mldsa level = level_of (scheme);
   size_t want = gqi_mldsa_sig_len (scheme);
   int r;
 
-  if (name == NULL)
+  if (level == 0)
     return GQ_ERR_UNSUPPORTED;
   if (sk == NULL || (msg == NULL && len > 0) || sig == NULL
       || sig_len == NULL || len > (size_t) INT_MAX)
@@ -210,33 +141,9 @@ gqi_mldsa_sign_internal (unsigned scheme, const uint8_t *sk,
     return GQ_ERR_BUFSIZE;
   if (!gqi_mldsa_usable ())
     return GQ_ERR_UNSUPPORTED;
-  if (gcry_sexp_build (&skey, NULL, "(private-key(%s(s%b)))", name,
-                       (int) gqi_mldsa_sk_len (scheme), sk) != 0)
-    return GQ_ERR_NOMEM;
-  if ((rnd != NULL
-       ? gcry_sexp_build (&data, NULL,
-                          "(data(raw)(flags no-prefix)(value%b)"
-                          "(random-override%b))", (int) len,
-                          msg ? (const void *) msg : (const void *) "", 32, rnd)
-       : gcry_sexp_build (&data, NULL,
-                          "(data(raw)(flags no-prefix)(value%b))", (int) len,
-                          msg ? (const void *) msg : (const void *) "")) != 0)
-    {
-      gcry_sexp_release (skey);
-      return GQ_ERR_NOMEM;
-    }
-  r = gcry_pk_sign (&res, data, skey) == 0 ? GQ_OK : GQ_ERR_CRYPTO;
+  r = gqb_mldsa_sign (level, sk, msg, len, rnd, sig);
   if (r == GQ_OK)
-    {
-      body = gcry_sexp_nth (res, 1);
-      r = body ? item_bytes (body, "/s", sig, want) : GQ_ERR_CRYPTO;
-      if (r == GQ_OK)
-        *sig_len = want;
-    }
-  gcry_sexp_release (body);
-  gcry_sexp_release (res);
-  gcry_sexp_release (data);
-  gcry_sexp_release (skey);
+    *sig_len = want;
   return r;
 }
 
@@ -271,7 +178,7 @@ gqi_mldsa_sign (unsigned scheme, const uint8_t *sk, const uint8_t *ctx,
   size_t ml;
   int r;
 
-  if (name_of (scheme) == NULL)
+  if (level_of (scheme) == 0)
     return GQ_ERR_UNSUPPORTED;
   if ((ctx == NULL && ctx_len > 0) || (msg == NULL && len > 0))
     return GQ_ERR_INVAL;
@@ -290,11 +197,9 @@ gqi_mldsa_verify_internal (unsigned scheme, const uint8_t *pk, size_t pk_len,
                            const uint8_t *msg, size_t len, const uint8_t *sig,
                            size_t sig_len)
 {
-  const char *name = name_of (scheme);
-  gcry_sexp_t pkey = NULL, data = NULL, sv = NULL;
-  int r;
+  enum gqb_mldsa level = level_of (scheme);
 
-  if (name == NULL)
+  if (level == 0)
     return GQ_ERR_UNSUPPORTED;
   if (pk == NULL || (msg == NULL && len > 0) || sig == NULL
       || len > (size_t) INT_MAX)
@@ -304,28 +209,7 @@ gqi_mldsa_verify_internal (unsigned scheme, const uint8_t *pk, size_t pk_len,
     return GQ_ERR_CRYPTO;
   if (!gqi_mldsa_usable ())
     return GQ_ERR_UNSUPPORTED;
-  if (gcry_sexp_build (&pkey, NULL, "(public-key(%s(p%b)))", name,
-                       (int) pk_len, pk) != 0)
-    return GQ_ERR_NOMEM;
-  if (gcry_sexp_build (&data, NULL, "(data(raw)(flags no-prefix)(value%b))",
-                       (int) len, msg ? (const void *) msg : (const void *) "")
-      != 0)
-    {
-      gcry_sexp_release (pkey);
-      return GQ_ERR_NOMEM;
-    }
-  if (gcry_sexp_build (&sv, NULL, "(sig-val(%s(s%b)))", name, (int) sig_len,
-                       sig) != 0)
-    {
-      gcry_sexp_release (data);
-      gcry_sexp_release (pkey);
-      return GQ_ERR_NOMEM;
-    }
-  r = gcry_pk_verify (sv, data, pkey) == 0 ? GQ_OK : GQ_ERR_CRYPTO;
-  gcry_sexp_release (sv);
-  gcry_sexp_release (data);
-  gcry_sexp_release (pkey);
-  return r;
+  return gqb_mldsa_verify (level, pk, msg, len, sig);
 }
 
 int
@@ -337,7 +221,7 @@ gqi_mldsa_verify (unsigned scheme, const uint8_t *pk, size_t pk_len,
   size_t ml;
   int r;
 
-  if (name_of (scheme) == NULL)
+  if (level_of (scheme) == 0)
     return GQ_ERR_UNSUPPORTED;
   if ((ctx == NULL && ctx_len > 0) || (msg == NULL && len > 0))
     return GQ_ERR_INVAL;

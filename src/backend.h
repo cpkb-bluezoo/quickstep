@@ -45,6 +45,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <quickstep/trust.h>	/* gq_slice, gq_cert_error */
+
 #include <quickstep/crypto.h>
 
 /* ---- Library ---- */
@@ -220,5 +222,122 @@ int gqb_kem_encap (enum gqb_kem k, const uint8_t *ek, uint8_t *ct,
    (implicit rejection) and not an error.  */
 int gqb_kem_decap (enum gqb_kem k, const uint8_t *dk, const uint8_t *ct,
                    uint8_t *ss);
+
+/* ---- ML-DSA (FIPS 204) ---- */
+
+enum gqb_mldsa
+{
+  GQB_MLDSA44 = 1,
+  GQB_MLDSA65,
+  GQB_MLDSA87
+};
+
+#define GQB_MLDSA44_PK 1312
+#define GQB_MLDSA44_SK 2560
+#define GQB_MLDSA44_SIG 2420
+#define GQB_MLDSA65_PK 1952
+#define GQB_MLDSA65_SK 4032
+#define GQB_MLDSA65_SIG 3309
+#define GQB_MLDSA87_PK 2592
+#define GQB_MLDSA87_SK 4896
+#define GQB_MLDSA87_SIG 4627
+#define GQB_MLDSA_SEED 32
+
+/* Can this library do ML-DSA here?  The other functions of this group are
+   only called when it can, and the caller has checked every size.  */
+int gqb_mldsa_usable (void);
+
+/* ML-DSA.KeyGen_internal (algorithm 6): the public key (GQB_MLDSAnn_PK
+   bytes) and the expanded private key (GQB_MLDSAnn_SK) from the 32-byte
+   SEED.  */
+int gqb_mldsa_keygen (enum gqb_mldsa k, const uint8_t seed[GQB_MLDSA_SEED],
+                      uint8_t *pk, uint8_t *sk);
+
+/* ML-DSA.Sign_internal (algorithm 7) of M', which the caller has formed
+   (with its context prefix, algorithm 2 line 10): GQB_MLDSAnn_SIG bytes into
+   SIG.  RND is the 32 bytes of randomness, all zero for the deterministic
+   signature, or NULL for fresh ones (the hedged signature).  */
+int gqb_mldsa_sign (enum gqb_mldsa k, const uint8_t *sk, const uint8_t *msg,
+                    size_t len, const uint8_t *rnd, uint8_t *sig);
+
+/* ML-DSA.Verify_internal (algorithm 8).  GQ_ERR_CRYPTO if the signature is
+   not valid.  */
+int gqb_mldsa_verify (enum gqb_mldsa k, const uint8_t *pk, const uint8_t *msg,
+                      size_t len, const uint8_t *sig);
+
+/* ---- X.509 keys and signatures ---- */
+
+/* The public key of a certificate and a private key as the X.509 library
+   holds them, for the TLS CertificateVerify message.  sign.c is the
+   protocol side: it applies the policy, and reads and writes ML-DSA keys
+   itself through the functions above (gqb_mldsa_*), which are the one
+   algorithm every build has whatever the X.509 library can do.  What is
+   left to this group is everything else a certificate can hold: RSA, ECDSA
+   and Ed25519, and ML-DSA when the library has it.  SCHEME is a TLS
+   SignatureScheme code point (policy.h); the caller has found that policy
+   allows it.  */
+typedef struct gqb_pubkey gqb_pubkey;
+typedef struct gqb_privkey gqb_privkey;
+
+/* The public key of the DER certificate.  GQ_ERR_CERT if it cannot be read,
+   or is an RSA key under 2048 bits; GQ_ERR_NOMEM.  */
+int gqb_pubkey_from_cert (gqb_pubkey **out, const uint8_t *der, size_t len);
+void gqb_pubkey_free (gqb_pubkey *k);
+
+/* Verify SIG over DATA.  GQ_ERR_CRYPTO if the signature is wrong or SCHEME
+   does not fit the key (an ECDSA scheme fixes the curve), GQ_ERR_UNAVAILABLE
+   for an ML-DSA scheme the library cannot do.  */
+int gqb_pubkey_verify (const gqb_pubkey *k, unsigned scheme, const void *data,
+                       size_t len, const uint8_t *sig, size_t sig_len);
+
+/* An unencrypted PEM private key (PKCS#8, or traditional RSA or EC).
+   GQ_ERR_CERT if it is not one, or is an RSA key under 2048 bits;
+   GQ_ERR_NOMEM.  */
+int gqb_privkey_from_pem (gqb_privkey **out, const void *pem, size_t len);
+void gqb_privkey_free (gqb_privkey *k);
+
+/* Does SCHEME fit the key?  */
+int gqb_privkey_supports (const gqb_privkey *k, unsigned scheme);
+
+/* Sign DATA: the signature, at most CAP bytes, into SIG and its length into
+   *SIG_LEN.  GQ_ERR_CRYPTO if SCHEME does not fit the key or signing fails,
+   GQ_ERR_BUFSIZE if CAP is too small, GQ_ERR_UNAVAILABLE for an ML-DSA
+   scheme the library cannot do.  */
+int gqb_privkey_sign (const gqb_privkey *k, unsigned scheme, const void *data,
+                      size_t len, uint8_t *sig, size_t cap, size_t *sig_len);
+
+/* Can the X.509 library itself do ML-DSA?  It is the fallback for when
+   gqb_mldsa_usable says no.  */
+int gqb_x509_mldsa_usable (void);
+
+/* ---- Trust anchors and certificate chain validation ---- */
+
+/* trust.c is the protocol side: it checks the arguments.  What a chain must
+   satisfy is fixed by trust.h and is the same for every backend: no MD5 or
+   SHA-1 signatures and no RSA under 2048 bits anywhere in it, validity
+   dates always checked against the system clock, the leaf usable for the
+   PURPOSE (and, for a server, matching HOSTNAME when one is given), and a
+   leaf whose key usage, if it has one, allows digital signatures.  */
+typedef struct gqb_trust gqb_trust;
+
+/* An empty store.  GQ_ERR_NOMEM.  */
+int gqb_trust_new (gqb_trust **out);
+void gqb_trust_free (gqb_trust *t);
+
+/* Add the operating system's CA certificates, their number to *COUNT.
+   GQ_ERR_CERT if they cannot be read.  */
+int gqb_trust_add_system (gqb_trust *t, size_t *count);
+
+/* Add PEM-encoded CA certificates from a file or memory.  GQ_ERR_CERT if
+   none can be read.  */
+int gqb_trust_add_pem_file (gqb_trust *t, const char *path);
+int gqb_trust_add_pem (gqb_trust *t, const void *pem, size_t len);
+
+/* Validate the N DER certificates of CHAIN (1 to 32, the leaf first).  GQ_OK
+   if the chain is valid, GQ_ERR_CERT otherwise, or GQ_ERR_NOMEM; *WHY says
+   which, as trust.h defines the reasons.  */
+int gqb_trust_verify (const gqb_trust *t, const gq_slice *chain, size_t n,
+                      const char *hostname, enum gq_cert_purpose purpose,
+                      enum gq_cert_error *why);
 
 #endif /* QUICKSTEP_BACKEND_H */

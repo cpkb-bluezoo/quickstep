@@ -90,6 +90,10 @@ libquickstep_la_SOURCES = \
   varint.c \
   version.h
 
+if HAVE_GNUTLS
+libquickstep_la_SOURCES += be_gnutls.c
+endif
+
 libquickstep_la_CPPFLAGS = -I$(top_srcdir)/include \
   -DLOCALEDIR=\"$(localedir)\"
 libquickstep_la_CFLAGS = $(STD_CFLAGS) $(WARN_CFLAGS) $(LIBGCRYPT_CFLAGS) $(GNUTLS_CFLAGS)

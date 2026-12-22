@@ -30,30 +30,28 @@
 #include <quickstep/sign.h>
 #include <quickstep/crypto.h>
 
+#include "backend.h"
 #include "mldsa.h"
 
 #ifdef HAVE_GNUTLS
 
-#include <gnutls/gnutls.h>
-#include <gnutls/abstract.h>
-#include <gnutls/x509.h>
-
-#define MIN_RSA_BITS 2048
-
 /* ML-DSA: two implementations, one preferred.
 
-   libgcrypt (mldsa.c) is, whenever it can do ML-DSA: it has since 1.12.0,
-   which the build requires, so every build behaves the same, whatever the
-   GnuTLS it was built with, and what runs is what the tests with the NIST
-   vectors check.  A key or certificate of ML-DSA is then read by mldsa.c
-   (GnuTLS can parse the certificate, but gives no access to the key, and
-   cannot import the private key without a backend), and held as ML below.
+   The ML-DSA of the cryptographic backend (mldsa.c, through backend.h) is
+   used whenever it can do it: libgcrypt has had it since 1.12.0, which the
+   build requires, so every build behaves the same, whatever X.509 library it
+   was built with, and what runs is what the tests with the NIST vectors
+   check.  A key or certificate of ML-DSA is then read by mldsa.c (the X.509
+   library can parse the certificate, but may give no access to the key, and
+   cannot import the private key without an ML-DSA backend of its own), and
+   held as ML below.
 
-   GnuTLS's own ML-DSA (leancrypto behind it) is the fallback, for the
-   case that libgcrypt cannot, and the tests exercise it by turning the
-   preferred one off.  Keys and certificates it is given are those it
-   reads.  Chains signed with ML-DSA are validated by GnuTLS (trust.c) and
-   so need its backend, whichever implementation signs in the handshake.  */
+   The X.509 library's own ML-DSA (GnuTLS with leancrypto behind it) is the
+   fallback, for the case that the first cannot, and the tests exercise it by
+   turning the preferred one off.  Keys and certificates it is given are those
+   it reads.  Chains signed with ML-DSA are validated by the X.509 library
+   (the trust store) and so need its backend, whichever implementation signs
+   in the handshake.  */
 struct ml_pub
 {
   unsigned scheme;
@@ -63,83 +61,15 @@ struct ml_pub
 
 struct gq_pubkey
 {
-  gnutls_pubkey_t key;
-  unsigned pk;
-  unsigned bits;
-  struct ml_pub *ml;		/* libgcrypt's ML-DSA, instead of KEY.  */
+  gqb_pubkey *key;
+  struct ml_pub *ml;		/* The ML-DSA of mldsa.c, instead of KEY.  */
 };
 
 struct gq_privkey
 {
-  gnutls_privkey_t key;
-  unsigned pk;
-  unsigned bits;
-  struct gqi_mldsa_key *ml;	/* libgcrypt's ML-DSA, instead of KEY.  */
+  gqb_privkey *key;
+  struct gqi_mldsa_key *ml;	/* The ML-DSA of mldsa.c, instead of KEY.  */
 };
-
-/* Policy scheme to GnuTLS signature algorithm.  */
-/* Older GnuTLS has no ML-DSA: its enumerators are missing (configure.ac).  */
-#if HAVE_DECL_GNUTLS_PK_MLDSA65 && HAVE_DECL_GNUTLS_SIGN_MLDSA65
-# define GQ_GNUTLS_MLDSA 1
-#else
-# define GQ_GNUTLS_MLDSA 0
-#endif
-
-static gnutls_sign_algorithm_t
-sign_algo (unsigned scheme)
-{
-  switch (scheme)
-    {
-    case GQ_SIG_ECDSA_SECP256R1_SHA256: return GNUTLS_SIGN_ECDSA_SECP256R1_SHA256;
-    case GQ_SIG_ECDSA_SECP384R1_SHA384: return GNUTLS_SIGN_ECDSA_SECP384R1_SHA384;
-    case GQ_SIG_RSA_PKCS1_SHA256:       return GNUTLS_SIGN_RSA_SHA256;
-    case GQ_SIG_RSA_PKCS1_SHA384:       return GNUTLS_SIGN_RSA_SHA384;
-    case GQ_SIG_RSA_PKCS1_SHA512:       return GNUTLS_SIGN_RSA_SHA512;
-    case GQ_SIG_RSA_PSS_RSAE_SHA256:    return GNUTLS_SIGN_RSA_PSS_RSAE_SHA256;
-    case GQ_SIG_RSA_PSS_RSAE_SHA384:    return GNUTLS_SIGN_RSA_PSS_RSAE_SHA384;
-    case GQ_SIG_RSA_PSS_RSAE_SHA512:    return GNUTLS_SIGN_RSA_PSS_RSAE_SHA512;
-    case GQ_SIG_ED25519:                return GNUTLS_SIGN_EDDSA_ED25519;
-#if GQ_GNUTLS_MLDSA
-    case GQ_SIG_MLDSA44:                return GNUTLS_SIGN_MLDSA44;
-    case GQ_SIG_MLDSA65:                return GNUTLS_SIGN_MLDSA65;
-    case GQ_SIG_MLDSA87:                return GNUTLS_SIGN_MLDSA87;
-#endif
-    default:                            return GNUTLS_SIGN_UNKNOWN;
-    }
-}
-
-/* Does a key of type PK / BITS fit SCHEME?  The ECDSA schemes bind the
-   curve, so the key size must match (RFC 8446 section 4.2.3).  */
-static int
-key_fits (unsigned pk, unsigned bits, unsigned scheme)
-{
-  switch (scheme)
-    {
-    case GQ_SIG_ECDSA_SECP256R1_SHA256:
-      return pk == GNUTLS_PK_ECDSA && bits == 256;
-    case GQ_SIG_ECDSA_SECP384R1_SHA384:
-      return pk == GNUTLS_PK_ECDSA && bits == 384;
-    case GQ_SIG_RSA_PKCS1_SHA256:
-    case GQ_SIG_RSA_PKCS1_SHA384:
-    case GQ_SIG_RSA_PKCS1_SHA512:
-    case GQ_SIG_RSA_PSS_RSAE_SHA256:
-    case GQ_SIG_RSA_PSS_RSAE_SHA384:
-    case GQ_SIG_RSA_PSS_RSAE_SHA512:
-      return pk == GNUTLS_PK_RSA && bits >= MIN_RSA_BITS;
-    case GQ_SIG_ED25519:
-      return pk == GNUTLS_PK_EDDSA_ED25519;
-#if GQ_GNUTLS_MLDSA
-    case GQ_SIG_MLDSA44:
-      return pk == GNUTLS_PK_MLDSA44;
-    case GQ_SIG_MLDSA65:
-      return pk == GNUTLS_PK_MLDSA65;
-    case GQ_SIG_MLDSA87:
-      return pk == GNUTLS_PK_MLDSA87;
-#endif
-    default:
-      return 0;
-    }
-}
 
 /* A scheme some TLS generation allows (the callers, the engines, apply the
    per-version lists; this layer only refuses what no version permits).  */
@@ -156,58 +86,18 @@ is_mldsa (unsigned scheme)
   return scheme >= GQ_SIG_MLDSA44 && scheme <= GQ_SIG_MLDSA87;
 }
 
-static gnutls_datum_t
-datum_of (const void *p, size_t n)
-{
-  gnutls_datum_t d;
-
-  d.data = (unsigned char *) (uintptr_t) p;
-  d.size = (unsigned) n;
-  return d;
-}
-
-#if GQ_GNUTLS_MLDSA
-/* Ask GnuTLS's backend for an ML-DSA-65 key, once; it fails if there is
-   none.  */
-static int
-gnutls_mldsa_usable (void)
-{
-  static int probed, ok;
-  gnutls_x509_privkey_t k;
-
-  if (!probed)
-    {
-      ok = 0;
-      if (gnutls_x509_privkey_init (&k) >= 0)
-        {
-          ok = gnutls_x509_privkey_generate (k, GNUTLS_PK_MLDSA65, 0, 0) >= 0;
-          gnutls_x509_privkey_deinit (k);
-        }
-      probed = 1;
-    }
-  return ok;
-}
-#else
-static int
-gnutls_mldsa_usable (void)
-{
-  return 0;
-}
-#endif
-
 int
 gq_sigscheme_available (unsigned scheme)
 {
   if (!allowed_any (scheme))
     return 0;
-  return is_mldsa (scheme) ? gqi_mldsa_usable () || gnutls_mldsa_usable () : 1;
+  return is_mldsa (scheme) ? gqi_mldsa_usable () || gqb_x509_mldsa_usable ()
+                           : 1;
 }
 
 int
 gq_pubkey_from_cert (gq_pubkey **out, const uint8_t *der, size_t len)
 {
-  gnutls_x509_crt_t crt;
-  gnutls_datum_t d;
   gq_pubkey *k;
   int r = GQ_ERR_CERT;
   unsigned ml_scheme;
@@ -219,7 +109,7 @@ gq_pubkey_from_cert (gq_pubkey **out, const uint8_t *der, size_t len)
 
   /* A key of ML-DSA in the certificate is read here, from its
      SubjectPublicKeyInfo.  Anything else (including a certificate that cannot
-     be walked) is for GnuTLS.  */
+     be walked) is for the X.509 library.  */
   r = gqi_mldsa_pk_from_cert (der, len, &ml_scheme, ml_pk, &ml_len);
   if (r == GQ_ERR_CERT && gqi_mldsa_usable ())
     return GQ_ERR_CERT;
@@ -240,34 +130,10 @@ gq_pubkey_from_cert (gq_pubkey **out, const uint8_t *der, size_t len)
       *out = k;
       return GQ_OK;
     }
-  r = GQ_ERR_CERT;
   k = calloc (1, sizeof *k);
   if (k == NULL)
     return GQ_ERR_NOMEM;
-  d = datum_of (der, len);
-  if (gnutls_x509_crt_init (&crt) < 0)
-    {
-      free (k);
-      return GQ_ERR_NOMEM;
-    }
-  if (gnutls_x509_crt_import (crt, &d, GNUTLS_X509_FMT_DER) >= 0
-      && gnutls_pubkey_init (&k->key) >= 0)
-    {
-      if (gnutls_pubkey_import_x509 (k->key, crt, 0) >= 0)
-        {
-          int pk = gnutls_pubkey_get_pk_algorithm (k->key, &k->bits);
-
-          if (pk >= 0)
-            {
-              k->pk = (unsigned) pk;
-              if (k->pk != GNUTLS_PK_RSA || k->bits >= MIN_RSA_BITS)
-                r = GQ_OK;
-            }
-        }
-      if (r != GQ_OK)
-        gnutls_pubkey_deinit (k->key);
-    }
-  gnutls_x509_crt_deinit (crt);
+  r = gqb_pubkey_from_cert (&k->key, der, len);
   if (r != GQ_OK)
     {
       free (k);
@@ -285,7 +151,7 @@ gq_pubkey_free (gq_pubkey *k)
   if (k->ml)
     free (k->ml);
   else
-    gnutls_pubkey_deinit (k->key);
+    gqb_pubkey_free (k->key);
   free (k);
 }
 
@@ -293,7 +159,6 @@ int
 gq_pubkey_verify (const gq_pubkey *k, unsigned scheme, const void *data,
                   size_t len, const uint8_t *sig, size_t sig_len)
 {
-  gnutls_datum_t d, s;
   int r;
 
   if (k == NULL || (data == NULL && len > 0) || sig == NULL
@@ -310,24 +175,13 @@ gq_pubkey_verify (const gq_pubkey *k, unsigned scheme, const void *data,
       return r == GQ_OK ? GQ_OK
         : r == GQ_ERR_UNSUPPORTED ? GQ_ERR_UNAVAILABLE : GQ_ERR_CRYPTO;
     }
-  if (!key_fits (k->pk, k->bits, scheme))
-    return GQ_ERR_CRYPTO;
-  d = datum_of (data, len);
-  s = datum_of (sig, sig_len);
-  r = gnutls_pubkey_verify_data2 (k->key, sign_algo (scheme), 0, &d, &s);
-  if (r >= 0)
-    return GQ_OK;
-  if (is_mldsa (scheme) && r == GNUTLS_E_UNSUPPORTED_SIGNATURE_ALGORITHM)
-    return GQ_ERR_UNAVAILABLE;
-  return GQ_ERR_CRYPTO;
+  return gqb_pubkey_verify (k->key, scheme, data, len, sig, sig_len);
 }
 
 int
 gq_privkey_from_pem (gq_privkey **out, const void *pem, size_t len)
 {
-  gnutls_datum_t d;
   gq_privkey *k;
-  int pk;
   struct gqi_mldsa_key *ml;
   int r;
 
@@ -338,7 +192,8 @@ gq_privkey_from_pem (gq_privkey **out, const void *pem, size_t len)
     return GQ_ERR_NOMEM;
 
   /* A key of ML-DSA is read here (RFC 9881: the seed, the expanded key or
-     both); another algorithm, or any other kind of text, is for GnuTLS.  */
+     both); another algorithm, or any other kind of text, is for the X.509
+     library.  */
   ml = malloc (sizeof *ml);
   if (ml == NULL)
     {
@@ -358,26 +213,11 @@ gq_privkey_from_pem (gq_privkey **out, const void *pem, size_t len)
       free (k);
       return r == GQ_ERR_NOMEM ? r : GQ_ERR_CERT;
     }
-  if (gnutls_privkey_init (&k->key) < 0)
+  r = gqb_privkey_from_pem (&k->key, pem, len);
+  if (r != GQ_OK)
     {
       free (k);
-      return GQ_ERR_NOMEM;
-    }
-  d = datum_of (pem, len);
-  if (gnutls_privkey_import_x509_raw (k->key, &d, GNUTLS_X509_FMT_PEM, NULL,
-                                      0) < 0
-      || (pk = gnutls_privkey_get_pk_algorithm (k->key, &k->bits)) < 0)
-    {
-      gnutls_privkey_deinit (k->key);
-      free (k);
-      return GQ_ERR_CERT;
-    }
-  k->pk = (unsigned) pk;
-  if (k->pk == GNUTLS_PK_RSA && k->bits < MIN_RSA_BITS)
-    {
-      gnutls_privkey_deinit (k->key);
-      free (k);
-      return GQ_ERR_CERT;
+      return r;
     }
   *out = k;
   return GQ_OK;
@@ -444,7 +284,7 @@ gq_privkey_free (gq_privkey *k)
       free (k->ml);
     }
   else
-    gnutls_privkey_deinit (k->key);
+    gqb_privkey_free (k->key);
   free (k);
 }
 
@@ -454,14 +294,13 @@ gq_privkey_supports (const gq_privkey *k, unsigned scheme)
   if (k != NULL && k->ml)
     return allowed_any (scheme) && scheme == k->ml->scheme;
   return k != NULL && allowed_any (scheme)
-    && key_fits (k->pk, k->bits, scheme);
+    && gqb_privkey_supports (k->key, scheme);
 }
 
 int
 gq_privkey_sign (const gq_privkey *k, unsigned scheme, const void *data,
                  size_t len, uint8_t *sig, size_t cap, size_t *sig_len)
 {
-  gnutls_datum_t d, s = { NULL, 0 };
   int r;
 
   if (k == NULL || (data == NULL && len > 0) || sig == NULL
@@ -478,22 +317,7 @@ gq_privkey_sign (const gq_privkey *k, unsigned scheme, const void *data,
       return r == GQ_OK || r == GQ_ERR_BUFSIZE ? r
         : r == GQ_ERR_UNSUPPORTED ? GQ_ERR_UNAVAILABLE : GQ_ERR_CRYPTO;
     }
-  if (!key_fits (k->pk, k->bits, scheme))
-    return GQ_ERR_CRYPTO;
-  d = datum_of (data, len);
-  r = gnutls_privkey_sign_data2 (k->key, sign_algo (scheme), 0, &d, &s);
-  if (r < 0)
-    return is_mldsa (scheme) ? GQ_ERR_UNAVAILABLE : GQ_ERR_CRYPTO;
-  if (s.size > cap)
-    r = GQ_ERR_BUFSIZE;
-  else
-    {
-      memcpy (sig, s.data, s.size);
-      *sig_len = s.size;
-      r = GQ_OK;
-    }
-  gnutls_free (s.data);
-  return r;
+  return gqb_privkey_sign (k->key, scheme, data, len, sig, cap, sig_len);
 }
 
 #else /* !HAVE_GNUTLS */

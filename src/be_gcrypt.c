@@ -23,6 +23,8 @@
 # include <config.h>
 #endif
 
+#include <limits.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -618,4 +620,194 @@ gqb_kem_decap (enum gqb_kem kid, const uint8_t *dk, const uint8_t *ct,
     return GQ_ERR_UNSUPPORTED;
   return gcry_kem_decap (k->algo, dk, k->dk, ct, k->ct, ss, GQB_MLKEM_SS,
                          NULL, 0) ? GQ_ERR_CRYPTO : GQ_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/* ML-DSA                                                             */
+/* ------------------------------------------------------------------ */
+
+/* How libgcrypt is driven (libgcrypt 1.12, cipher/pubkey-dilithium.c):
+
+   Algorithm names are "dilithium2", "dilithium3" and "dilithium5" for
+   ML-DSA-44, -65 and -87.
+
+   Key generation: (genkey (NAME (S <seed>))) gives
+   (key-data (public-key (NAME (p <pk>)))
+             (private-key (NAME (p <pk>) (s <sk>) (S <seed>)))), the
+   deterministic KeyGen_internal of FIPS 204; without the S item it draws a
+   seed of its own.
+
+   Signing: (data (raw) (flags no-prefix) (value <M'>) [(random-override
+   <rnd>)]) with (private-key (NAME (s <sk>))) is ML-DSA.Sign_internal, the
+   hedged one unless rnd is given.  Without the no-prefix flag libgcrypt
+   forms M' itself from a (label <ctx>), but an empty label is refused (a
+   zero-length atom reads back as absent, and an absent one is an error), and
+   the empty context is the one TLS uses.  So the caller forms M' for every
+   context, and it is always signed with no-prefix: one path, and the same
+   bytes as libgcrypt makes with a label (the tests check the signatures
+   against NIST's).
+
+   Verifying: (sig-val (NAME (s <sig>))) and (public-key (NAME (p <pk>)))
+   with the same data.  */
+
+static const char *
+mldsa_name (enum gqb_mldsa k)
+{
+  return k == GQB_MLDSA44 ? "dilithium2" : k == GQB_MLDSA65 ? "dilithium3"
+         : k == GQB_MLDSA87 ? "dilithium5" : NULL;
+}
+
+static size_t
+mldsa_sig_len (enum gqb_mldsa k)
+{
+  return k == GQB_MLDSA44 ? GQB_MLDSA44_SIG : k == GQB_MLDSA65
+         ? GQB_MLDSA65_SIG : GQB_MLDSA87_SIG;
+}
+
+int
+gqb_mldsa_usable (void)
+{
+  return gcry_pk_test_algo (GCRY_PK_MLDSA) == 0;
+}
+
+/* The bytes of the item TOKEN ("p", "s" or "S", all of one size) of the
+   list NAME-list of KEY, copied to OUT.  */
+static int
+item_bytes (gcry_sexp_t list, const char *token, uint8_t *out, size_t want)
+{
+  gcry_mpi_t m = NULL;
+  const void *d;
+  unsigned int nbits = 0;
+  int r = GQ_ERR_CRYPTO;
+
+  if (gcry_sexp_extract_param (list, NULL, token, &m, NULL) != 0 || m == NULL)
+    return GQ_ERR_CRYPTO;
+  d = gcry_mpi_get_opaque (m, &nbits);
+  if (d != NULL && (nbits + 7) / 8 == want)
+    {
+      memcpy (out, d, want);
+      r = GQ_OK;
+    }
+  gcry_mpi_release (m);
+  return r;
+}
+
+int
+gqb_mldsa_keygen (enum gqb_mldsa k, const uint8_t seed[GQB_MLDSA_SEED],
+                  uint8_t *pk, uint8_t *sk)
+{
+  const char *name = mldsa_name (k);
+  gcry_sexp_t param = NULL, key = NULL, priv = NULL, body = NULL;
+  size_t pklen, sklen;
+  int r;
+
+  if (name == NULL)
+    return GQ_ERR_UNSUPPORTED;
+  pklen = k == GQB_MLDSA44 ? GQB_MLDSA44_PK : k == GQB_MLDSA65
+          ? GQB_MLDSA65_PK : GQB_MLDSA87_PK;
+  sklen = k == GQB_MLDSA44 ? GQB_MLDSA44_SK : k == GQB_MLDSA65
+          ? GQB_MLDSA65_SK : GQB_MLDSA87_SK;
+  if (gcry_sexp_build (&param, NULL, "(genkey(%s(S%b)))", name,
+                       (int) GQB_MLDSA_SEED, seed) != 0)
+    return GQ_ERR_NOMEM;
+  r = gcry_pk_genkey (&key, param) == 0 ? GQ_OK : GQ_ERR_CRYPTO;
+  if (r == GQ_OK)
+    {
+      priv = gcry_sexp_find_token (key, "private-key", 0);
+      body = priv ? gcry_sexp_nth (priv, 1) : NULL;
+      if (body == NULL)
+        r = GQ_ERR_CRYPTO;
+    }
+  if (r == GQ_OK)
+    r = item_bytes (body, "/p", pk, pklen);
+  if (r == GQ_OK)
+    r = item_bytes (body, "/s", sk, sklen);
+  gcry_sexp_release (body);
+  gcry_sexp_release (priv);
+  gcry_sexp_release (key);
+  gcry_sexp_release (param);
+  return r;
+}
+
+int
+gqb_mldsa_sign (enum gqb_mldsa k, const uint8_t *sk, const uint8_t *msg,
+                size_t len, const uint8_t *rnd, uint8_t *sig)
+{
+  const char *name = mldsa_name (k);
+  gcry_sexp_t skey = NULL, data = NULL, res = NULL, body = NULL;
+  size_t sklen, want;
+  int r;
+
+  if (name == NULL)
+    return GQ_ERR_UNSUPPORTED;
+  if (len > (size_t) INT_MAX)
+    return GQ_ERR_INVAL;
+  want = mldsa_sig_len (k);
+  sklen = k == GQB_MLDSA44 ? GQB_MLDSA44_SK : k == GQB_MLDSA65
+          ? GQB_MLDSA65_SK : GQB_MLDSA87_SK;
+  if (gcry_sexp_build (&skey, NULL, "(private-key(%s(s%b)))", name,
+                       (int) sklen, sk) != 0)
+    return GQ_ERR_NOMEM;
+  if ((rnd != NULL
+       ? gcry_sexp_build (&data, NULL,
+                          "(data(raw)(flags no-prefix)(value%b)"
+                          "(random-override%b))", (int) len,
+                          msg ? (const void *) msg : (const void *) "", 32, rnd)
+       : gcry_sexp_build (&data, NULL,
+                          "(data(raw)(flags no-prefix)(value%b))", (int) len,
+                          msg ? (const void *) msg : (const void *) "")) != 0)
+    {
+      gcry_sexp_release (skey);
+      return GQ_ERR_NOMEM;
+    }
+  r = gcry_pk_sign (&res, data, skey) == 0 ? GQ_OK : GQ_ERR_CRYPTO;
+  if (r == GQ_OK)
+    {
+      body = gcry_sexp_nth (res, 1);
+      r = body ? item_bytes (body, "/s", sig, want) : GQ_ERR_CRYPTO;
+    }
+  gcry_sexp_release (body);
+  gcry_sexp_release (res);
+  gcry_sexp_release (data);
+  gcry_sexp_release (skey);
+  return r;
+}
+
+int
+gqb_mldsa_verify (enum gqb_mldsa k, const uint8_t *pk, const uint8_t *msg,
+                  size_t len, const uint8_t *sig)
+{
+  const char *name = mldsa_name (k);
+  gcry_sexp_t pkey = NULL, data = NULL, sv = NULL;
+  size_t pklen;
+  int r;
+
+  if (name == NULL)
+    return GQ_ERR_UNSUPPORTED;
+  if (len > (size_t) INT_MAX)
+    return GQ_ERR_INVAL;
+  pklen = k == GQB_MLDSA44 ? GQB_MLDSA44_PK : k == GQB_MLDSA65
+          ? GQB_MLDSA65_PK : GQB_MLDSA87_PK;
+  if (gcry_sexp_build (&pkey, NULL, "(public-key(%s(p%b)))", name,
+                       (int) pklen, pk) != 0)
+    return GQ_ERR_NOMEM;
+  if (gcry_sexp_build (&data, NULL, "(data(raw)(flags no-prefix)(value%b))",
+                       (int) len, msg ? (const void *) msg : (const void *) "")
+      != 0)
+    {
+      gcry_sexp_release (pkey);
+      return GQ_ERR_NOMEM;
+    }
+  if (gcry_sexp_build (&sv, NULL, "(sig-val(%s(s%b)))", name,
+                       (int) mldsa_sig_len (k), sig) != 0)
+    {
+      gcry_sexp_release (data);
+      gcry_sexp_release (pkey);
+      return GQ_ERR_NOMEM;
+    }
+  r = gcry_pk_verify (sv, data, pkey) == 0 ? GQ_OK : GQ_ERR_CRYPTO;
+  gcry_sexp_release (sv);
+  gcry_sexp_release (data);
+  gcry_sexp_release (pkey);
+  return r;
 }
