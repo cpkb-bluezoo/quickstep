@@ -236,6 +236,51 @@ test_integrity_limit (enum gq_aead aead)
   CHECK_EQ (open_one (out, n, back, &type, &len, &seq), GQ_ERR_PROTOCOL);
 }
 
+/* record_size_limit (RFC 8449): a record whose inner plaintext is over the
+   limit we gave is refused, but only once it has been authenticated: one
+   that was forged is dropped like any other, so that no datagram anyone can
+   send ends the association.  The refusal is GQ_ERR_PROTOCOL, as the
+   integrity limit's is, and is told apart by the count of failures.  */
+static void
+test_recv_max (enum gq_aead aead)
+{
+  uint8_t out[2048], back[2048], pt[400];
+  size_t n, len;
+  unsigned type;
+  uint64_t seq, used;
+
+  memset (pt, 0x5a, sizeof pt);
+  keys (aead, 3);
+  rx.max_inner = 100;
+  /* Content and the type octet: 99 + 1 is the limit.  */
+  CHECK_EQ (gq_dtls_protect (&tx, GQ_DTLS_CT_APPLICATION_DATA, pt, 99, out,
+                             sizeof out, &n, &used), GQ_OK);
+  CHECK_EQ (open_one (out, n, back, &type, &len, &seq), GQ_OK);
+  CHECK_EQ (len, 99);
+  /* One more is over it, and the key is not the worse for it.  */
+  CHECK_EQ (gq_dtls_protect (&tx, GQ_DTLS_CT_APPLICATION_DATA, pt, 100, out,
+                             sizeof out, &n, &used), GQ_OK);
+  CHECK_EQ (open_one (out, n, back, &type, &len, &seq), GQ_ERR_PROTOCOL);
+  CHECK_EQ (rx.bad, 0);
+  /* Forged and over the limit: failed authentication, nothing more.  */
+  CHECK_EQ (gq_dtls_protect (&tx, GQ_DTLS_CT_APPLICATION_DATA, pt, 300, out,
+                             sizeof out, &n, &used), GQ_OK);
+  out[n - 1] ^= 1;
+  CHECK_EQ (open_one (out, n, back, &type, &len, &seq), GQ_ERR_CRYPTO);
+  CHECK_EQ (rx.bad, 1);
+  /* A record within the limit still opens afterwards.  */
+  CHECK_EQ (gq_dtls_protect (&tx, GQ_DTLS_CT_APPLICATION_DATA, pt, 50, out,
+                             sizeof out, &n, &used), GQ_OK);
+  CHECK_EQ (open_one (out, n, back, &type, &len, &seq), GQ_OK);
+  CHECK_EQ (len, 50);
+  /* No limit set: any size the record layer allows.  */
+  rx.max_inner = 0;
+  CHECK_EQ (gq_dtls_protect (&tx, GQ_DTLS_CT_APPLICATION_DATA, pt, 300, out,
+                             sizeof out, &n, &used), GQ_OK);
+  CHECK_EQ (open_one (out, n, back, &type, &len, &seq), GQ_OK);
+  CHECK_EQ (len, 300);
+}
+
 static void
 test_roundtrip (enum gq_aead aead)
 {
@@ -483,6 +528,8 @@ main (void)
   test_handmade (GQ_AEAD_CHACHA20_POLY1305);
   test_integrity_limit (GQ_AEAD_AES_128_GCM);
   test_integrity_limit (GQ_AEAD_CHACHA20_POLY1305);
+  test_recv_max (GQ_AEAD_AES_128_GCM);
+  test_recv_max (GQ_AEAD_CHACHA20_POLY1305);
   test_short ();
   test_no_setup_per_record ();
   TST_DONE ();

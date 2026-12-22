@@ -312,6 +312,11 @@ gq_dtls_deprotect (gq_dtls_epoch *e, const gq_drec *rec, uint8_t *out,
   if (!replay_ok (e, seq))
     return GQ_ERR_RANGE;
   replay_update (e, seq);
+  /* A record over the limit we gave (RFC 8449) is fatal, as the RFC says,
+     but only a record that is genuine is allowed to end anything, so it is
+     told after authentication and not by the length alone.  */
+  if (e->max_inner != 0 && n - GQ_AEAD_TAG_LEN > e->max_inner)
+    return GQ_ERR_PROTOCOL;
 
   /* DTLSInnerPlaintext: content, type, zero padding.  */
   plen = n - GQ_AEAD_TAG_LEN;

@@ -204,6 +204,17 @@ flush_dgram (gq_dtls *c)
   return r;
 }
 
+/* The largest record, as DTLSInnerPlaintext, the peer will take (its
+   record_size_limit, RFC 8449), or 0 if it asked for none.  It binds the
+   protected records we write, not the ones in the clear.  */
+static size_t
+peer_limit (const gq_dtls *c)
+{
+  uint16_t send = 0;
+
+  return gq_tls_record_limits (c->tls, &send, NULL) ? send : 0;
+}
+
 /* Append one record to the datagram being built, sending it first if the
    record does not fit.  */
 static int
@@ -214,6 +225,9 @@ put_record (gq_dtls *c, uint64_t epoch, unsigned type, const uint8_t *payload,
   uint64_t seq = 0;
 
   if (need > c->mtu)
+    return GQ_ERR_BUFSIZE;
+  /* The content type octet is part of what the limit counts.  */
+  if (epoch && peer_limit (c) != 0 && plen + 1 > peer_limit (c))
     return GQ_ERR_BUFSIZE;
   if (c->dl + need > c->mtu)
     TRY (flush_dgram (c));
@@ -390,6 +404,12 @@ fl_add (gq_dtls *c, uint64_t epoch, const uint8_t *msg, size_t len)
 
   /* Fragment plan: as many bytes per record as a datagram holds.  */
   maxfrag = c->mtu - (epoch ? CIPHER_HS_OVERHEAD : PLAIN_HS_OVERHEAD);
+  /* A protected record may not be over the peer's record_size_limit, and its
+     handshake header and type octet count against it.  The limit is at
+     least 64 (the engine refuses less), so this cannot reach zero.  */
+  if (epoch && peer_limit (c) != 0
+      && peer_limit (c) - 1 - GQ_DTLS_HS_HEADER < maxfrag)
+    maxfrag = peer_limit (c) - 1 - GQ_DTLS_HS_HEADER;
   do
     {
       size_t n = body - off < maxfrag ? body - off : maxfrag;
@@ -509,6 +529,7 @@ send_ack (gq_dtls *c)
 {
   gq_dtls_recno sorted[ACK_RING];
   unsigned i, j;
+  size_t n_ack = c->n_ack;
   gq_wbuf w;
 
   c->ack_deadline = 0;
@@ -525,8 +546,22 @@ send_ack (gq_dtls *c)
         sorted[j] = sorted[j - 1];
         sorted[j - 1] = t;
       }
+  /* A small record_size_limit of the peer's holds only a few record
+     numbers (two octets of length, and 16 for each); the newest are the
+     ones that matter, and what is left out is acknowledged by the next
+     flight or sent again and acknowledged then.  */
+  if (top_epoch (c) != 0 && peer_limit (c) != 0)
+    {
+      size_t room = (peer_limit (c) - 1 - 2) / 16;
+
+      if (room < c->n_ack)
+        {
+          memmove (sorted, sorted + (c->n_ack - room), room * sizeof sorted[0]);
+          n_ack = room;
+        }
+    }
   gq_wbuf_init (&w, c->tmp, c->mtu);
-  gq_dtls_put_acks (&w, sorted, c->n_ack);
+  gq_dtls_put_acks (&w, sorted, n_ack);
   TRY (gq_wbuf_status (&w));
   TRY (put_record (c, top_epoch (c), GQ_DTLS_CT_ACK, w.p, w.len, NULL));
   return flush_dgram (c);
@@ -986,11 +1021,27 @@ on_record (void *u, const gq_drec *rec)
           c->rx = nb;
           c->rx_cap = rec->body.len;
         }
+      /* Our own record_size_limit, known once the extension has been
+         handled, binds every protected record from then on.  */
+      {
+        uint16_t rl = 0;
+
+        gq_tls_record_limits (c->tls, NULL, &rl);
+        e->max_inner = rl;
+      }
       r = gq_dtls_deprotect (e, rec, c->rx, c->rx_cap, &type, &len, &seq);
       if (r == GQ_ERR_PROTOCOL)
         {
-          /* Too many forgeries under this key (RFC 9147 section 4.5.3).  */
-          fail (c, GQ_ERR_RANGE, -1);
+          if (e->bad >= GQ_DTLS_INTEGRITY_LIMIT)
+            {
+              /* Too many forgeries under this key (RFC 9147 section
+                 4.5.3).  */
+              fail (c, GQ_ERR_RANGE, -1);
+              return 1;
+            }
+          /* A genuine record over the limit we gave (RFC 8449).  */
+          send_alert (c, 2, GQ_ALERT_RECORD_OVERFLOW);
+          fail (c, GQ_ERR_PROTOCOL, GQ_ALERT_RECORD_OVERFLOW);
           return 1;
         }
       if (r != GQ_OK)
@@ -1107,7 +1158,13 @@ gq_dtls_receive (gq_dtls *c, const uint8_t *dgram, size_t len, uint64_t now)
 size_t
 gq_dtls_max_payload (const gq_dtls *c)
 {
-  return c->mtu - GQ_DTLS_CIPHER_OVERHEAD;
+  size_t n = c->mtu - GQ_DTLS_CIPHER_OVERHEAD;
+  size_t lim = peer_limit (c);
+
+  /* The peer's record_size_limit counts the type octet.  */
+  if (lim != 0 && lim - 1 < n)
+    n = lim - 1;
+  return n;
 }
 
 int

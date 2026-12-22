@@ -310,13 +310,12 @@ gq_tls_client_new (gq_tls **out, const gq_tls_config *cfg,
     return GQ_ERR_INVAL;
   if (cfg->n_alpn && cfg->alpn == NULL)
     return GQ_ERR_INVAL;
-  /* record_size_limit: 64 to 65535 (RFC 8449 section 4), for TLS 1.3 over a
-     byte stream only: QUIC has no records, DTLS is not done here, and a TLS
-     1.2 server that took the extension would have it taken for granted.  */
+  /* record_size_limit: 64 to 65535 (RFC 8449 section 4), for TLS 1.3 and
+     DTLS 1.3: QUIC has no records, and a TLS 1.2 server that took the
+     extension would have it taken for granted.  */
   if (cfg->record_size_limit != 0
       && (cfg->record_size_limit < 64 || cfg->record_size_limit > 65535
-          || cfg->quic || cfg->transport_params || cfg->dtls
-          || cfg->also_tls12))
+          || cfg->quic || cfg->transport_params || cfg->also_tls12))
     return GQ_ERR_INVAL;
   TRY (gq_crypto_init ());
 

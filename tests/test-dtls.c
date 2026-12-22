@@ -92,6 +92,10 @@ struct net
   int reorder;			/* Odd datagrams arrive after the next.  */
   int corrupt;			/* Flip a byte in every Nth datagram.  */
   int delivered;
+  /* Protected records each side wrote: the largest body (ciphertext and tag)
+     and how many.  */
+  size_t max_body[2];
+  unsigned n_body[2];
   /* Server front door (dtlscookie.h), when used.  */
   gq_dtls_cookies *ck;
   gq_tls_server_config sc;
@@ -102,6 +106,20 @@ struct net
 };
 
 static int
+tap_record (void *u, const gq_drec *rec)
+{
+  struct side *s = u;
+
+  if (rec->kind == GQ_DREC_CIPHERTEXT)
+    {
+      s->net->n_body[s->idx]++;
+      if (rec->body.len > s->net->max_body[s->idx])
+        s->net->max_body[s->idx] = rec->body.len;
+    }
+  return 0;
+}
+
+static int
 ev_send (void *u, const uint8_t *d, size_t n)
 {
   struct side *s = u;
@@ -110,6 +128,7 @@ ev_send (void *u, const uint8_t *d, size_t n)
   struct pkt *p;
 
   s->sent++;
+  gq_dtls_records (d, n, tap_record, s);
   if (net->lose && net->lose (net, s->idx, index, net->lose_user))
     return 0;
   for (i = 0; i < (net->dup_all ? 2 : 1); i++)
@@ -206,6 +225,7 @@ struct opts
   const gq_tls_dtls_prime *prime;
   int no_server;		/* Do not create the server.  */
   int cookie;			/* Put gq_dtls_listen in front of it.  */
+  unsigned client_rsl, server_rsl;	/* record_size_limit of each.  */
 };
 
 static struct net *
@@ -241,6 +261,7 @@ net_new (const struct opts *o)
   cc.groups = o->cgroups;
   cc.n_groups = o->n_cgroups;
   cc.resume = o->resume;
+  cc.record_size_limit = o->client_rsl;
   if (o->client_id)
     {
       cc.client_chain = o->client_id->chain;
@@ -266,6 +287,7 @@ net_new (const struct opts *o)
       sc.ticket_keys = o->keys;
       sc.client_auth = o->auth;
       sc.client_trust = fx_trust;
+      sc.record_size_limit = o->server_rsl;
       ev.user = &n->s[1];
       if (o->cookie)
         {
@@ -1878,6 +1900,153 @@ test_cookie_age (void)
   net_free (n);
 }
 
+/* record_size_limit (RFC 8449) for DTLS 1.3.  Every protected record each
+   side writes keeps to what the other asked: the handshake fragments leave
+   room for their 12 octet headers, an application datagram over the limit
+   is refused and not split, and an ACK carries only as many record numbers
+   as fit.  */
+static void
+test_record_size_limit (void)
+{
+  const size_t plain_max = 1200 - GQ_DTLS_CIPHER_OVERHEAD;
+  uint8_t big[1300];
+  struct opts o;
+  struct net *n;
+  gq_ticket_keys *keys;
+  gq_tls_config bad;
+  gq_tls_server_config sbad;
+  gq_dtls_events ev;
+  struct side dummy;
+  gq_dtls *d;
+
+  memset (big, 'x', sizeof big);
+
+  /* Neither asks: nothing is limited and nothing is reported.  */
+  memset (&o, 0, sizeof o);
+  n = net_new (&o);
+  CHECK (handshake (n, 20000));
+  expect_ok (n);
+  CHECK_EQ (n->s[0].info.record_send_limit + n->s[0].info.record_recv_limit, 0);
+  CHECK_EQ (n->s[1].info.record_send_limit + n->s[1].info.record_recv_limit, 0);
+  CHECK_EQ (gq_dtls_max_payload (n->s[0].d), plain_max);
+  CHECK_EQ (gq_dtls_max_payload (n->s[1].d), plain_max);
+  net_free (n);
+
+  /* The client takes 200, the server 100.  */
+  memset (&o, 0, sizeof o);
+  o.client_rsl = 200;
+  o.server_rsl = 100;
+  n = net_new (&o);
+  CHECK (handshake (n, 20000));
+  expect_ok (n);
+  CHECK_EQ (n->s[0].info.record_send_limit, 100);
+  CHECK_EQ (n->s[0].info.record_recv_limit, 200);
+  CHECK_EQ (n->s[1].info.record_send_limit, 200);
+  CHECK_EQ (n->s[1].info.record_recv_limit, 100);
+  /* The server's flight is far over 200 octets, so it was cut up.  */
+  CHECK (n->n_body[1] >= 4);
+  CHECK (n->max_body[0] > 0 && n->max_body[0] <= 100 + GQ_AEAD_TAG_LEN);
+  CHECK (n->max_body[1] > 0 && n->max_body[1] <= 200 + GQ_AEAD_TAG_LEN);
+  /* A datagram holds the limit less the type octet.  */
+  CHECK_EQ (gq_dtls_max_payload (n->s[0].d), 99);
+  CHECK_EQ (gq_dtls_max_payload (n->s[1].d), 199);
+  CHECK_EQ (gq_dtls_send (n->s[0].d, big, 100), GQ_ERR_BUFSIZE);
+  CHECK_EQ (gq_dtls_send (n->s[1].d, big, 200), GQ_ERR_BUFSIZE);
+  CHECK_EQ (gq_dtls_send (n->s[0].d, big, 99), GQ_OK);
+  CHECK_EQ (gq_dtls_send (n->s[1].d, big, 199), GQ_OK);
+  run (n, 5000);
+  CHECK_EQ (n->s[0].n_app, 1);
+  CHECK_EQ (n->s[1].n_app, 1);
+  CHECK (n->max_body[0] <= 100 + GQ_AEAD_TAG_LEN);
+  CHECK (n->max_body[1] <= 200 + GQ_AEAD_TAG_LEN);
+  exchange (n, 5, 0);
+  CHECK_EQ (n->s[0].closed + n->s[1].closed, 0);
+  net_free (n);
+
+  /* Only the client asks, for the least there is: the server answers with
+     the most, and its tickets, which are over 64 octets, are cut up.  */
+  CHECK_EQ (gq_ticket_keys_new (&keys), GQ_OK);
+  memset (&o, 0, sizeof o);
+  o.client_rsl = 64;
+  o.keys = keys;
+  n = net_new (&o);
+  CHECK (handshake (n, 20000));
+  run (n, 20000);
+  expect_ok (n);
+  CHECK_EQ (n->s[0].info.record_send_limit, 16385);
+  CHECK_EQ (n->s[0].info.record_recv_limit, 64);
+  CHECK_EQ (n->s[1].info.record_send_limit, 64);
+  CHECK_EQ (n->s[1].info.record_recv_limit, 16385);
+  CHECK (n->max_body[1] > 0 && n->max_body[1] <= 64 + GQ_AEAD_TAG_LEN);
+  CHECK (n->s[0].tickets >= 1 && n->s[0].have_sess);
+  CHECK_EQ (gq_dtls_max_payload (n->s[1].d), 63);
+  CHECK_EQ (gq_dtls_max_payload (n->s[0].d), plain_max);
+  CHECK_EQ (gq_dtls_send (n->s[1].d, big, 64), GQ_ERR_BUFSIZE);
+  net_free (n);
+  gq_ticket_keys_free (keys);
+
+  /* The server limits the client to the least: a small datagram size makes
+     the server's flight many records, which the client acknowledges, and
+     what it writes, an ACK with its record numbers included, still fits.  */
+  memset (&o, 0, sizeof o);
+  o.client_rsl = 16385;
+  o.server_rsl = 64;
+  o.params.mtu = 256;
+  n = net_new (&o);
+  CHECK (handshake (n, 20000));
+  run (n, 20000);
+  expect_ok (n);
+  CHECK_EQ (n->s[0].info.record_send_limit, 64);
+  CHECK_EQ (n->s[1].info.record_recv_limit, 64);
+  CHECK (n->n_body[1] >= 5);
+  CHECK (n->max_body[0] > 0 && n->max_body[0] <= 64 + GQ_AEAD_TAG_LEN);
+  exchange (n, 3, 0);
+  net_free (n);
+
+  /* Behind the stateless cookie the server sees only the second ClientHello,
+     which must carry the extension again: the limits are the same.  */
+  memset (&o, 0, sizeof o);
+  o.cookie = 1;
+  o.client_rsl = 200;
+  o.server_rsl = 100;
+  n = net_new (&o);
+  CHECK_EQ (gq_dtls_start (n->s[0].d, n->now), GQ_OK);
+  run (n, 20000);
+  CHECK_EQ (n->replies, 1);
+  CHECK_EQ (n->accepts, 1);
+  expect_ok (n);
+  CHECK_EQ (n->s[0].info.record_send_limit, 100);
+  CHECK_EQ (n->s[1].info.record_send_limit, 200);
+  CHECK (n->max_body[0] <= 100 + GQ_AEAD_TAG_LEN);
+  CHECK (n->max_body[1] <= 200 + GQ_AEAD_TAG_LEN);
+  net_free (n);
+
+  /* Under 64 is no limit: refused, as are QUIC and a limit with neither
+     side able to hold one.  */
+  memset (&dummy, 0, sizeof dummy);
+  memset (&ev, 0, sizeof ev);
+  ev.user = &dummy;
+  ev.send = ev_send;
+  ev.data = ev_data;
+  memset (&bad, 0, sizeof bad);
+  bad.server_name = "example.test";
+  bad.trust = fx_trust;
+  bad.record_size_limit = 63;
+  CHECK_EQ (gq_dtls_client_new (&d, &bad, &ev, NULL), GQ_ERR_INVAL);
+  bad.record_size_limit = 64;
+  CHECK_EQ (gq_dtls_client_new (&d, &bad, &ev, NULL), GQ_OK);
+  gq_dtls_free (d);
+  memset (&sbad, 0, sizeof sbad);
+  sbad.credentials.chain = fx_ec.chain;
+  sbad.credentials.n_chain = 1;
+  sbad.credentials.key = fx_ec.key;
+  sbad.record_size_limit = 63;
+  CHECK_EQ (gq_dtls_server_new (&d, &sbad, &ev, NULL, NULL), GQ_ERR_INVAL);
+  sbad.record_size_limit = 64;
+  CHECK_EQ (gq_dtls_server_new (&d, &sbad, &ev, NULL, NULL), GQ_OK);
+  gq_dtls_free (d);
+}
+
 int
 main (void)
 {
@@ -1908,6 +2077,7 @@ main (void)
   test_spoofed_cleartext_ack_of_clienthello ();
   test_alerts_by_type ();
   test_empty_send ();
+  test_record_size_limit ();
   TST_DONE ();
 }
 

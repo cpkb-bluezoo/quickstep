@@ -59,7 +59,7 @@ gq_tls_server_new (gq_tls **out, const gq_tls_server_config *cfg,
     return GQ_ERR_INVAL;
   if (cfg->record_size_limit != 0
       && (cfg->record_size_limit < 64 || cfg->record_size_limit > 65535
-          || quic || cfg->dtls))
+          || quic))
     return GQ_ERR_INVAL;
   /* Never ask for client certificates without a way to check them.  */
   if (cfg->client_auth != GQ_CLIENT_AUTH_NONE && cfg->client_trust == NULL
@@ -754,8 +754,7 @@ on_client_hello (gq_tls *t, gq_slice msg, gq_slice body)
      clamped to what a record can hold, which it is told to expect of us.  */
   t->rsl_peer = 0;
   t->info.record_send_limit = t->info.record_recv_limit = 0;
-  if (!t->quic && !t->dtls && gq_ext_find (ch.extensions,
-                                           GQ_EXT_RECORD_SIZE_LIMIT, &v))
+  if (!t->quic && gq_ext_find (ch.extensions, GQ_EXT_RECORD_SIZE_LIMIT, &v))
     {
       uint16_t lim;
 

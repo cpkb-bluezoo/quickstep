@@ -127,6 +127,11 @@ typedef struct gq_dtls_epoch
   uint64_t recv_bits;		/* Bit i: recv_max - i was received.  */
   int recv_any;
   uint64_t bad;			/* Records that failed authentication.  */
+  /* The largest DTLSInnerPlaintext (content, type octet and padding) we
+     accept, the record_size_limit we gave (RFC 8449); 0 for none.  Checked
+     after authentication, never before: an unauthenticated record cannot
+     end the association (RFC 9147 section 4.5.2).  */
+  size_t max_inner;
 } gq_dtls_epoch;
 
 /* Derive the keys of EPOCH from SECRET (hash-length for AEAD).  */
@@ -158,9 +163,10 @@ int gq_dtls_protect (gq_dtls_epoch *e, unsigned type, const uint8_t *payload,
    and the anti-replay window is updated.  GQ_ERR_ENCODING: too short or
    all padding; GQ_ERR_CRYPTO: authentication failed (counted in e->bad);
    GQ_ERR_RANGE: replayed or too old.  These are not fatal in DTLS: the
-   caller drops the record.  GQ_ERR_PROTOCOL: e->bad has reached
-   GQ_DTLS_INTEGRITY_LIMIT, the key is finished and the caller ends the
-   association.  */
+   caller drops the record.  GQ_ERR_PROTOCOL ends the association, for one
+   of two reasons: e->bad has reached GQ_DTLS_INTEGRITY_LIMIT and the key is
+   finished, or (e->bad below it) a record that authenticated is longer than
+   e->max_inner allows, which is record_overflow.  */
 int gq_dtls_deprotect (gq_dtls_epoch *e, const gq_drec *rec, uint8_t *out,
                        size_t cap, unsigned *type, size_t *len, uint64_t *seq);
 

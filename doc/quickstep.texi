@@ -728,8 +728,9 @@ standalone 1.2 client refuses a ServerHello that carries the extension.
 A peer on a small device, or behind a path that is slow to reassemble large
 records, can ask the other not to send records bigger than a number it
 names: the @code{record_size_limit} extension of RFC 8449.  It is done for
-TLS 1.3 over a byte stream (the @code{gq_tlsconn} layer); DTLS 1.3 and TLS
-1.2 are not done, and QUIC has no records to limit.
+TLS 1.3 over a byte stream (the @code{gq_tlsconn} layer) and for DTLS 1.3
+(@code{gq_dtls}); TLS 1.2 and DTLS 1.2 are not done, and QUIC has no records
+to limit.
 
 Setting @code{record_size_limit} in @code{gq_tls_config} makes a client
 offer it, from 64 to 65535; a larger value than a record can hold is
@@ -755,7 +756,22 @@ answered by a server that does not implement the extension for 1.2.
 What was agreed is in @code{gq_tls_info} (@code{record_send_limit}, the
 peer's, and @code{record_recv_limit}, ours; both 0 if nothing was agreed),
 and @code{gq_tls_record_limits} gives it while the handshake is still
-going.  The wire format has been checked only by the library's own tests
+going.
+
+In DTLS 1.3 each datagram is one record, so the limit also decides what
+@code{gq_dtls_send} accepts: @code{gq_dtls_max_payload} is the smaller of
+the datagram size and the peer's limit less the type octet, and a longer
+datagram is refused with @code{GQ_ERR_BUFSIZE} and not split.  Handshake
+messages are cut into fragments that leave room for their 12 octet header,
+and an ACK carries only as many record numbers as fit (the newest; the
+rest are acknowledged by what follows or sent and acknowledged again).  A
+record over the limit we gave is not refused until it has authenticated,
+which RFC 9147 section 4.5.2 asks of anything that ends an association: a
+forged one is dropped like any other bad record, and a genuine one gets
+@code{record_overflow}.  The records of the hellos, which are in the clear,
+are not limited.
+
+The wire format has been checked only by the library's own tests
 and by reading RFC 8449 and Hopf's implementation of it; it has not been run
 against another stack.
 
@@ -2314,8 +2330,7 @@ plaintext IDs are not rotated for unlinkability.  Today a
 
 @item
 Gaps found by comparing with Gumdrop and Hopf: certificate compression
-(RFC 8879); @code{record_size_limit} (RFC 8449) for DTLS 1.3, which the
-engine does not yet offer or answer there; Encrypted Client Hello
+(RFC 8879); Encrypted Client Hello
 (RFC 9849) including rotation and DTLS; the server's preferred_address;
 asynchronous crypto offload; and a DANE/TLSA verifier.  The library also
 never sends STREAMS_BLOCKED, which RFC 9000 section 4.6 says an endpoint

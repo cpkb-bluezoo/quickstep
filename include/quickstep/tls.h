@@ -315,13 +315,13 @@ typedef struct gq_tls_config
      engine if the server picks it; a bare engine would fail.  Refused with
      quic.  */
   int also_tls12;
-  /* record_size_limit (RFC 8449), TLS 1.3 over a byte stream: the largest
+  /* record_size_limit (RFC 8449), TLS 1.3 and DTLS 1.3: the largest
      protected record, as TLSInnerPlaintext (content, content type octet and
      padding), we are willing to receive, to be offered to the server.  The
      server answers with its own; each side then keeps the records it writes
      to the other's.  0 offers nothing (the default); otherwise 64 to 65535,
      where anything above 16385 is offered as 16385.  For a client that
-     offers it the server's reply is optional.  Refused with quic, dtls and
+     offers it the server's reply is optional.  Refused with quic and
      also_tls12.  */
   unsigned record_size_limit;
   /* DTLS (RFC 9147 for the 1.3 engine, RFC 6347 for the 1.2 engine of
@@ -399,7 +399,7 @@ typedef struct gq_tls_server_config
      the extension with, as for gq_tls_config.record_size_limit; 0 answers
      with the largest, 16385.  A client that sends it is always obeyed,
      whether this is set or not.  We never offer it unasked.  Refused with
-     quic and dtls.  */
+     quic.  */
   unsigned record_size_limit;
   /* Resumption.  With a key ring the server issues stateless tickets
      after each handshake (TICKETS per handshake, default 2) valid for
