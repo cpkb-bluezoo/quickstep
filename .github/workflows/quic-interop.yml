@@ -34,6 +34,7 @@ on:
         options:
           - cubic
           - newreno
+          - bbr
 
 permissions:
   contents: read

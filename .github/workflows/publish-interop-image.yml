@@ -11,8 +11,8 @@ name: Publish interop image
 # if latest is the tag you give it.
 #
 # The congestion controller is chosen when the image is built, so a NewReno
-# image carries a "-newreno" suffix on its tag (edge-newreno) and a release is
-# always built with the library's default, CUBIC.
+# or BBR image carries a "-newreno" or "-bbr" suffix on its tag (edge-newreno)
+# and a release is always built with the library's default, CUBIC.
 #
 # The package must be public for the runner to pull it: after the first
 # push, check its visibility under the repository's Packages.
@@ -31,12 +31,13 @@ on:
         default: ''
         type: string
       congestion_control:
-        description: 'quickstep congestion controller (cubic is the library default; newreno adds a -newreno suffix to the tag)'
+        description: 'quickstep congestion controller (cubic is the library default; newreno or bbr adds a suffix to the tag)'
         default: 'cubic'
         type: choice
         options:
           - cubic
           - newreno
+          - bbr
 
 env:
   IMAGE: ghcr.io/cpkb-bluezoo/quickstep-interop

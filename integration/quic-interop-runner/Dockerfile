@@ -249,7 +249,7 @@ RUN ldconfig
 # ours must win.
 ENV LD_LIBRARY_PATH=/usr/local/lib
 
-# The congestion controller the endpoint runs: cubic, newreno, or empty for the
+# The congestion controller the endpoint runs: cubic, newreno, bbr, or empty for the
 # library's default (CUBIC).  The runner gives the container only its own
 # variables, so the choice is made when the image is built:
 #   docker build --build-arg CONGESTION_CONTROL=newreno ...
