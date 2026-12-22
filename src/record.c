@@ -178,6 +178,9 @@ gq_record_protect (gq_record *r, unsigned type, const uint8_t *fragment,
   body = len + 1 + padding + GQ_AEAD_TAG_LEN;
   if (body > GQ_REC_MAX_CIPHERTEXT)
     return GQ_ERR_INVAL;
+  /* The peer's record_size_limit counts the padding too.  */
+  if (len + padding > gq_record_max_fragment (r))
+    return GQ_ERR_INVAL;
   if (cap < GQ_REC_HEADER_LEN + body)
     return GQ_ERR_BUFSIZE;
 
@@ -207,6 +210,21 @@ int
 gq_record_alert (const gq_record *r)
 {
   return r->alert;
+}
+
+void
+gq_record_set_limits (gq_record *r, size_t send_max, size_t recv_max)
+{
+  r->send_max = send_max;
+  r->recv_max = recv_max;
+}
+
+size_t
+gq_record_max_fragment (const gq_record *r)
+{
+  if (r->write.active && r->send_max != 0 && r->send_max < GQ_REC_MAX_PLAINTEXT)
+    return r->send_max;
+  return GQ_REC_MAX_PLAINTEXT;
 }
 
 /* Alert codes used here (RFC 8446 section 6.2).  */
@@ -243,6 +261,12 @@ gq_record_receive (gq_record *r, uint8_t **buf, size_t *len, gq_record_cb cb,
                         || type > GQ_CT_APPLICATION_DATA))
         return bad (r, ALERT_UNEXPECTED_MESSAGE, GQ_ERR_PROTOCOL);
       if (n > (r->read.active ? GQ_REC_MAX_CIPHERTEXT : GQ_REC_MAX_PLAINTEXT))
+        return bad (r, ALERT_RECORD_OVERFLOW, GQ_ERR_PROTOCOL);
+      /* The limit we advertised (RFC 8449) covers the whole inner plaintext:
+         what the ciphertext holds less the tag.  It is checked on the header,
+         before the record is read, as the length limit above is.  */
+      if (r->read.active && r->recv_max != 0
+          && n > r->recv_max + GQ_AEAD_TAG_LEN)
         return bad (r, ALERT_RECORD_OVERFLOW, GQ_ERR_PROTOCOL);
       if (*len - GQ_REC_HEADER_LEN < n)
         return GQ_NEED_MORE;

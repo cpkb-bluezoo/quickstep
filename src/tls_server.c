@@ -57,6 +57,10 @@ gq_tls_server_new (gq_tls **out, const gq_tls_server_config *cfg,
     return GQ_ERR_INVAL;
   if (cfg->n_alpn && cfg->alpn == NULL)
     return GQ_ERR_INVAL;
+  if (cfg->record_size_limit != 0
+      && (cfg->record_size_limit < 64 || cfg->record_size_limit > 65535
+          || quic || cfg->dtls))
+    return GQ_ERR_INVAL;
   /* Never ask for client certificates without a way to check them.  */
   if (cfg->client_auth != GQ_CLIENT_AUTH_NONE && cfg->client_trust == NULL
       && sink->verify_peer == NULL)
@@ -346,9 +350,9 @@ send_flight (gq_tls *t, unsigned group, gq_slice kx)
 
   /* EncryptedExtensions.  */
   {
-    gq_ext exts[4];
+    gq_ext exts[5];
     size_t n = 0;
-    uint8_t alpn_val[300];
+    uint8_t alpn_val[300], rsl_val[2];
     gq_wbuf a;
 
     if (t->info.alpn_len)
@@ -361,6 +365,14 @@ send_flight (gq_tls *t, unsigned group, gq_slice kx)
         gq_wbuf_close (&a);
         exts[n].type = GQ_EXT_ALPN;
         exts[n].value = (gq_slice) { alpn_val, a.len };
+        n++;
+      }
+    if (t->rsl_peer)
+      {
+        rsl_val[0] = (uint8_t) (t->rsl_own >> 8);
+        rsl_val[1] = (uint8_t) t->rsl_own;
+        exts[n].type = GQ_EXT_RECORD_SIZE_LIMIT;
+        exts[n].value = (gq_slice) { rsl_val, 2 };
         n++;
       }
     if (t->early_accepted)
@@ -737,6 +749,28 @@ on_client_hello (gq_tls *t, gq_slice msg, gq_slice body)
           && (t->scfg.ticket_keys != NULL || t->scfg.psk_lookup != NULL);
       }
   }
+  /* record_size_limit (RFC 8449): a client that sends it is obeyed, and
+     answered in EncryptedExtensions with ours.  The client's limit is
+     clamped to what a record can hold, which it is told to expect of us.  */
+  t->rsl_peer = 0;
+  t->info.record_send_limit = t->info.record_recv_limit = 0;
+  if (!t->quic && !t->dtls && gq_ext_find (ch.extensions,
+                                           GQ_EXT_RECORD_SIZE_LIMIT, &v))
+    {
+      uint16_t lim;
+
+      if (gq_ext_u16 (v, &lim) != GQ_OK)
+        return gqi_fail (t, GQ_ALERT_DECODE_ERROR, GQ_ERR_ENCODING);
+      if (lim < GQ_RSL_MIN)
+        return gqi_fail (t, GQ_ALERT_ILLEGAL_PARAMETER, GQ_ERR_PROTOCOL);
+      t->rsl_peer = lim > GQ_RSL_MAX ? GQ_RSL_MAX : lim;
+      t->rsl_own = t->scfg.record_size_limit > GQ_RSL_MAX
+                   ? GQ_RSL_MAX : t->scfg.record_size_limit;
+      if (t->rsl_own == 0)
+        t->rsl_own = GQ_RSL_MAX;
+      t->info.record_send_limit = t->rsl_peer;
+      t->info.record_recv_limit = t->rsl_own;
+    }
   if (gq_ext_find (ch.extensions, GQ_EXT_EARLY_DATA, &v))
     {
       if (second)		/* RFC 8446 section 4.2.10.  */

@@ -426,6 +426,7 @@ struct tc_end
   gq_tlsconn *c;
   struct bytes out, app;
   int connected, closed, err;
+  gq_tls_info info;		/* As the connected event gave it.  */
 };
 
 static int
@@ -445,7 +446,7 @@ tc_data (void *u, const uint8_t *d, size_t n)
 static int
 tc_connected (void *u, const gq_tls_info *i)
 {
-  (void) i;
+  ((struct tc_end *) u)->info = *i;
   ((struct tc_end *) u)->connected = 1;
   return 0;
 }
@@ -459,6 +460,10 @@ tc_closed (void *u, int error, int alert)
   e->closed++;
   e->err = error;
 }
+
+/* If set, called with each batch of records one side wrote (0: the client,
+   1: the server) before the other is given it.  */
+static void (*tc_tap) (int dir, const uint8_t *d, size_t n);
 
 /* Move what each side wrote to the other, CHUNK bytes at a time (0: all),
    until neither has anything to say.  Returns the first error.  */
@@ -483,6 +488,8 @@ tc_run (struct tc_end *cl, struct tc_end *sv, size_t chunk)
           memcpy (copy, from[k]->out.p, n);
           from[k]->out.n = 0;
           moved = 1;
+          if (tc_tap)
+            tc_tap (k, copy, n);
           while (off < n && r == GQ_OK)
             {
               size_t m = chunk && n - off > chunk ? chunk : n - off;
@@ -589,6 +596,170 @@ flights_over_tcp (int mode)
       CHECK_EQ (tc_flight (&ch, cert - 5, 1), GQ_ERR_PROTOCOL);
       tst_free_mldsa_chain (&ch);
     }
+}
+
+/* ---- record_size_limit (RFC 8449) ---- */
+
+/* The largest protected record (the length field of an application_data
+   record) each side wrote, and how many there were.  */
+static size_t rs_max[2];
+static unsigned rs_count[2];
+
+static void
+rs_tap (int dir, const uint8_t *d, size_t n)
+{
+  size_t off = 0;
+
+  while (off + 5 <= n)
+    {
+      size_t len = ((size_t) d[off + 3] << 8) | d[off + 4];
+
+      if (d[off] == 23)
+        {
+          rs_count[dir]++;
+          if (len > rs_max[dir])
+            rs_max[dir] = len;
+        }
+      off += 5 + len;
+    }
+}
+
+/* A handshake and 40000 bytes each way, with the client offering CL and the
+   server configured with SV (0 for neither).  Returns the status; the ends
+   are left in *CL and *SV for the caller to look at, and freed by it.  */
+static int
+rs_connect (unsigned cl_limit, unsigned sv_limit, struct tc_end *cl,
+            struct tc_end *sv)
+{
+  gq_tls_config cc;
+  gq_tls_server_config sc;
+  gq_tlsconn_events ce, se;
+  gq_slice chain;
+  static uint8_t msg[40000];
+  size_t i;
+  int r;
+
+  memset (cl, 0, sizeof *cl);
+  memset (sv, 0, sizeof *sv);
+  memset (&cc, 0, sizeof cc);
+  memset (&sc, 0, sizeof sc);
+  memset (&ce, 0, sizeof ce);
+  memset (&se, 0, sizeof se);
+  chain.data = leaf_der;
+  chain.len = leaf_len;
+  cc.server_name = "example.test";
+  cc.trust = trust;
+  cc.record_size_limit = cl_limit;
+  sc.credentials.chain = &chain;
+  sc.credentials.n_chain = 1;
+  sc.credentials.key = server_key;
+  sc.record_size_limit = sv_limit;
+  ce.user = cl;
+  se.user = sv;
+  ce.write = se.write = tc_write;
+  ce.data = se.data = tc_data;
+  ce.connected = se.connected = tc_connected;
+  ce.closed = se.closed = tc_closed;
+  CHECK_EQ (gq_tlsconn_client_new (&cl->c, &cc, &ce), GQ_OK);
+  CHECK_EQ (gq_tlsconn_server_new (&sv->c, &sc, &se), GQ_OK);
+  rs_max[0] = rs_max[1] = 0;
+  rs_count[0] = rs_count[1] = 0;
+  tc_tap = rs_tap;
+  CHECK_EQ (gq_tlsconn_start (cl->c), GQ_OK);
+  r = tc_run (cl, sv, 0);
+  if (r == GQ_OK)
+    {
+      CHECK (cl->connected && sv->connected);
+      for (i = 0; i < sizeof msg; i++)
+        msg[i] = (uint8_t) (i * 11);
+      CHECK_EQ (gq_tlsconn_send (cl->c, msg, sizeof msg), GQ_OK);
+      CHECK_EQ (gq_tlsconn_send (sv->c, msg, sizeof msg), GQ_OK);
+      CHECK_EQ (tc_run (cl, sv, 0), GQ_OK);
+      CHECK (sv->app.n == sizeof msg && memcmp (sv->app.p, msg, sizeof msg) == 0);
+      CHECK (cl->app.n == sizeof msg && memcmp (cl->app.p, msg, sizeof msg) == 0);
+    }
+  tc_tap = NULL;
+  return r;
+}
+
+static void
+rs_free (struct tc_end *cl, struct tc_end *sv)
+{
+  gq_tlsconn_free (cl->c);
+  gq_tlsconn_free (sv->c);
+  free (cl->out.p); free (cl->app.p); free (sv->out.p); free (sv->app.p);
+}
+
+static void
+test_record_size_limit (void)
+{
+  struct tc_end cl, sv;
+  gq_tls_config bad;
+  gq_tlsconn_events ev;
+  gq_tlsconn *none;
+
+  /* Nobody asks: records are as big as they can be, and no limit is
+     reported.  */
+  CHECK_EQ (rs_connect (0, 0, &cl, &sv), GQ_OK);
+  CHECK_EQ (cl.info.record_send_limit + cl.info.record_recv_limit, 0);
+  CHECK_EQ (sv.info.record_send_limit + sv.info.record_recv_limit, 0);
+  CHECK (rs_max[0] > 16000 && rs_max[1] > 16000);
+  rs_free (&cl, &sv);
+
+  /* Each side limits the other: the client takes 200, the server 100.  The
+     whole of the server's flight, from EncryptedExtensions on, keeps to the
+     client's, and the client's Finished and data to the server's; a record
+     is the limit and the 16 octets of the tag at most.  */
+  CHECK_EQ (rs_connect (200, 100, &cl, &sv), GQ_OK);
+  CHECK_EQ (cl.info.record_send_limit, 100);
+  CHECK_EQ (cl.info.record_recv_limit, 200);
+  CHECK_EQ (sv.info.record_send_limit, 200);
+  CHECK_EQ (sv.info.record_recv_limit, 100);
+  CHECK (rs_max[0] > 0 && rs_max[0] <= 100 + 16);
+  CHECK (rs_max[1] > 0 && rs_max[1] <= 200 + 16);
+  CHECK (rs_count[1] > 40000 / 200 && rs_count[0] > 40000 / 100);
+  rs_free (&cl, &sv);
+
+  /* A server with no limit of its own answers with the largest (16385) and
+     obeys the client's.  */
+  CHECK_EQ (rs_connect (200, 0, &cl, &sv), GQ_OK);
+  CHECK_EQ (cl.info.record_send_limit, 16385);
+  CHECK_EQ (cl.info.record_recv_limit, 200);
+  CHECK_EQ (sv.info.record_send_limit, 200);
+  CHECK_EQ (sv.info.record_recv_limit, 16385);
+  CHECK (rs_max[1] <= 200 + 16);
+  CHECK (rs_max[0] > 16000);
+  rs_free (&cl, &sv);
+
+  /* A client that asks for nothing is not given a limit, whatever the
+     server is set to: the server answers only what it was asked.  */
+  CHECK_EQ (rs_connect (0, 100, &cl, &sv), GQ_OK);
+  CHECK_EQ (cl.info.record_send_limit + cl.info.record_recv_limit, 0);
+  CHECK_EQ (sv.info.record_send_limit + sv.info.record_recv_limit, 0);
+  CHECK (rs_max[0] > 16000 && rs_max[1] > 16000);
+  rs_free (&cl, &sv);
+
+  /* More than a record can hold is offered as the most that it can.  */
+  CHECK_EQ (rs_connect (65535, 0, &cl, &sv), GQ_OK);
+  CHECK_EQ (cl.info.record_recv_limit, 16385);
+  CHECK_EQ (sv.info.record_send_limit, 16385);
+  rs_free (&cl, &sv);
+
+  /* Under 64 is no limit RFC 8449 lets anyone have.  */
+  memset (&bad, 0, sizeof bad);
+  memset (&ev, 0, sizeof ev);
+  bad.server_name = "example.test";
+  bad.trust = trust;
+  ev.write = tc_write;
+  ev.data = tc_data;
+  bad.record_size_limit = 63;
+  CHECK_EQ (gq_tlsconn_client_new (&none, &bad, &ev), GQ_ERR_INVAL);
+  bad.record_size_limit = 64;
+  CHECK_EQ (gq_tlsconn_client_new (&none, &bad, &ev), GQ_OK);
+  gq_tlsconn_free (none);
+  /* Not with QUIC, which has no records.  */
+  bad.quic = 1;
+  CHECK_EQ (gq_tlsconn_client_new (&none, &bad, &ev), GQ_ERR_INVAL);
 }
 
 static void
@@ -975,6 +1146,7 @@ main (void)
   test_handshake_and_data (13, 2);
   test_rekey_by_count ();
   test_flights_over_tcp ();
+  test_record_size_limit ();
   test_coalesced_key_updates ();
   test_many_key_updates ();
   test_ccs_before_the_hello ();

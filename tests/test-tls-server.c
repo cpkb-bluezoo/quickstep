@@ -1635,6 +1635,95 @@ test_hrr_client_hello_failures (void)
     }
 }
 
+/* The record_size_limit (RFC 8449) of the EncryptedExtensions the server sent:
+   its value, or 0 if the extension is not there.  */
+static unsigned
+ee_record_size_limit (struct pair *p)
+{
+  gq_slice body, exts, v;
+  uint16_t lim;
+  const uint8_t *d = p->s.sent[GQ_LEVEL_HANDSHAKE];
+
+  CHECK (p->s.sent_len[GQ_LEVEL_HANDSHAKE] > 4);
+  CHECK_EQ (d[0], GQ_HS_ENCRYPTED_EXTENSIONS);
+  body.data = d + 4;
+  body.len = ((size_t) d[2] << 8) | d[3];
+  CHECK_EQ (gq_encrypted_extensions_parse (body, &exts), GQ_OK);
+  if (!gq_ext_find (exts, GQ_EXT_RECORD_SIZE_LIMIT, &v))
+    return 0;
+  CHECK_EQ (gq_ext_u16 (v, &lim), GQ_OK);
+  return lim;
+}
+
+/* A client that sends record_size_limit is obeyed and answered, with the
+   server's own limit or, with none set, the largest; one that sends none is
+   not told of any.  A value under 64 is illegal_parameter, and a value over
+   a record's size is no more than a record's.  */
+static void
+test_record_size_limit (void)
+{
+  static const struct
+  {
+    unsigned client, server, poke;	/* Offered, configured, sent instead.  */
+    unsigned send, recv, answer;	/* Server's limits, and its answer.  */
+  } cases[] = {
+    { 200, 0, 0, 200, 16385, 16385 },
+    { 200, 300, 0, 200, 300, 300 },
+    { 64, 64, 0, 64, 64, 64 },
+    { 200, 0, 20000, 16385, 16385, 16385 },
+    { 0, 300, 0, 0, 0, 0 }
+  };
+  uint8_t ch[8192];
+  size_t i, n;
+
+  for (i = 0; i < sizeof cases / sizeof cases[0]; i++)
+    {
+      struct pair *p = pair_new ();
+      uint16_t snd = 9, rcv = 9;
+
+      p->cc.record_size_limit = cases[i].client;
+      p->sc.record_size_limit = cases[i].server;
+      pair_create (p);
+      n = client_hello (p, ch);
+      if (cases[i].poke)
+        {
+          gq_client_hello c;
+          gq_slice v;
+
+          CHECK_EQ (gq_client_hello_parse ((gq_slice) { ch + 4, n - 4 }, &c),
+                    GQ_OK);
+          CHECK (gq_ext_find (c.extensions, GQ_EXT_RECORD_SIZE_LIMIT, &v));
+          ch[(size_t) (v.data - ch)] = (uint8_t) (cases[i].poke >> 8);
+          ch[(size_t) (v.data - ch) + 1] = (uint8_t) cases[i].poke;
+        }
+      CHECK_EQ (feed_end (&p->s, GQ_LEVEL_INITIAL, ch, n, 0), GQ_OK);
+      CHECK_EQ (gq_tls_record_limits (p->s.tls, &snd, &rcv),
+                cases[i].send != 0);
+      CHECK_EQ (snd, cases[i].send);
+      CHECK_EQ (rcv, cases[i].recv);
+      CHECK_EQ (ee_record_size_limit (p), cases[i].answer);
+      pair_free (p);
+    }
+
+  /* Under 64: no limit, and the handshake is refused.  */
+  {
+    struct pair *p = pair_new ();
+    gq_client_hello c;
+    gq_slice v;
+
+    p->cc.record_size_limit = 200;
+    pair_create (p);
+    n = client_hello (p, ch);
+    CHECK_EQ (gq_client_hello_parse ((gq_slice) { ch + 4, n - 4 }, &c), GQ_OK);
+    CHECK (gq_ext_find (c.extensions, GQ_EXT_RECORD_SIZE_LIMIT, &v));
+    ch[(size_t) (v.data - ch)] = 0;
+    ch[(size_t) (v.data - ch) + 1] = 63;
+    CHECK_EQ (feed_end (&p->s, GQ_LEVEL_INITIAL, ch, n, 0), GQ_ERR_PROTOCOL);
+    CHECK_EQ (p->s.alert, GQ_ALERT_ILLEGAL_PARAMETER);
+    pair_free (p);
+  }
+}
+
 static void
 test_finished_failures (void)
 {
@@ -2662,6 +2751,7 @@ main (void)
   test_key_update ();
   test_client_hello_failures ();
   test_hrr_client_hello_failures ();
+  test_record_size_limit ();
   test_finished_failures ();
   test_mutations (1200);
   test_resumption_basic ();

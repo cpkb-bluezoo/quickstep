@@ -32,6 +32,10 @@
 #define MAX_COOKIE 4096
 #define MAX_CHAIN 16
 #define CH_BUF 16384
+/* record_size_limit (RFC 8449): the least a limit may be, and the most a
+   TLS 1.3 record holds: 2^14 octets and the content type.  */
+#define GQ_RSL_MIN 64
+#define GQ_RSL_MAX 16385
 
 enum state
 {
@@ -127,6 +131,9 @@ struct gq_tls
   const gq_tls_credentials *creds;
   uint16_t sign_scheme;
   int early_offered;			/* Client: we offered it.  Server: it was.  */
+  uint16_t rsl_own;			/* record_size_limit: ours, as sent (client:
+					   0 if not offered).  */
+  uint16_t rsl_peer;			/* Server: the client's, 0 if none.  */
   int early_accepted;
   int early_candidate;			/* Server: eligible, pending replay check.  */
   int hs_write_deferred;		/* Client: hold handshake write keys until

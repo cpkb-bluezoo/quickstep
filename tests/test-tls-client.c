@@ -1072,6 +1072,68 @@ test_encrypted_extensions_failures (void)
   expect_fail (e, GQ_ERR_PROTOCOL, r, GQ_ALERT_ILLEGAL_PARAMETER);
   env_free (e);
 
+  /* record_size_limit (RFC 8449), not offered: the server may not send it.  */
+  e = ready ();
+  feed_flight (e, GQ_LEVEL_INITIAL, &e->initial, 0);
+  gq_wbuf_init (&w, ee, sizeof ee);
+  {
+    static const uint8_t v200[] = { 0, 200 };
+    gq_ext x = { GQ_EXT_RECORD_SIZE_LIMIT, { v200, sizeof v200 } };
+
+    gq_build_encrypted_extensions (&w, &x, 1);
+  }
+  r = feed (e, GQ_LEVEL_HANDSHAKE, ee, w.len, 0);
+  expect_fail (e, GQ_ERR_PROTOCOL, r, GQ_ALERT_UNSUPPORTED_EXTENSION);
+  env_free (e);
+
+  /* Offered (200): under 64 is illegal, and so is a value that is not two
+     octets; anything else is taken, with the limit above a record's size
+     being no more than a record's.  */
+  for (i = 0; i < 5; i++)
+    {
+      static const uint8_t v63[] = { 0, 63 }, v1[] = { 0x10 },
+        v3[] = { 0, 0, 100 }, v100[] = { 0, 100 }, v20000[] = { 0x4e, 0x20 };
+      static const struct
+      {
+        const uint8_t *v;
+        size_t len;
+        int status;
+        unsigned alert;
+        unsigned send;
+      } cases[5] = {
+        { v63, 2, GQ_ERR_PROTOCOL, GQ_ALERT_ILLEGAL_PARAMETER, 0 },
+        { v1, 1, GQ_ERR_ENCODING, GQ_ALERT_DECODE_ERROR, 0 },
+        { v3, 3, GQ_ERR_ENCODING, GQ_ALERT_DECODE_ERROR, 0 },
+        { v100, 2, GQ_OK, 0, 100 },
+        { v20000, 2, GQ_OK, 0, 16385 }
+      };
+      uint16_t snd = 7, rcv = 7;
+
+      e = env_new ();
+      e->cfg.record_size_limit = 200;
+      env_create (e); env_start (e); env_server (e);
+      feed_flight (e, GQ_LEVEL_INITIAL, &e->initial, 0);
+      CHECK_EQ (gq_tls_record_limits (e->tls, &snd, &rcv), 0);
+      gq_wbuf_init (&w, ee, sizeof ee);
+      {
+        gq_ext x = { GQ_EXT_RECORD_SIZE_LIMIT,
+                     { cases[i].v, cases[i].len } };
+
+        gq_build_encrypted_extensions (&w, &x, 1);
+      }
+      r = feed (e, GQ_LEVEL_HANDSHAKE, ee, w.len, 0);
+      if (cases[i].status == GQ_OK)
+        {
+          CHECK_EQ (r, GQ_OK);
+          CHECK_EQ (gq_tls_record_limits (e->tls, &snd, &rcv), 1);
+          CHECK_EQ (snd, cases[i].send);
+          CHECK_EQ (rcv, 200);
+        }
+      else
+        expect_fail (e, cases[i].status, r, cases[i].alert);
+      env_free (e);
+    }
+
   /* QUIC: EncryptedExtensions must carry transport parameters and ALPN.  */
   for (i = 0; i < 2; i++)
     {

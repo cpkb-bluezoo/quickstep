@@ -95,6 +95,7 @@ enum gq_alert
   GQ_ALERT_CLOSE_NOTIFY = 0,
   GQ_ALERT_UNEXPECTED_MESSAGE = 10,
   GQ_ALERT_BAD_RECORD_MAC = 20,
+  GQ_ALERT_RECORD_OVERFLOW = 22,
   GQ_ALERT_HANDSHAKE_FAILURE = 40,
   GQ_ALERT_BAD_CERTIFICATE = 42,
   GQ_ALERT_UNSUPPORTED_CERTIFICATE = 43,
@@ -150,6 +151,13 @@ typedef struct gq_tls_info
      1.2).  */
   uint16_t sig_scheme;
   uint16_t client_sig_scheme;
+  /* record_size_limit (RFC 8449), once both sides have sent it, else 0: the
+     largest protected record we may send, which is the peer's limit, and the
+     largest we accept, which is ours.  Each counts the content type octet
+     and any padding with the content, so a record carries one octet less
+     content than the limit.  */
+  uint16_t record_send_limit;
+  uint16_t record_recv_limit;
 } gq_tls_info;
 
 /* A session ticket received from the server, with the PSK derived for
@@ -307,6 +315,15 @@ typedef struct gq_tls_config
      engine if the server picks it; a bare engine would fail.  Refused with
      quic.  */
   int also_tls12;
+  /* record_size_limit (RFC 8449), TLS 1.3 over a byte stream: the largest
+     protected record, as TLSInnerPlaintext (content, content type octet and
+     padding), we are willing to receive, to be offered to the server.  The
+     server answers with its own; each side then keeps the records it writes
+     to the other's.  0 offers nothing (the default); otherwise 64 to 65535,
+     where anything above 16385 is offered as 16385.  For a client that
+     offers it the server's reply is optional.  Refused with quic, dtls and
+     also_tls12.  */
+  unsigned record_size_limit;
   /* DTLS (RFC 9147 for the 1.3 engine, RFC 6347 for the 1.2 engine of
      tls12.h): set by gq_dtls and gq_dtls12, not by applications.  For 1.3:
      version 0xfefc, the legacy_cookie field, no compatibility session ID,
@@ -378,6 +395,12 @@ typedef struct gq_tls_server_config
   /* Require the client to echo a random cookie in its second ClientHello
      after a HelloRetryRequest.  */
   int hello_retry_cookie;
+  /* record_size_limit (RFC 8449): the limit we answer a client that sends
+     the extension with, as for gq_tls_config.record_size_limit; 0 answers
+     with the largest, 16385.  A client that sends it is always obeyed,
+     whether this is set or not.  We never offer it unasked.  Refused with
+     quic and dtls.  */
+  unsigned record_size_limit;
   /* Resumption.  With a key ring the server issues stateless tickets
      after each handshake (TICKETS per handshake, default 2) valid for
      TICKET_LIFETIME seconds (default 86400, at most 604800) and accepts
@@ -465,6 +488,13 @@ void gq_tls_server_set_ticket_keys (gq_tls *tls, gq_ticket_keys *keys);
    declined it.  The transport should then discard the undecryptable early
    records that follow (see gq_record_set_skip_budget).  */
 int gq_tls_early_data_offered (const gq_tls *tls);
+
+/* The record_size_limit in force (RFC 8449): 1 and the limits of
+   gq_tls_info (what we may send, what we accept) once both sides have sent
+   the extension, which is known from the server's hello flight on, or 0
+   with both set to 0.  */
+int gq_tls_record_limits (const gq_tls *tls, uint16_t *send_limit,
+                          uint16_t *recv_limit);
 
 /* Server: how many ciphertext bytes of declined 0-RTT may still arrive
    (the ticket limit plus record overhead).  */

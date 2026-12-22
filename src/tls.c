@@ -272,6 +272,17 @@ gqi_filter_lists (gq_tls *t, const uint16_t *suites, size_t n_suites,
 }
 
 int
+gq_tls_record_limits (const gq_tls *t, uint16_t *send_limit,
+                      uint16_t *recv_limit)
+{
+  if (send_limit)
+    *send_limit = t->info.record_send_limit;
+  if (recv_limit)
+    *recv_limit = t->info.record_recv_limit;
+  return t->info.record_send_limit != 0;
+}
+
+int
 gq_tls_client_new (gq_tls **out, const gq_tls_config *cfg,
                    const gq_tls_sink *sink)
 {
@@ -299,6 +310,14 @@ gq_tls_client_new (gq_tls **out, const gq_tls_config *cfg,
     return GQ_ERR_INVAL;
   if (cfg->n_alpn && cfg->alpn == NULL)
     return GQ_ERR_INVAL;
+  /* record_size_limit: 64 to 65535 (RFC 8449 section 4), for TLS 1.3 over a
+     byte stream only: QUIC has no records, DTLS is not done here, and a TLS
+     1.2 server that took the extension would have it taken for granted.  */
+  if (cfg->record_size_limit != 0
+      && (cfg->record_size_limit < 64 || cfg->record_size_limit > 65535
+          || cfg->quic || cfg->transport_params || cfg->dtls
+          || cfg->also_tls12))
+    return GQ_ERR_INVAL;
   TRY (gq_crypto_init ());
 
   t = calloc (1, sizeof *t);
@@ -310,6 +329,9 @@ gq_tls_client_new (gq_tls **out, const gq_tls_config *cfg,
   t->quic = cfg->quic || cfg->transport_params != NULL;
   t->dtls = cfg->dtls != 0;
   t->alert = -1;
+  /* More than a record can hold is offered as the most there is.  */
+  t->rsl_own = (uint16_t) (cfg->record_size_limit > GQ_RSL_MAX
+                           ? GQ_RSL_MAX : cfg->record_size_limit);
   if (t->cfg.max_message_len == 0)
     t->cfg.max_message_len = 65536;
 
@@ -518,6 +540,12 @@ put_ch (gq_tls *t, gq_wbuf *w, int second, size_t *binders_off)
     {
       gq_wbuf_ext_open (w, GQ_EXT_QUIC_TRANSPORT_PARAMETERS);
       gq_wbuf_bytes (w, t->cfg.transport_params, t->cfg.transport_params_len);
+      gq_wbuf_close (w);
+    }
+  if (t->rsl_own)
+    {
+      gq_wbuf_ext_open (w, GQ_EXT_RECORD_SIZE_LIMIT);
+      gq_wbuf_u16 (w, t->rsl_own);
       gq_wbuf_close (w);
     }
   if (second && t->cookie_len && !t->dtls)
@@ -1043,6 +1071,23 @@ on_encrypted_extensions (gq_tls *t, gq_slice msg, gq_slice body)
           return gqi_fail (t, GQ_ALERT_ILLEGAL_PARAMETER, GQ_ERR_PROTOCOL);
         memcpy (t->info.alpn, chosen.data, chosen.len);
         t->info.alpn_len = chosen.len;
+        break;
+      case GQ_EXT_RECORD_SIZE_LIMIT:
+        {
+          uint16_t lim;
+
+          /* RFC 8449 section 4: only in answer to ours.  Under 64 is not
+             a limit, and over a record's size is no more than one.  */
+          if (!t->rsl_own)
+            return gqi_fail (t, GQ_ALERT_UNSUPPORTED_EXTENSION,
+                             GQ_ERR_PROTOCOL);
+          if (gq_ext_u16 (v, &lim) != GQ_OK)
+            return gqi_fail (t, GQ_ALERT_DECODE_ERROR, GQ_ERR_ENCODING);
+          if (lim < GQ_RSL_MIN)
+            return gqi_fail (t, GQ_ALERT_ILLEGAL_PARAMETER, GQ_ERR_PROTOCOL);
+          t->info.record_send_limit = lim > GQ_RSL_MAX ? GQ_RSL_MAX : lim;
+          t->info.record_recv_limit = t->rsl_own;
+        }
         break;
       case GQ_EXT_EARLY_DATA:
         /* The server accepts our early data (empty extension).  */

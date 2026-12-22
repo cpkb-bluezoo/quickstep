@@ -71,6 +71,30 @@ finish (gq_tlsconn *c, int error, int alert)
     c->ev.closed (c->ev.user, error, alert);
 }
 
+/* Bring the record layer's limits into line with record_size_limit as the
+   engine has it (RFC 8449): what the peer asked of what we write, and what
+   we asked of what we read.  The engine knows the limits before it sends
+   anything they apply to (the server from the ClientHello, the client from
+   the EncryptedExtensions), and what we write is never limited until then.
+   The limit counts the content type octet, which the record layer's size does
+   not.  */
+static void
+sync_limits (gq_tlsconn *c)
+{
+  uint16_t send, recv;
+
+  if (gq_tls_record_limits (c->tls, &send, &recv))
+    gq_record_set_limits (&c->rec, send > 1 ? (size_t) send - 1 : 1, recv);
+}
+
+/* The most content one record may carry now.  */
+static size_t
+fragment_max (gq_tlsconn *c)
+{
+  sync_limits (c);
+  return gq_record_max_fragment (&c->rec);
+}
+
 /* Emit one record of TYPE carrying DATA (at most one fragment).  */
 static int
 write_record (gq_tlsconn *c, unsigned type, const uint8_t *data, size_t len)
@@ -89,7 +113,8 @@ write_fragments (gq_tlsconn *c, unsigned type, const uint8_t *data, size_t len)
 {
   while (len > 0)
     {
-      size_t n = len < GQ_REC_MAX_PLAINTEXT ? len : GQ_REC_MAX_PLAINTEXT;
+      size_t fm = fragment_max (c);
+      size_t n = len < fm ? len : fm;
 
       TRY (write_record (c, type, data, n));
       data += n;
@@ -177,6 +202,8 @@ sink_secret (void *u, const gq_tls_secret *s)
     return 1;
   if (s->dir == GQ_DIR_READ)
     c->read_level = s->level;
+  if (c->tls != NULL)
+    sync_limits (c);
   return 0;
 }
 
@@ -362,6 +389,9 @@ on_record (void *u, unsigned type, const uint8_t *data, size_t len)
           finish (c, r, gq_tls_alert (c->tls));
           return 1;
         }
+      /* The handshake message may have settled a record_size_limit, which
+         binds the records after this one.  */
+      sync_limits (c);
       /* A client that offered 0-RTT will send early records we cannot
          decrypt; skip up to one record's worth (we never accept early
          data, so a well-behaved client sends no more than it is allowed
@@ -512,7 +542,8 @@ gq_tlsconn_send (gq_tlsconn *c, const uint8_t *data, size_t len)
 
   while (len > 0)
     {
-      size_t n = len < GQ_REC_MAX_PLAINTEXT ? len : GQ_REC_MAX_PLAINTEXT;
+      size_t fm = fragment_max (c);
+      size_t n = len < fm ? len : fm;
       int r;
 
       /* Rekey ahead of the AEAD limit.  The KeyUpdate goes out under the
@@ -549,7 +580,8 @@ gq_tlsconn_send_early (gq_tlsconn *c, const uint8_t *data, size_t len)
     return GQ_ERR_RANGE;
   while (len > 0)
     {
-      size_t n = len < GQ_REC_MAX_PLAINTEXT ? len : GQ_REC_MAX_PLAINTEXT;
+      size_t fm = fragment_max (c);
+      size_t n = len < fm ? len : fm;
       int r = write_record (c, GQ_CT_APPLICATION_DATA, data, n);
 
       if (r != GQ_OK)

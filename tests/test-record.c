@@ -581,6 +581,119 @@ test_no_setup_per_record (void)
     }
 }
 
+/* record_size_limit (RFC 8449): a writer keeps its fragments to the peer's
+   limit less the content type octet, and a reader refuses a protected record
+   whose inner plaintext (content, type and padding) is over the limit it
+   advertised.  */
+static void
+test_size_limits (void)
+{
+  static const uint8_t secret[32] = { 6 };
+  static uint8_t out[GQ_REC_MAX_RECORD + 64], data[2000], again[2200];
+  gq_record w, free_w, r;
+  size_t n, l, again_n = 0;
+  uint8_t *p;
+  struct got g;
+
+  memset (data, 0x42, sizeof data);
+  gq_record_init (&w);
+  gq_record_init (&free_w);
+  CHECK_EQ (gq_record_set_keys (&w, GQ_DIR_WRITE, GQ_AEAD_AES_128_GCM,
+                                secret, 32), GQ_OK);
+  CHECK_EQ (gq_record_set_keys (&free_w, GQ_DIR_WRITE, GQ_AEAD_AES_128_GCM,
+                                secret, 32), GQ_OK);
+
+  /* The writer: a peer limit of 100 leaves 99 for the content.  */
+  CHECK_EQ (gq_record_max_fragment (&w), GQ_REC_MAX_PLAINTEXT);
+  gq_record_set_limits (&w, 99, 0);
+  CHECK_EQ (gq_record_max_fragment (&w), 99);
+  CHECK_EQ (gq_record_protect (&w, GQ_CT_APPLICATION_DATA, data, 100, 0, out,
+                               sizeof out, &n), GQ_ERR_INVAL);
+  CHECK_EQ (gq_record_protect (&w, GQ_CT_APPLICATION_DATA, data, 99, 0, out,
+                               sizeof out, &n), GQ_OK);
+  CHECK_EQ (n, GQ_REC_OVERHEAD + 99);
+  /* A limit above the protocol's is the protocol's.  */
+  gq_record_set_limits (&w, 20000, 0);
+  CHECK_EQ (gq_record_max_fragment (&w), GQ_REC_MAX_PLAINTEXT);
+  gq_record_set_limits (&w, 0, 0);
+  CHECK_EQ (gq_record_max_fragment (&w), GQ_REC_MAX_PLAINTEXT);
+  /* Records that are not protected are not limited.  */
+  {
+    gq_record plain;
+
+    gq_record_init (&plain);
+    gq_record_set_limits (&plain, 50, 50);
+    CHECK_EQ (gq_record_max_fragment (&plain), GQ_REC_MAX_PLAINTEXT);
+    CHECK_EQ (gq_record_protect (&plain, GQ_CT_HANDSHAKE, data, 1000, 0, out,
+                                 sizeof out, &n), GQ_OK);
+    gq_record_wipe (&plain);
+  }
+
+  /* The reader: 100 is what it advertised, so 99 bytes of content and the
+     type octet are the most.  */
+  CHECK_EQ (gq_record_protect (&free_w, GQ_CT_APPLICATION_DATA, data, 99, 0,
+                               out, sizeof out, &n), GQ_OK);
+  gq_record_init (&r);
+  CHECK_EQ (gq_record_set_keys (&r, GQ_DIR_READ, GQ_AEAD_AES_128_GCM, secret,
+                                32), GQ_OK);
+  gq_record_set_limits (&r, 0, 100);
+  p = out;
+  l = n;
+  memset (&g, 0, sizeof g);
+  CHECK_EQ (gq_record_receive (&r, &p, &l, collect, &g), GQ_OK);
+  CHECK_EQ (g.n, 1);
+  CHECK_EQ (g.lens[0], 99);
+  gq_record_wipe (&r);
+
+  /* One byte of content more is a record_overflow, and so is padding that
+     takes the inner plaintext over.  */
+  CHECK_EQ (gq_record_protect (&free_w, GQ_CT_APPLICATION_DATA, data, 100, 0,
+                               out, sizeof out, &n), GQ_OK);
+  gq_record_init (&r);
+  CHECK_EQ (gq_record_set_keys (&r, GQ_DIR_READ, GQ_AEAD_AES_128_GCM, secret,
+                                32), GQ_OK);
+  r.read.seq = 1;
+  gq_record_set_limits (&r, 0, 100);
+  p = out;
+  l = n;
+  memset (&g, 0, sizeof g);
+  CHECK_EQ (gq_record_receive (&r, &p, &l, collect, &g), GQ_ERR_PROTOCOL);
+  CHECK_EQ (gq_record_alert (&r), GQ_ALERT_RECORD_OVERFLOW);
+  CHECK_EQ (g.n, 0);
+  gq_record_wipe (&r);
+
+  CHECK_EQ (gq_record_protect (&free_w, GQ_CT_APPLICATION_DATA, data, 50, 60,
+                               out, sizeof out, &n), GQ_OK);
+  gq_record_init (&r);
+  CHECK_EQ (gq_record_set_keys (&r, GQ_DIR_READ, GQ_AEAD_AES_128_GCM, secret,
+                                32), GQ_OK);
+  r.read.seq = 2;
+  memcpy (again, out, n);	/* Reading decrypts in place.  */
+  again_n = n;
+  gq_record_set_limits (&r, 0, 100);
+  p = out;
+  l = n;
+  memset (&g, 0, sizeof g);
+  CHECK_EQ (gq_record_receive (&r, &p, &l, collect, &g), GQ_ERR_PROTOCOL);
+  CHECK_EQ (gq_record_alert (&r), GQ_ALERT_RECORD_OVERFLOW);
+  gq_record_wipe (&r);
+
+  /* Without a limit the same record is fine.  */
+  gq_record_init (&r);
+  CHECK_EQ (gq_record_set_keys (&r, GQ_DIR_READ, GQ_AEAD_AES_128_GCM, secret,
+                                32), GQ_OK);
+  r.read.seq = 2;
+  memcpy (out, again, again_n);
+  p = out;
+  l = again_n;
+  memset (&g, 0, sizeof g);
+  CHECK_EQ (gq_record_receive (&r, &p, &l, collect, &g), GQ_OK);
+  CHECK_EQ (g.lens[0], 50);
+  gq_record_wipe (&r);
+  gq_record_wipe (&w);
+  gq_record_wipe (&free_w);
+}
+
 int
 main (void)
 {
@@ -594,5 +707,6 @@ main (void)
   test_protected_rules ();
   test_receive_failures ();
   test_no_setup_per_record ();
+  test_size_limits ();
   TST_DONE ();
 }

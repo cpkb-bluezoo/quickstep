@@ -101,6 +101,10 @@ typedef struct gq_record
   int server;			/* Server role: never claim 0x0301.  */
   size_t skip_budget;		/* Undecryptable bytes still to be skipped.  */
   int alert;			/* Alert to send after a receive failure.  */
+  size_t send_max;		/* Largest fragment of a protected record we
+				   write; 0 for GQ_REC_MAX_PLAINTEXT.  */
+  size_t recv_max;		/* Largest TLSInnerPlaintext we accept; 0 for
+				   the protocol's.  */
 } gq_record;
 
 /* A record is initialised once, before anything else is done to it, and
@@ -134,6 +138,20 @@ size_t gq_record_skip_budget (const gq_record *r);
    data is abandoned (a HelloRetryRequest, or the server declining it)
    before the handshake keys take over: the next ClientHello is plaintext.  */
 void gq_record_reset_write (gq_record *r);
+
+/* record_size_limit (RFC 8449).  SEND_MAX is the most content (not counting
+   the content type octet) a protected record may carry, which is the peer's
+   limit less one; RECV_MAX is the limit we advertised: the most a received
+   protected record may hold of content, type octet and padding together.
+   A record over it is a record_overflow.  0 for either selects the protocol
+   default.  Records that are not protected are not limited.  The sizes may
+   be set at any time and apply to the records made and read from then on.  */
+void gq_record_set_limits (gq_record *r, size_t send_max, size_t recv_max);
+
+/* The most content gq_record_protect takes for one record now: the
+   limit for protected records, GQ_REC_MAX_PLAINTEXT otherwise.  A caller that
+   splits data into records takes it each time.  */
+size_t gq_record_max_fragment (const gq_record *r);
 
 /* Whether we may currently drop a compatibility ChangeCipherSpec.  */
 void gq_record_allow_ccs (gq_record *r, int allow);
