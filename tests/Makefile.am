@@ -24,7 +24,7 @@ UNIT_TESTS = test-varint test-frame test-crypto test-policy test-trust \
   test-packet test-protect test-tparams test-kx test-mldsa test-sign \
   test-tlsmsg test-keysched test-tls-client test-record test-tlsconn test-tls-server \
   test-resume test-tickets test-early test-tls12ks test-record12 test-tls12 \
-  test-tls12conn test-dtlsrec test-dtlshs test-dtls test-dtls12rec test-dtls12 test-ranges test-stream test-tlsauto test-dtlsauto test-quiclb test-conn test-conn-int test-cc test-rate test-bbr test-qlog test-token test-endpoint test-replay test-certcomp
+  test-tls12conn test-dtlsrec test-dtlshs test-dtls test-dtls12rec test-dtls12 test-ranges test-stream test-tlsauto test-dtlsauto test-quiclb test-conn test-conn-int test-cc test-rate test-bbr test-qlog test-token test-endpoint test-replay test-certcomp test-hpke
 
 # It calls libgcrypt's KEM interface directly, so it exists only with the
 # libgcrypt backend.
@@ -43,6 +43,8 @@ test_tls_client_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/src
 test_tls_client_LDFLAGS = -static
 test_certcomp_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/src
 test_certcomp_LDFLAGS = -static
+test_hpke_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/src
+test_hpke_LDFLAGS = -static
 test_dtls_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/src
 test_dtls_LDFLAGS = -static
 test_conn_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/src
@@ -95,4 +97,4 @@ test_qlog_LDFLAGS = -static
 test_replay_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/src
 test_replay_LDFLAGS = -static
 
-EXTRA_DIST = tst-alloc.h tst-rndstats.h tst-qkv.h tst-util.h tst-x509.h tst-fix12.h tst-tlspeer.h vectors.h vectors-tls.h vectors-resume.h vectors-mlkem.h vectors-mldsa.h tst-mldsa-cert.h tst-qlogcheck.h vectors-pss.h
+EXTRA_DIST = tst-alloc.h tst-rndstats.h tst-qkv.h tst-util.h tst-x509.h tst-fix12.h tst-tlspeer.h vectors.h vectors-tls.h vectors-resume.h vectors-mlkem.h vectors-mldsa.h tst-mldsa-cert.h tst-qlogcheck.h vectors-pss.h vectors-hpke.h

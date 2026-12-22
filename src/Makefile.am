@@ -25,6 +25,8 @@ libquickstep_la_SOURCES = \
   rate.h \
   certcomp.c \
   certcomp.h \
+  hpke.c \
+  hpke.h \
   bbr.c \
   bbr.h \
   qlog.c \
