@@ -416,3 +416,206 @@ gqb_hp_mask (gqb_hp *h, const uint8_t sample[GQ_HP_SAMPLE_LEN],
   gq_wipe (block, sizeof block);
   return GQ_OK;
 }
+
+/* ------------------------------------------------------------------ */
+/* Key exchange                                                       */
+/* ------------------------------------------------------------------ */
+
+struct curve
+{
+  int algo;			/* gcry_kem algorithm, raw ECDH.  */
+  const char *name;		/* libgcrypt's name for a NIST curve.  */
+  size_t pub, sec, raw;		/* Public key, scalar and the KEM's raw output.  */
+  size_t shared;		/* What the TLS secret keeps of it.  */
+};
+
+static const struct curve *
+curve_of (enum gqb_curve c)
+{
+  static const struct curve x25519 = { GCRY_KEM_RAW_X25519, NULL, 32, 32,
+                                       32, 32 };
+  static const struct curve p256 = { GCRY_KEM_RAW_P256R1, "NIST P-256", 65,
+                                     32, 65, 32 };
+  static const struct curve p384 = { GCRY_KEM_RAW_P384R1, "NIST P-384", 97,
+                                     48, 97, 48 };
+
+  return c == GQB_CURVE_X25519 ? &x25519 : c == GQB_CURVE_P256 ? &p256
+         : c == GQB_CURVE_P384 ? &p384 : NULL;
+}
+
+/* For the NIST curves libgcrypt returns the whole point (0x04 x y) as the
+   raw result; TLS wants x alone (RFC 8446 section 7.4.2).  */
+static int
+curve_shared (const struct curve *k, const uint8_t *raw, uint8_t *shared)
+{
+  if (k->name != NULL)
+    {
+      if (raw[0] != 0x04)
+        return GQ_ERR_CRYPTO;
+      memcpy (shared, raw + 1, k->shared);
+    }
+  else
+    memcpy (shared, raw, k->shared);
+  return GQ_OK;
+}
+
+int
+gqb_ec_keypair (enum gqb_curve c, uint8_t *pub, uint8_t *sec)
+{
+  const struct curve *k = curve_of (c);
+
+  if (k == NULL)
+    return GQ_ERR_UNSUPPORTED;
+  return gcry_kem_keypair (k->algo, pub, k->pub, sec, k->sec)
+         ? GQ_ERR_CRYPTO : GQ_OK;
+}
+
+int
+gqb_ec_encap (enum gqb_curve c, const uint8_t *peer, uint8_t *pub,
+              uint8_t *shared)
+{
+  const struct curve *k = curve_of (c);
+  uint8_t raw[97];
+  int r;
+
+  if (k == NULL)
+    return GQ_ERR_UNSUPPORTED;
+  if (gcry_kem_encap (k->algo, peer, k->pub, pub, k->pub, raw, k->raw, NULL,
+                      0))
+    return GQ_ERR_CRYPTO;
+  r = curve_shared (k, raw, shared);
+  gq_wipe (raw, sizeof raw);
+  return r;
+}
+
+int
+gqb_ec_decap (enum gqb_curve c, const uint8_t *sec, const uint8_t *peer,
+              uint8_t *shared)
+{
+  const struct curve *k = curve_of (c);
+  uint8_t raw[97];
+  int r;
+
+  if (k == NULL)
+    return GQ_ERR_UNSUPPORTED;
+  if (gcry_kem_decap (k->algo, sec, k->sec, peer, k->pub, raw, k->raw, NULL,
+                      0))
+    return GQ_ERR_CRYPTO;
+  r = curve_shared (k, raw, shared);
+  gq_wipe (raw, sizeof raw);
+  return r;
+}
+
+int
+gqb_ec_point_ok (enum gqb_curve c, const uint8_t *q)
+{
+  const struct curve *k = curve_of (c);
+  gcry_ctx_t ctx = NULL;
+  gcry_mpi_t x = NULL, y = NULL, p = NULL;
+  gcry_mpi_point_t pt = NULL;
+  size_t half;
+  int ok = 0;
+
+  if (k == NULL || k->name == NULL)
+    return k != NULL;
+  half = (k->pub - 1) / 2;
+  if (q[0] != 0x04 || gcry_mpi_ec_new (&ctx, NULL, k->name))
+    return 0;
+  if (gcry_mpi_scan (&x, GCRYMPI_FMT_USG, q + 1, half, NULL) == 0
+      && gcry_mpi_scan (&y, GCRYMPI_FMT_USG, q + 1 + half, half, NULL) == 0)
+    {
+      p = gcry_mpi_ec_get_mpi ("p", ctx, 1);
+      pt = gcry_mpi_point_new (0);
+    }
+  if (p != NULL && pt != NULL && gcry_mpi_cmp (x, p) < 0
+      && gcry_mpi_cmp (y, p) < 0)
+    {
+      gcry_mpi_point_set (pt, x, y, GCRYMPI_CONST_ONE);
+      ok = gcry_mpi_ec_curve_point (pt, ctx);
+    }
+  gcry_mpi_point_release (pt);
+  gcry_mpi_release (x);
+  gcry_mpi_release (y);
+  gcry_mpi_release (p);
+  gcry_ctx_release (ctx);
+  return ok;
+}
+
+/* The sizes in backend.h are FIPS 203's; a libgcrypt that disagrees is a
+   build error and not a handshake that fails.  */
+typedef char mlkem_sizes_agree
+  [(GQB_MLKEM512_EK == GCRY_KEM_MLKEM512_PUBKEY_LEN
+    && GQB_MLKEM512_DK == GCRY_KEM_MLKEM512_SECKEY_LEN
+    && GQB_MLKEM512_CT == GCRY_KEM_MLKEM512_CIPHER_LEN
+    && GQB_MLKEM768_EK == GCRY_KEM_MLKEM768_PUBKEY_LEN
+    && GQB_MLKEM768_DK == GCRY_KEM_MLKEM768_SECKEY_LEN
+    && GQB_MLKEM768_CT == GCRY_KEM_MLKEM768_CIPHER_LEN
+    && GQB_MLKEM1024_EK == GCRY_KEM_MLKEM1024_PUBKEY_LEN
+    && GQB_MLKEM1024_DK == GCRY_KEM_MLKEM1024_SECKEY_LEN
+    && GQB_MLKEM1024_CT == GCRY_KEM_MLKEM1024_CIPHER_LEN
+    && GQB_MLKEM_SS == 32) ? 1 : -1];
+
+struct kem
+{
+  int algo;
+  size_t ek, dk, ct;
+};
+
+static const struct kem *
+kem_of (enum gqb_kem k)
+{
+  static const struct kem k512 = { GCRY_KEM_MLKEM512, GQB_MLKEM512_EK,
+                                   GQB_MLKEM512_DK, GQB_MLKEM512_CT };
+  static const struct kem k768 = { GCRY_KEM_MLKEM768, GQB_MLKEM768_EK,
+                                   GQB_MLKEM768_DK, GQB_MLKEM768_CT };
+  static const struct kem k1024 = { GCRY_KEM_MLKEM1024, GQB_MLKEM1024_EK,
+                                    GQB_MLKEM1024_DK, GQB_MLKEM1024_CT };
+
+  return k == GQB_MLKEM512 ? &k512 : k == GQB_MLKEM768 ? &k768
+         : k == GQB_MLKEM1024 ? &k1024 : NULL;
+}
+
+int
+gqb_kem_keypair (enum gqb_kem kid, uint8_t *ek, uint8_t *dk)
+{
+  const struct kem *k = kem_of (kid);
+  /* The coins of FIPS 203 (d and z).  Left to itself libgcrypt draws them at
+     its strongest level, for a key that may be long lived, which makes it
+     gather jitter entropy on every call: 2.4 milliseconds, more than the
+     rest of a handshake.  This key lasts one handshake, like the elliptic
+     curve key, which libgcrypt makes at the ordinary strong level, so draw
+     them at that.  */
+  uint8_t coins[2 * GCRY_KEM_MLKEM_RANDOM_LEN];
+  int failed;
+
+  if (k == NULL)
+    return GQ_ERR_UNSUPPORTED;
+  failed = gqb_random (coins, sizeof coins, 0) != GQ_OK
+           || gcry_kem_genkey (k->algo, ek, k->ek, dk, k->dk, coins,
+                               sizeof coins);
+  gq_wipe (coins, sizeof coins);
+  return failed ? GQ_ERR_CRYPTO : GQ_OK;
+}
+
+int
+gqb_kem_encap (enum gqb_kem kid, const uint8_t *ek, uint8_t *ct, uint8_t *ss)
+{
+  const struct kem *k = kem_of (kid);
+
+  if (k == NULL)
+    return GQ_ERR_UNSUPPORTED;
+  return gcry_kem_encap (k->algo, ek, k->ek, ct, k->ct, ss, GQB_MLKEM_SS,
+                         NULL, 0) ? GQ_ERR_CRYPTO : GQ_OK;
+}
+
+int
+gqb_kem_decap (enum gqb_kem kid, const uint8_t *dk, const uint8_t *ct,
+               uint8_t *ss)
+{
+  const struct kem *k = kem_of (kid);
+
+  if (k == NULL)
+    return GQ_ERR_UNSUPPORTED;
+  return gcry_kem_decap (k->algo, dk, k->dk, ct, k->ct, ss, GQB_MLKEM_SS,
+                         NULL, 0) ? GQ_ERR_CRYPTO : GQ_OK;
+}

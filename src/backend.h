@@ -146,4 +146,79 @@ int gqb_aead_open (gqb_aead *a, const uint8_t *nonce, const void *aad,
 int gqb_hp_mask (gqb_hp *h, const uint8_t sample[GQ_HP_SAMPLE_LEN],
                  uint8_t mask[GQ_HP_MASK_LEN]);
 
+
+/* ---- Key exchange ---- */
+
+/* The curves of the key_share groups.  Sizes in bytes, which every backend
+   agrees on because they are what goes on the wire: an X25519 key (public
+   and secret) and its shared secret are 32; a NIST curve's public key is the
+   uncompressed SEC1 point (0x04, x, y: 65 and 97), its secret the scalar
+   (32 and 48) and its shared secret the x coordinate (32 and 48).  */
+enum gqb_curve
+{
+  GQB_CURVE_X25519 = 1,
+  GQB_CURVE_P256,
+  GQB_CURVE_P384
+};
+
+/* A key pair.  The scalar of X25519 is the 32 bytes RFC 7748 clamps when it
+   is used.  */
+int gqb_ec_keypair (enum gqb_curve c, uint8_t *pub, uint8_t *sec);
+
+/* The server's half: make an ephemeral key pair, write its public key to PUB
+   and the shared secret with PEER to SHARED.  A NIST curve's PEER has been
+   checked with gqb_ec_point_ok by the caller; an X25519 result of all zeros
+   is rejected by the caller, not here.  GQ_ERR_CRYPTO if PEER is not
+   acceptable.  */
+int gqb_ec_encap (enum gqb_curve c, const uint8_t *peer, uint8_t *pub,
+                  uint8_t *shared);
+
+/* The client's half: the shared secret of the scalar SEC and PEER.  */
+int gqb_ec_decap (enum gqb_curve c, const uint8_t *sec, const uint8_t *peer,
+                  uint8_t *shared);
+
+/* Is Q (the size of a public key of C) a point of the curve, in the
+   uncompressed form with both coordinates less than the field's prime
+   (RFC 8446 section 4.2.8.2)?  For a NIST curve only: X25519 takes every 32
+   bytes.  Nonzero if so.  An unchecked point is an invalid-curve attack, so
+   this is asked whatever library does the multiplication.  */
+int gqb_ec_point_ok (enum gqb_curve c, const uint8_t *q);
+
+/* ML-KEM (FIPS 203).  Sizes: the encapsulation key, the decapsulation key
+   (the expanded form of 2400 bytes for ML-KEM-768, not the 64-byte seed),
+   the ciphertext, and a shared secret of 32.  */
+enum gqb_kem
+{
+  GQB_MLKEM512 = 1,
+  GQB_MLKEM768,
+  GQB_MLKEM1024
+};
+
+#define GQB_MLKEM512_EK 800
+#define GQB_MLKEM512_DK 1632
+#define GQB_MLKEM512_CT 768
+#define GQB_MLKEM768_EK 1184
+#define GQB_MLKEM768_DK 2400
+#define GQB_MLKEM768_CT 1088
+#define GQB_MLKEM1024_EK 1568
+#define GQB_MLKEM1024_DK 3168
+#define GQB_MLKEM1024_CT 1568
+#define GQB_MLKEM_SS 32
+
+/* A key pair.  The key lasts one handshake, like the elliptic curve key, so
+   a backend draws its randomness at the ordinary strong level
+   (gqb_random with KEY zero) and not at its strongest: with libgcrypt that
+   is the difference between microseconds and a jitter entropy gathering of
+   2.4 milliseconds a call.  */
+int gqb_kem_keypair (enum gqb_kem k, uint8_t *ek, uint8_t *dk);
+
+/* Encapsulate to EK: the ciphertext into CT and the secret into SS.  */
+int gqb_kem_encap (enum gqb_kem k, const uint8_t *ek, uint8_t *ct,
+                   uint8_t *ss);
+
+/* Decapsulate CT with DK.  A forged ciphertext yields an unrelated secret
+   (implicit rejection) and not an error.  */
+int gqb_kem_decap (enum gqb_kem k, const uint8_t *dk, const uint8_t *ct,
+                   uint8_t *ss);
+
 #endif /* QUICKSTEP_BACKEND_H */

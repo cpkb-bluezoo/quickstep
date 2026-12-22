@@ -22,57 +22,52 @@
 
 #include <string.h>
 
-#include <gcrypt.h>
-
 #include <quickstep/status.h>
 #include <quickstep/crypto.h>
 #include <quickstep/kx.h>
 
+#include "backend.h"
+
 #define TRY(expr) do { int r_ = (expr); if (r_ != GQ_OK) return r_; } while (0)
 
 /* Description of a group as its classical and post-quantum halves.  The
-   pure ML-KEM groups have no classical half: ec_algo is 0 and its sizes
+   pure ML-KEM groups have no classical half: curve is 0 and its sizes
    are 0, which makes join and split below copy it as an empty part.  */
 struct group
 {
   uint16_t id;
-  int ec_algo;			/* gcry_kem algo, 0 if none.  */
-  const char *curve;		/* libgcrypt curve name of a NIST curve.  */
+  enum gqb_curve curve;		/* 0 if none.  */
   size_t ec_pub, ec_sec;	/* Point (or X25519 key) and scalar sizes.  */
-  size_t ec_raw, ec_out;	/* Raw KEM shared size, and bytes we keep.  */
+  size_t ec_out;		/* Bytes of the classical shared secret.  */
   int is_x25519;
-  int kem_algo;			/* ML-KEM algo, 0 if none.  */
+  enum gqb_kem kem;		/* 0 if none.  */
   size_t kem_pub, kem_sec, kem_ct;
   int pq_first;			/* Wire and secret order (RFC 10024).  */
 };
 
-#define MLKEM_SS 32
+#define MLKEM_SS GQB_MLKEM_SS
+
+#define KEM512 GQB_MLKEM512, GQB_MLKEM512_EK, GQB_MLKEM512_DK, GQB_MLKEM512_CT
+#define KEM768 GQB_MLKEM768, GQB_MLKEM768_EK, GQB_MLKEM768_DK, GQB_MLKEM768_CT
+#define KEM1024 GQB_MLKEM1024, GQB_MLKEM1024_EK, GQB_MLKEM1024_DK, \
+                GQB_MLKEM1024_CT
 
 static const struct group groups[] = {
-  { GQ_GROUP_X25519, GCRY_KEM_RAW_X25519, NULL, 32, 32, 32, 32, 1,
+  { GQ_GROUP_X25519, GQB_CURVE_X25519, 32, 32, 32, 1,
     0, 0, 0, 0, 0 },
-  { GQ_GROUP_SECP256R1, GCRY_KEM_RAW_P256R1, "NIST P-256", 65, 32, 65, 32, 0,
+  { GQ_GROUP_SECP256R1, GQB_CURVE_P256, 65, 32, 32, 0,
     0, 0, 0, 0, 0 },
-  { GQ_GROUP_SECP384R1, GCRY_KEM_RAW_P384R1, "NIST P-384", 97, 48, 97, 48, 0,
+  { GQ_GROUP_SECP384R1, GQB_CURVE_P384, 97, 48, 48, 0,
     0, 0, 0, 0, 0 },
-  { GQ_GROUP_X25519_MLKEM768, GCRY_KEM_RAW_X25519, NULL, 32, 32, 32, 32, 1,
-    GCRY_KEM_MLKEM768, GCRY_KEM_MLKEM768_PUBKEY_LEN,
-    GCRY_KEM_MLKEM768_SECKEY_LEN, GCRY_KEM_MLKEM768_CIPHER_LEN, 1 },
-  { GQ_GROUP_SECP256R1_MLKEM768, GCRY_KEM_RAW_P256R1, "NIST P-256", 65, 32, 65, 32, 0,
-    GCRY_KEM_MLKEM768, GCRY_KEM_MLKEM768_PUBKEY_LEN,
-    GCRY_KEM_MLKEM768_SECKEY_LEN, GCRY_KEM_MLKEM768_CIPHER_LEN, 0 },
-  { GQ_GROUP_SECP384R1_MLKEM1024, GCRY_KEM_RAW_P384R1, "NIST P-384", 97, 48, 97, 48, 0,
-    GCRY_KEM_MLKEM1024, GCRY_KEM_MLKEM1024_PUBKEY_LEN,
-    GCRY_KEM_MLKEM1024_SECKEY_LEN, GCRY_KEM_MLKEM1024_CIPHER_LEN, 0 },
-  { GQ_GROUP_MLKEM512, 0, NULL, 0, 0, 0, 0, 0,
-    GCRY_KEM_MLKEM512, GCRY_KEM_MLKEM512_PUBKEY_LEN,
-    GCRY_KEM_MLKEM512_SECKEY_LEN, GCRY_KEM_MLKEM512_CIPHER_LEN, 0 },
-  { GQ_GROUP_MLKEM768, 0, NULL, 0, 0, 0, 0, 0,
-    GCRY_KEM_MLKEM768, GCRY_KEM_MLKEM768_PUBKEY_LEN,
-    GCRY_KEM_MLKEM768_SECKEY_LEN, GCRY_KEM_MLKEM768_CIPHER_LEN, 0 },
-  { GQ_GROUP_MLKEM1024, 0, NULL, 0, 0, 0, 0, 0,
-    GCRY_KEM_MLKEM1024, GCRY_KEM_MLKEM1024_PUBKEY_LEN,
-    GCRY_KEM_MLKEM1024_SECKEY_LEN, GCRY_KEM_MLKEM1024_CIPHER_LEN, 0 }
+  { GQ_GROUP_X25519_MLKEM768, GQB_CURVE_X25519, 32, 32, 32, 1,
+    KEM768, 1 },
+  { GQ_GROUP_SECP256R1_MLKEM768, GQB_CURVE_P256, 65, 32, 32, 0,
+    KEM768, 0 },
+  { GQ_GROUP_SECP384R1_MLKEM1024, GQB_CURVE_P384, 97, 48, 48, 0,
+    KEM1024, 0 },
+  { GQ_GROUP_MLKEM512, 0, 0, 0, 0, 0, KEM512, 0 },
+  { GQ_GROUP_MLKEM768, 0, 0, 0, 0, 0, KEM768, 0 },
+  { GQ_GROUP_MLKEM1024, 0, 0, 0, 0, 0, KEM1024, 0 }
 };
 
 static const struct group *
@@ -109,7 +104,7 @@ gq_kx_shared_len (unsigned group)
 {
   const struct group *g = find_group (group);
 
-  return g ? g->ec_out + (g->kem_algo ? MLKEM_SS : 0) : 0;
+  return g ? g->ec_out + (g->kem ? MLKEM_SS : 0) : 0;
 }
 
 void
@@ -128,64 +123,16 @@ all_zero (const uint8_t *p, size_t n)
   return acc == 0;
 }
 
-/* The peer's point on a NIST curve must be a point of that curve, in the
-   uncompressed form with both coordinates reduced (RFC 8446 section
-   4.2.8.2).  libgcrypt's ECDH takes whatever it is given before 1.12.4 and
-   an unchecked point is an invalid-curve attack, so it is checked here
-   whatever the version.  X25519 accepts every 32 bytes and its low-order
-   results are caught after the fact (ec_extract).  */
+/* The classical shared secret as TLS wants it.  The all-zero result a
+   low-order X25519 point produces is refused (RFC 7748 section 6.1, RFC 8446
+   section 7.4.2).  Whether a NIST curve's point is on the curve is asked
+   before the multiplication, whatever library does it, since an unchecked
+   point is an invalid-curve attack; X25519 accepts every 32 bytes.  */
 static int
-ec_peer_ok (const struct group *g, const uint8_t *q)
+ec_check_secret (const struct group *g, const uint8_t *ss)
 {
-  gcry_ctx_t ctx = NULL;
-  gcry_mpi_t x = NULL, y = NULL, p = NULL;
-  gcry_mpi_point_t pt = NULL;
-  size_t c = (g->ec_pub - 1) / 2;
-  int ok = 0;
-
-  if (g->curve == NULL)
-    return 1;
-  if (q[0] != 0x04 || gcry_mpi_ec_new (&ctx, NULL, g->curve))
-    return 0;
-  if (gcry_mpi_scan (&x, GCRYMPI_FMT_USG, q + 1, c, NULL) == 0
-      && gcry_mpi_scan (&y, GCRYMPI_FMT_USG, q + 1 + c, c, NULL) == 0)
-    {
-      p = gcry_mpi_ec_get_mpi ("p", ctx, 1);
-      pt = gcry_mpi_point_new (0);
-    }
-  if (p != NULL && pt != NULL && gcry_mpi_cmp (x, p) < 0
-      && gcry_mpi_cmp (y, p) < 0)
-    {
-      gcry_mpi_point_set (pt, x, y, GCRYMPI_CONST_ONE);
-      ok = gcry_mpi_ec_curve_point (pt, ctx);
-    }
-  gcry_mpi_point_release (pt);
-  gcry_mpi_release (x);
-  gcry_mpi_release (y);
-  gcry_mpi_release (p);
-  gcry_ctx_release (ctx);
-  return ok;
-}
-
-/* ECDH half: the classical shared secret from KEM raw output.  For the
-   NIST curves libgcrypt returns the whole point (0x04 x y); TLS wants x
-   alone (RFC 8446 section 7.4.2).  X25519 outputs are checked for the
-   all-zero result produced by low-order points.  */
-static int
-ec_extract (const struct group *g, const uint8_t *raw, uint8_t *out)
-{
-  if (g->is_x25519)
-    {
-      if (all_zero (raw, 32))
-        return GQ_ERR_CRYPTO;
-      memcpy (out, raw, 32);
-    }
-  else
-    {
-      if (raw[0] != 0x04)
-        return GQ_ERR_CRYPTO;
-      memcpy (out, raw + 1, g->ec_out);
-    }
+  if (g->is_x25519 && all_zero (ss, 32))
+    return GQ_ERR_CRYPTO;
   return GQ_OK;
 }
 
@@ -235,30 +182,16 @@ gq_kx_generate (unsigned group, gq_kx_key *key)
   TRY (gq_crypto_init ());
 
   {
-    uint8_t ec_pub[97], pq_pub[GCRY_KEM_MLKEM1024_PUBKEY_LEN];
+    uint8_t ec_pub[97], pq_pub[GQB_MLKEM1024_EK];
 
     memset (key, 0, sizeof *key);
     key->group = g->id;
-    if (g->ec_algo
-        && gcry_kem_keypair (g->ec_algo, ec_pub, g->ec_pub, key->secret,
-                             g->ec_sec))
+    if (g->curve && gqb_ec_keypair (g->curve, ec_pub, key->secret) != GQ_OK)
       return GQ_ERR_CRYPTO;
-    if (g->kem_algo)
+    if (g->kem)
       {
-        /* The coins of FIPS 203 (d and z).  Left to itself libgcrypt draws
-           them at its strongest level, for a key that may be long lived,
-           which makes it gather jitter entropy on every call: 2.4
-           milliseconds, more than the rest of a handshake.  This key lasts
-           one handshake, like the elliptic curve key above, which libgcrypt
-           makes at the ordinary strong level, so draw them at that.  */
-        uint8_t coins[2 * GCRY_KEM_MLKEM_RANDOM_LEN];
-        int failed = gq_random (coins, sizeof coins) != GQ_OK
-                     || gcry_kem_genkey (g->kem_algo, pq_pub, g->kem_pub,
-                                         key->secret + g->ec_sec, g->kem_sec,
-                                         coins, sizeof coins);
-
-        gq_wipe (coins, sizeof coins);
-        if (failed)
+        if (gqb_kem_keypair (g->kem, pq_pub, key->secret + g->ec_sec)
+            != GQ_OK)
           {
             gq_kx_key_wipe (key);
             return GQ_ERR_CRYPTO;
@@ -281,8 +214,8 @@ gq_kx_classical_of (const gq_kx_key *hybrid, unsigned group, gq_kx_key *out)
     return GQ_ERR_INVAL;
   h = find_group (hybrid->group);
   p = find_group (group);
-  if (h == NULL || p == NULL || h->kem_algo == 0 || h->ec_algo == 0
-      || p->kem_algo != 0 || p->ec_algo != h->ec_algo)
+  if (h == NULL || p == NULL || h->kem == 0 || h->curve == 0
+      || p->kem != 0 || p->curve != h->curve)
     return GQ_ERR_UNSUPPORTED;
   memset (out, 0, sizeof *out);
   out->group = p->id;
@@ -300,8 +233,8 @@ gq_kx_respond (unsigned group, const uint8_t *client_share,
                size_t *shared_len)
 {
   const struct group *g = find_group (group);
-  uint8_t ec_ct[97], ec_raw[97], ec_ss[48];
-  uint8_t pq_ct[GCRY_KEM_MLKEM1024_CIPHER_LEN], pq_ss[MLKEM_SS];
+  uint8_t ec_ct[97], ec_ss[48];
+  uint8_t pq_ct[GQB_MLKEM1024_CT], pq_ss[MLKEM_SS];
   const uint8_t *ec_peer, *pq_peer = NULL;
   int r = GQ_OK;
 
@@ -313,25 +246,28 @@ gq_kx_respond (unsigned group, const uint8_t *client_share,
   if (client_len != g->ec_pub + g->kem_pub)
     return GQ_ERR_ENCODING;
   if (cap < g->ec_pub + g->kem_ct
-      || shared_cap < g->ec_out + (g->kem_algo ? MLKEM_SS : 0))
+      || shared_cap < g->ec_out + (g->kem ? MLKEM_SS : 0))
     return GQ_ERR_BUFSIZE;
   TRY (gq_crypto_init ());
 
   split (g, client_share, g->ec_pub, g->kem_pub, &ec_peer, &pq_peer);
-  if (g->ec_algo)
+  if (g->curve)
     {
-      if (!ec_peer_ok (g, ec_peer))
+      if (!gqb_ec_point_ok (g->curve, ec_peer))
         return GQ_ERR_CRYPTO;		/* Not a valid point.  */
-      if (gcry_kem_encap (g->ec_algo, ec_peer, g->ec_pub, ec_ct, g->ec_pub,
-                          ec_raw, g->ec_raw, NULL, 0))
+      if (gqb_ec_encap (g->curve, ec_peer, ec_ct, ec_ss) != GQ_OK)
         return GQ_ERR_CRYPTO;		/* Not a valid point.  */
-      TRY (ec_extract (g, ec_raw, ec_ss));
+      r = ec_check_secret (g, ec_ss);
+      if (r != GQ_OK)
+        {
+          gq_wipe (ec_ss, sizeof ec_ss);
+          return r;
+        }
     }
 
-  if (g->kem_algo)
+  if (g->kem)
     {
-      if (gcry_kem_encap (g->kem_algo, pq_peer, g->kem_pub, pq_ct,
-                          g->kem_ct, pq_ss, MLKEM_SS, NULL, 0))
+      if (gqb_kem_encap (g->kem, pq_peer, pq_ct, pq_ss) != GQ_OK)
         r = GQ_ERR_CRYPTO;
       else
         {
@@ -347,9 +283,8 @@ gq_kx_respond (unsigned group, const uint8_t *client_share,
   if (r == GQ_OK)
     {
       *server_len = g->ec_pub + g->kem_ct;
-      *shared_len = g->ec_out + (g->kem_algo ? MLKEM_SS : 0);
+      *shared_len = g->ec_out + (g->kem ? MLKEM_SS : 0);
     }
-  gq_wipe (ec_raw, sizeof ec_raw);
   gq_wipe (ec_ss, sizeof ec_ss);
   gq_wipe (pq_ss, sizeof pq_ss);
   return r;
@@ -361,7 +296,7 @@ gq_kx_complete (const gq_kx_key *key, const uint8_t *server_share,
                 size_t *shared_len)
 {
   const struct group *g;
-  uint8_t ec_raw[97], ec_ss[48], pq_ss[MLKEM_SS];
+  uint8_t ec_ss[48], pq_ss[MLKEM_SS];
   const uint8_t *ec_peer, *pq_peer = NULL;
   int r = GQ_OK;
 
@@ -373,28 +308,32 @@ gq_kx_complete (const gq_kx_key *key, const uint8_t *server_share,
     return GQ_ERR_UNSUPPORTED;
   if (server_len != g->ec_pub + g->kem_ct)
     return GQ_ERR_ENCODING;
-  if (shared_cap < g->ec_out + (g->kem_algo ? MLKEM_SS : 0))
+  if (shared_cap < g->ec_out + (g->kem ? MLKEM_SS : 0))
     return GQ_ERR_BUFSIZE;
   TRY (gq_crypto_init ());
 
   split (g, server_share, g->ec_pub, g->kem_ct, &ec_peer, &pq_peer);
-  if (g->ec_algo)
+  if (g->curve)
     {
-      if (!ec_peer_ok (g, ec_peer))
+      if (!gqb_ec_point_ok (g->curve, ec_peer))
         return GQ_ERR_CRYPTO;		/* Not a valid point.  */
-      if (gcry_kem_decap (g->ec_algo, key->secret, g->ec_sec, ec_peer,
-                          g->ec_pub, ec_raw, g->ec_raw, NULL, 0))
+      if (gqb_ec_decap (g->curve, key->secret, ec_peer, ec_ss) != GQ_OK)
         return GQ_ERR_CRYPTO;
-      TRY (ec_extract (g, ec_raw, ec_ss));
+      r = ec_check_secret (g, ec_ss);
+      if (r != GQ_OK)
+        {
+          gq_wipe (ec_ss, sizeof ec_ss);
+          return r;
+        }
     }
 
-  if (g->kem_algo)
+  if (g->kem)
     {
       /* ML-KEM decapsulation never fails on a well-sized ciphertext:
          a forged one yields an unrelated secret (implicit rejection),
          which then fails the Finished check.  */
-      if (gcry_kem_decap (g->kem_algo, key->secret + g->ec_sec, g->kem_sec,
-                          pq_peer, g->kem_ct, pq_ss, MLKEM_SS, NULL, 0))
+      if (gqb_kem_decap (g->kem, key->secret + g->ec_sec, pq_peer, pq_ss)
+          != GQ_OK)
         r = GQ_ERR_CRYPTO;
       else
         join (g, shared, ec_ss, g->ec_out, pq_ss, MLKEM_SS);
@@ -402,8 +341,7 @@ gq_kx_complete (const gq_kx_key *key, const uint8_t *server_share,
   else
     memcpy (shared, ec_ss, g->ec_out);
   if (r == GQ_OK)
-    *shared_len = g->ec_out + (g->kem_algo ? MLKEM_SS : 0);
-  gq_wipe (ec_raw, sizeof ec_raw);
+    *shared_len = g->ec_out + (g->kem ? MLKEM_SS : 0);
   gq_wipe (ec_ss, sizeof ec_ss);
   gq_wipe (pq_ss, sizeof pq_ss);
   return r;

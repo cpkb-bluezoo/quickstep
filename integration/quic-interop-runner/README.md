@@ -197,10 +197,13 @@ names contain `text`.
 The `rebind` case of `smoke.sh` stands in for the runner's `rebind-port`
 test, which the simulator does and the endpoint needs no test case for: it
 puts `rebind_relay.py` between the client and the server, so that the
-server hears the client from a new port after every 20 datagrams, three
+server hears the client from a new port after every 5 datagrams, three
 times in a transfer, and checks that the transfer finishes and that the
-server validated and moved to each new port. It needs `python3` and is
-left out without it.
+server validated and moved to each new port. The interval is short because
+a client that downloads sends little: with ACK_FREQUENCY it acknowledges
+once in many packets, and an interval of 20 left the case failing, for want
+of a third port change, in about two runs in three. It needs `python3` and
+is left out without it.
 
 ## The workflow
 

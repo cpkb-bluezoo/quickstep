@@ -239,7 +239,7 @@ case_ ipv4 handshake 127.0.0.1 small
 # times in the course of a transfer.  Needs python3 for the relay.
 RELAYPY=$ORIG/rebind_relay.py
 if command -v python3 >/dev/null 2>&1 && [ -f "$RELAYPY" ]; then
-  RELAY=20
+  RELAY=5
   case_ rebind transfer 127.0.0.1 big
   RELAY=
 fi
