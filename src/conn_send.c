@@ -1492,6 +1492,26 @@ window_limited (gq_conn *c)
   return 0;
 }
 
+/* Whether data queued on a stream is held back by the peer's flow control,
+   the stream's or the connection's.  The sender has something to send and
+   would be sending it: what it sends is the path's or the peer's window's
+   rate, not the application's.  */
+static int
+flow_control_holds (const gq_conn *c)
+{
+  size_t i;
+
+  for (i = 0; i < c->n_streams; i++)
+    {
+      const stream *st = c->streams[i];
+
+      if (st->has_send && st->s.len + st->s.base > st->s.sent
+          && (st->s.sent >= st->s.max_data || c->data_sent >= c->max_data_peer))
+        return 1;
+    }
+  return 0;
+}
+
 /* Report what is holding data back, and what is not any longer.  Looked at
    when a send ends without a datagram, which is when something is held.  */
 static void
@@ -1563,8 +1583,12 @@ conn_build_datagram (gq_conn *c, uint64_t now, uint8_t *out, size_t cap,
     {
       c->send_blocked = (uint8_t) window_limited (c);
       /* Nothing more to send, and the window not in the way: what goes out
-         now says nothing of what the path can carry.  */
-      if (!c->send_blocked || cong_wants_app_limited (&c->cc))
+         now says nothing of what the path can carry.  Data that the peer's
+         flow control holds back is something to send: a controller that
+         waits for the rate to stop growing (BBR's Startup) would otherwise
+         never see a sample that counts.  */
+      if ((!c->send_blocked && !flow_control_holds (c))
+          || cong_wants_app_limited (&c->cc))
         drate_on_app_limited (&c->dr, c->bytes_in_flight);
       log_blocked (c);
     }

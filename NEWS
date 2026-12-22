@@ -9,6 +9,12 @@ another port (nearly always) was never helped by it.  host_of says what the
 host part of an address is, and NEW_TOKEN tokens are bound to that; a Retry
 token is still bound to the whole address.  Without it nothing changes.
 
+** QUIC: BBR stayed in Startup, pacing at 2.77 times the bandwidth, when
+the peer's flow control (not the path) held a sender back: every rate sample
+was taken for application-limited, and the controller leaves Startup only
+on samples that are not.  Against go-x-net in the interop runner that meant
+4% of packets lost and 7.3 Mbit/s on a 10 Mbit/s link instead of 9.3.  Data
+held back by the peer's flow control now counts as something to send.
 ** QUIC: when a connection moved to another address, what was in flight on
 the old path went on holding space in the new congestion window, and its
 acknowledgement or loss went on measuring and adjusting it, which RFC 9000

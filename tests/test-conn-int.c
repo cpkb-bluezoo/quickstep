@@ -2939,7 +2939,7 @@ struct link_result
   unsigned drops;
   uint64_t delivered, lost;
   int state, full_bw, saw_probe_rtt, saw_up;
-  double max_bw;
+  double max_bw, pace;
   uint64_t min_rtt;
 };
 
@@ -2967,8 +2967,8 @@ link_tap (struct net *n, int from, const gq_path *to, void *user)
 /* ALGO sends BYTES over a link of 10 Mbit/s and 40 ms, with QUEUE bytes of
    queue, and LOSS percent of what is sent lost besides.  */
 static void
-bottleneck (int algo, size_t bytes, uint64_t queue, unsigned loss,
-            struct link_result *r)
+bottleneck_win (int algo, size_t bytes, uint64_t queue, unsigned loss,
+                uint64_t window, struct link_result *r)
 {
   gq_conn_config cfg;
   struct pair *p;
@@ -2979,6 +2979,12 @@ bottleneck (int algo, size_t bytes, uint64_t queue, unsigned loss,
   memset (&cfg, 0, sizeof cfg);
   memset (&w, 0, sizeof w);
   cfg.congestion_control = algo;
+  if (window)
+    {
+      /* A stream window the receiver does not grow.  */
+      cfg.initial_max_stream_data = window;
+      cfg.max_stream_data_ceiling = window;
+    }
   p = pair_new (&cfg, &cfg, 0, 1);
   w.p = p;
   p->net.latency = 20000;
@@ -3002,8 +3008,16 @@ bottleneck (int algo, size_t bytes, uint64_t queue, unsigned loss,
   r->saw_probe_rtt = w.saw_probe_rtt;
   r->saw_up = w.saw_up;
   r->max_bw = srv->cc.bbr.max_bw;
+  r->pace = srv->cc.bbr.pacing_rate;
   r->min_rtt = srv->cc.bbr.min_rtt_us;
   pair_free (p);
+}
+
+static void
+bottleneck (int algo, size_t bytes, uint64_t queue, unsigned loss,
+            struct link_result *r)
+{
+  bottleneck_win (algo, bytes, queue, loss, 0, r);
 }
 
 /* The same transfer by CUBIC and by BBR.  The link takes 1.25 bytes a
@@ -3043,6 +3057,37 @@ test_bbr_bottleneck (void)
   bottleneck (GQ_CC_BBR, 3000000, 120000, 1, &bbr_r);
   CHECK (bbr_r.time_us * 2 < cubic.time_us);
   CHECK (bbr_r.time_us < 2400000 * 150 / 100);
+}
+
+/* A sender held back by the peer's flow control, not by the path, is not
+   application-limited: the data is waiting and the rate it goes at is the
+   path's or the window's.  BBR leaves Startup when the rate stops growing,
+   which it never does if every sample is taken for application-limited, and
+   it then paces at 2.77 times the link until the queue overflows.  The
+   stream windows here run from below one bandwidth-delay product (50000
+   bytes) to twice it.  */
+static void
+test_bbr_flow_control_limited (void)
+{
+  static const uint64_t windows[] = { 30000, 60000, 100000 };
+  size_t i;
+
+  for (i = 0; i < sizeof windows / sizeof windows[0]; i++)
+    {
+      struct link_result r;
+
+      bottleneck_win (GQ_CC_BBR, 6000000, 120000, 0, windows[i], &r);
+      CHECK (r.full_bw);
+      CHECK (r.state != BBR_STARTUP);
+      /* Paced at what the path takes, not at the gain of Startup.  */
+      CHECK (r.pace < r.max_bw * 1.6);
+      CHECK_EQ (r.drops, 0);
+      if (windows[i] == 100000)
+        {
+          CHECK (r.max_bw > 1.25 * 0.97 && r.max_bw < 1.25 * 1.03);
+          CHECK (r.time_us < 4800000 * 112 / 100);
+        }
+    }
 }
 
 /* Long enough for the round trip time not to have been renewed for ten
@@ -5727,6 +5772,7 @@ main (void)
   test_delivery_rate_samples ();
   test_bbr_bottleneck ();
   test_bbr_probe_rtt ();
+  test_bbr_flow_control_limited ();
   test_token_after_migration ();
   test_keepalive ();
   test_key_update_interval ();

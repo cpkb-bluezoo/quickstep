@@ -1337,6 +1337,12 @@ datagram in a hundred does not slow it.  Pacing is at its own rate, not the
 window's.  The model is bounded in the short term after lossy rounds and in
 the long term after a probe that lost too much.
 
+A sender that has data queued but is held back by the peer's flow control, the
+stream's or the connection's, is not taken for application-limited: what it
+sends is what the path or the peer's window allows.  (Otherwise BBR would
+never leave Startup, which leaves only on samples that are not
+application-limited, and would pace at 2.77 times the bandwidth.)
+
 Two departures from the draft.  It gives no response to ECN: here a round trip
 that sees new CE marks lowers the short-term bounds as a lossy one does.
 And loss recovery here never finds that a loss was spurious, so the state the
