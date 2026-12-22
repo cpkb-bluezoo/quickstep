@@ -29,6 +29,7 @@
 #include <quickstep/record.h>
 
 #include "tls_int.h"
+#include "certcomp.h"
 
 #define TRY(expr) do { int r_ = (expr); if (r_ != GQ_OK) return r_; } while (0)
 
@@ -158,6 +159,43 @@ send_at (gq_tls *t, enum gq_level level, const gq_wbuf *w)
   if (gqi_tr_update (t, m) != GQ_OK)
     return gqi_fail (t, GQ_ALERT_INTERNAL_ERROR, GQ_ERR_CRYPTO);
   return GQ_OK;
+}
+
+/* Send the Certificate in W, as a CompressedCertificate (RFC 8879) if the
+   client offered an algorithm we have and that makes the message smaller:
+   what is compressed is its body, without the header.  The transcript, which
+   send_at feeds, has what was sent.  Anything that goes wrong in making the
+   compressed message sends the Certificate as it is.  */
+static int
+send_certificate (gq_tls *t, const gq_wbuf *w)
+{
+  uint8_t *block, *msg;
+  size_t body, cn = 0;
+  gq_wbuf cw;
+  int r;
+
+  if (t->cc_pick == 0 || gq_wbuf_status (w) != GQ_OK || w->len < 4 + 10)
+    return send_at (t, GQ_LEVEL_HANDSHAKE, w);
+  body = w->len - 4;
+  /* The CompressedCertificate is 8 octets longer than what it holds.  */
+  block = malloc (2 * body + 16);
+  if (block == NULL)
+    return send_at (t, GQ_LEVEL_HANDSHAKE, w);
+  msg = block + body;
+  if (gqi_certcomp_compress (t->cc_pick, w->p + 4, body, block, body - 9, &cn)
+      != GQ_OK)
+    {
+      free (block);
+      return send_at (t, GQ_LEVEL_HANDSHAKE, w);
+    }
+  gq_wbuf_init (&cw, msg, body + 16);
+  gq_build_compressed_certificate (&cw, t->cc_pick, body,
+                                   (gq_slice) { block, cn });
+  r = send_at (t, GQ_LEVEL_HANDSHAKE, &cw);
+  if (r == GQ_OK)
+    t->info.cert_compression = t->cc_pick;
+  free (block);
+  return r;
 }
 
 /* ------------------------------------------------------------------ */
@@ -420,7 +458,7 @@ send_flight (gq_tls *t, unsigned group, gq_slice kx)
       gq_wbuf_init (&w, buf, cap);
       gq_build_certificate (&w, (gq_slice) { NULL, 0 }, cr->chain,
                             cr->n_chain);
-      r = send_at (t, GQ_LEVEL_HANDSHAKE, &w);
+      r = send_certificate (t, &w);
     }
   if (r == GQ_OK && !t->resumed)
     {
@@ -769,6 +807,28 @@ on_client_hello (gq_tls *t, gq_slice msg, gq_slice body)
         t->rsl_own = GQ_RSL_MAX;
       t->info.record_send_limit = t->rsl_peer;
       t->info.record_recv_limit = t->rsl_own;
+    }
+  /* compress_certificate (RFC 8879): the list is read as strictly as any
+     other, and the first algorithm in it that we have is the one used.  */
+  t->cc_pick = 0;
+  t->info.cert_compression = 0;
+  if (gq_ext_find (ch.extensions, GQ_EXT_COMPRESS_CERTIFICATE, &v))
+    {
+      gq_slice cclist;
+      uint16_t ours[2];
+      size_t n_ours = gqi_certcomp_list (ours), a, b;
+
+      if (gq_compress_certificate_parse (v, &cclist) != GQ_OK)
+        return gqi_fail (t, GQ_ALERT_DECODE_ERROR, GQ_ERR_ENCODING);
+      if (!t->scfg.no_certificate_compression)
+        for (a = 0; a < cclist.len && t->cc_pick == 0; a += 2)
+          {
+            uint16_t alg = (uint16_t) ((cclist.data[a] << 8) | cclist.data[a + 1]);
+
+            for (b = 0; b < n_ours; b++)
+              if (ours[b] == alg)
+                t->cc_pick = alg;
+          }
     }
   if (gq_ext_find (ch.extensions, GQ_EXT_EARLY_DATA, &v))
     {

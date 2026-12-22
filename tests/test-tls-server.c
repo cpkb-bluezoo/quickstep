@@ -30,6 +30,7 @@
 # include <malloc.h>		/* mallinfo2.  */
 #endif
 #include "tst-util.h"
+#include "certcomp.h"
 
 #ifndef HAVE_GNUTLS
 
@@ -249,6 +250,14 @@ sink_for (struct end *e)
 }
 
 /* A pair under test: config templates the tests adjust.  */
+/* The server's Certificate, plain or, since the client offers it, compressed
+   (RFC 8879): either is the message that carries the chain.  */
+static int
+is_certificate (unsigned type)
+{
+  return type == GQ_HS_CERTIFICATE || type == GQ_HS_COMPRESSED_CERTIFICATE;
+}
+
 struct pair
 {
   struct end c, s;
@@ -1724,6 +1733,221 @@ test_record_size_limit (void)
   }
 }
 
+/* The message of TYPE among those the server sent at LEVEL: its body.  */
+static int
+sent_message (const struct end *e, enum gq_level level, unsigned type,
+              gq_slice *body)
+{
+  size_t off = 0;
+
+  while (off + 4 <= e->sent_len[level])
+    {
+      size_t n = ((size_t) e->sent[level][off + 1] << 16)
+                 | ((size_t) e->sent[level][off + 2] << 8)
+                 | e->sent[level][off + 3];
+
+      if (e->sent[level][off] == type)
+        {
+          body->data = e->sent[level] + off + 4;
+          body->len = n;
+          return 1;
+        }
+      off += 4 + n;
+    }
+  return 0;
+}
+
+/* The ClientHello's compress_certificate list, as the three arguments of
+   gq_compress_certificate_parse leave it, for the test to change in place.  */
+static uint8_t *
+cc_ext_value (uint8_t *ch, size_t n)
+{
+  gq_client_hello c;
+  gq_slice v;
+
+  CHECK_EQ (gq_client_hello_parse ((gq_slice) { ch + 4, n - 4 }, &c), GQ_OK);
+  CHECK (gq_ext_find (c.extensions, GQ_EXT_COMPRESS_CERTIFICATE, &v));
+  return ch + (size_t) (v.data - ch);
+}
+
+/* RFC 8879: a client that offers certificate compression is sent a
+   CompressedCertificate in place of the Certificate when it is smaller, one
+   that offers nothing we can use is sent the Certificate, and the extension
+   is read as strictly as any other.  */
+static void
+test_certificate_compression (void)
+{
+  static gq_slice dup[3];
+  gq_tls_credentials big;
+  uint8_t ch[8192], *v;
+  size_t n, i;
+  int have = gq_certcomp_available (GQ_CERTCOMP_BROTLI)
+             || gq_certcomp_available (GQ_CERTCOMP_ZLIB);
+  struct pair *p;
+  gq_slice body;
+
+  /* A chain of one certificate three times: a certificate is mostly random
+     numbers, and this is what it takes for there to be something to save.
+     Nothing here checks the chain.  */
+  for (i = 0; i < 3; i++)
+    dup[i] = ec_chain[0];
+  big = (gq_tls_credentials) { dup, 3, ec_key };
+
+  /* Offered and taken.  */
+  p = pair_new ();
+  p->sc.credentials = big;
+  pair_create (p);
+  n = client_hello (p, ch);
+  CHECK_EQ (feed_end (&p->s, GQ_LEVEL_INITIAL, ch, n, 0), GQ_OK);
+  CHECK_EQ (p->s.hs_seq[0], GQ_HS_ENCRYPTED_EXTENSIONS);
+  CHECK_EQ (p->s.hs_seq[1],
+            have ? GQ_HS_COMPRESSED_CERTIFICATE : GQ_HS_CERTIFICATE);
+  CHECK_EQ (p->s.hs_seq[2], GQ_HS_CERTIFICATE_VERIFY);
+  if (have)
+    {
+      uint16_t alg;
+      size_t ulen;
+      gq_slice comp;
+      uint8_t plain[8192], pm[8192];
+      gq_wbuf w;
+
+      CHECK (sent_message (&p->s, GQ_LEVEL_HANDSHAKE,
+                           GQ_HS_COMPRESSED_CERTIFICATE, &body));
+      CHECK_EQ (gq_compressed_certificate_parse (body, &alg, &ulen, &comp),
+                GQ_OK);
+      /* Brotli if we have it, since the client listed it first.  */
+      CHECK_EQ (alg, gq_certcomp_available (GQ_CERTCOMP_BROTLI)
+                     ? GQ_CERTCOMP_BROTLI : GQ_CERTCOMP_ZLIB);
+      /* It is the body of the Certificate message that was compressed, the
+         length is the body's, and it is smaller.  */
+      gq_wbuf_init (&w, pm, sizeof pm);
+      gq_build_certificate (&w, (gq_slice) { NULL, 0 }, dup, 3);
+      CHECK_EQ (ulen, w.len - 4);
+      CHECK (comp.len + 8 < w.len - 4);
+      CHECK_EQ (gqi_certcomp_decompress (alg, comp.data, comp.len, plain,
+                                         ulen), GQ_OK);
+      CHECK (memcmp (plain, pm + 4, ulen) == 0);
+      /* Not repeated in EncryptedExtensions (RFC 8446 section 4.2 does not
+         allow it there), which the client would refuse.  */
+      CHECK (sent_message (&p->s, GQ_LEVEL_HANDSHAKE,
+                           GQ_HS_ENCRYPTED_EXTENSIONS, &body));
+      {
+        gq_slice exts, none;
+
+        CHECK_EQ (gq_encrypted_extensions_parse (body, &exts), GQ_OK);
+        CHECK (!gq_ext_find (exts, GQ_EXT_COMPRESS_CERTIFICATE, &none));
+      }
+    }
+  pair_free (p);
+
+  /* A client that offers nothing: the Certificate.  */
+  p = pair_new ();
+  p->cc.no_certificate_compression = 1;
+  p->sc.credentials = big;
+  pair_create (p);
+  n = client_hello (p, ch);
+  {
+    gq_client_hello c;
+    gq_slice none;
+
+    CHECK_EQ (gq_client_hello_parse ((gq_slice) { ch + 4, n - 4 }, &c), GQ_OK);
+    CHECK (!gq_ext_find (c.extensions, GQ_EXT_COMPRESS_CERTIFICATE, &none));
+  }
+  CHECK_EQ (feed_end (&p->s, GQ_LEVEL_INITIAL, ch, n, 0), GQ_OK);
+  CHECK_EQ (p->s.hs_seq[1], GQ_HS_CERTIFICATE);
+  pair_free (p);
+
+  /* A server that will not: the Certificate, whatever is offered.  */
+  p = pair_new ();
+  p->sc.credentials = big;
+  p->sc.no_certificate_compression = 1;
+  pair_create (p);
+  n = client_hello (p, ch);
+  CHECK_EQ (feed_end (&p->s, GQ_LEVEL_INITIAL, ch, n, 0), GQ_OK);
+  CHECK_EQ (p->s.hs_seq[1], GQ_HS_CERTIFICATE);
+  pair_free (p);
+
+  if (!have)
+    return;
+
+  /* Algorithms we do not know, and only those: the Certificate.  */
+  p = pair_new ();
+  p->sc.credentials = big;
+  pair_create (p);
+  n = client_hello (p, ch);
+  v = cc_ext_value (ch, n);
+  CHECK_EQ (v[0], 2 * (gq_certcomp_available (GQ_CERTCOMP_BROTLI)
+                       + gq_certcomp_available (GQ_CERTCOMP_ZLIB)));
+  for (i = 1; i + 1 < (size_t) v[0] + 1; i += 2)
+    {
+      v[i] = 0;
+      v[i + 1] = (uint8_t) (0xf0 + i);
+    }
+  CHECK_EQ (feed_end (&p->s, GQ_LEVEL_INITIAL, ch, n, 0), GQ_OK);
+  CHECK_EQ (p->s.hs_seq[1], GQ_HS_CERTIFICATE);
+  pair_free (p);
+
+  /* zlib only, though Brotli is there: the server uses the one it was told.  */
+  if (gq_certcomp_available (GQ_CERTCOMP_ZLIB))
+    {
+      uint16_t alg;
+      size_t ulen;
+      gq_slice comp;
+
+      p = pair_new ();
+      p->sc.credentials = big;
+      pair_create (p);
+      n = client_hello (p, ch);
+      v = cc_ext_value (ch, n);
+      /* Make the first entry the last one's twin, so the list is zlib, zlib
+         whatever the order the client wrote it in.  */
+      for (i = 1; i + 1 < (size_t) v[0] + 1; i += 2)
+        {
+          v[i] = 0;
+          v[i + 1] = GQ_CERTCOMP_ZLIB;
+        }
+      CHECK_EQ (feed_end (&p->s, GQ_LEVEL_INITIAL, ch, n, 0), GQ_OK);
+      CHECK_EQ (p->s.hs_seq[1], GQ_HS_COMPRESSED_CERTIFICATE);
+      CHECK (sent_message (&p->s, GQ_LEVEL_HANDSHAKE,
+                           GQ_HS_COMPRESSED_CERTIFICATE, &body));
+      CHECK_EQ (gq_compressed_certificate_parse (body, &alg, &ulen, &comp),
+                GQ_OK);
+      CHECK_EQ (alg, GQ_CERTCOMP_ZLIB);
+      pair_free (p);
+    }
+
+  /* A list that is not one: decode_error, as for any extension.  */
+  p = pair_new ();
+  p->sc.credentials = big;
+  pair_create (p);
+  n = client_hello (p, ch);
+  v = cc_ext_value (ch, n);
+  v[0] = 0;				/* Empty, with bytes after it.  */
+  CHECK_EQ (feed_end (&p->s, GQ_LEVEL_INITIAL, ch, n, 0), GQ_ERR_ENCODING);
+  CHECK_EQ (p->s.alert, GQ_ALERT_DECODE_ERROR);
+  pair_free (p);
+
+  /* A client that sends a CompressedCertificate to a server, which never
+     asked for one: not a message the server is waiting for.  */
+  p = pair_new ();
+  p->sc.client_auth = GQ_CLIENT_AUTH_REQUIRED;
+  p->sc.client_trust = server_trust;
+  p->sc.credentials = big;
+  pair_create (p);
+  n = client_hello (p, ch);
+  CHECK_EQ (feed_end (&p->s, GQ_LEVEL_INITIAL, ch, n, 0), GQ_OK);
+  {
+    /* Brotli, one byte long, in one byte: whole, and no use to anyone.  */
+    uint8_t msg[13] = { GQ_HS_COMPRESSED_CERTIFICATE, 0, 0, 9,
+                        0, 2, 0, 0, 1, 0, 0, 1, 0xa5 };
+
+    CHECK_EQ (feed_end (&p->s, GQ_LEVEL_HANDSHAKE, msg, sizeof msg, 0),
+              GQ_ERR_PROTOCOL);
+    CHECK_EQ (p->s.alert, GQ_ALERT_UNEXPECTED_MESSAGE);
+  }
+  pair_free (p);
+}
+
 static void
 test_finished_failures (void)
 {
@@ -1853,7 +2077,7 @@ first_connection (gq_ticket_keys *keys, gq_tls_session *session,
   check_success (p);
   CHECK_EQ (p->c.info.resumed, 0);
   CHECK_EQ (p->c.n_tickets, 2);
-  CHECK (p->s.n_hs == 4 && p->s.hs_seq[1] == GQ_HS_CERTIFICATE);
+  CHECK (p->s.n_hs == 4 && is_certificate (p->s.hs_seq[1]));
   /* RFC 9001 section 4.1.3: tickets follow in 1-RTT, not after Finished at
      the Handshake level.  */
   CHECK_EQ (p->s.n_app, 2);
@@ -2390,7 +2614,7 @@ fallback_case (const char *what, gq_ticket_keys *server_keys,
   check_mirror (p);
   CHECK_EQ (p->c.info.resumed, 0);
   CHECK_EQ (p->s.info.resumed, 0);
-  CHECK (p->s.n_hs >= 4 && p->s.hs_seq[1] == GQ_HS_CERTIFICATE);
+  CHECK (p->s.n_hs >= 4 && is_certificate (p->s.hs_seq[1]));
   pair_free (p);
 }
 
@@ -2752,6 +2976,7 @@ main (void)
   test_client_hello_failures ();
   test_hrr_client_hello_failures ();
   test_record_size_limit ();
+  test_certificate_compression ();
   test_finished_failures ();
   test_mutations (1200);
   test_resumption_basic ();

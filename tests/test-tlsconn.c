@@ -44,8 +44,8 @@ main (void)
 
 static struct tst_cert ca, leaf;
 static gq_privkey *server_key;
-static uint8_t leaf_der[2048];
-static size_t leaf_len;
+static uint8_t leaf_der[2048], ca_der[2048];
+static size_t leaf_len, ca_len;
 static gq_trust *trust;
 
 static void
@@ -60,6 +60,10 @@ setup_fixtures (void)
   gnutls_x509_crt_export2 (leaf.crt, GNUTLS_X509_FMT_DER, &d);
   leaf_len = d.size;
   memcpy (leaf_der, d.data, d.size);
+  gnutls_free (d.data);
+  gnutls_x509_crt_export2 (ca.crt, GNUTLS_X509_FMT_DER, &d);
+  ca_len = d.size;
+  memcpy (ca_der, d.data, d.size);
   gnutls_free (d.data);
   gnutls_x509_privkey_export2_pkcs8 (leaf.key, GNUTLS_X509_FMT_PEM, NULL,
                                      GNUTLS_PKCS_PLAIN, &pem);
@@ -508,6 +512,8 @@ tc_run (struct tc_end *cl, struct tc_end *sv, size_t chunk)
    client taking messages of up to CLIENT_MAX bytes (0: the default), and
    fed in CHUNK byte pieces.  Returns the status of the exchange; on success
    data is exchanged each way to show the connection works.  */
+static int tc_compress;		/* tc_flight lets the client take compression.  */
+
 static int
 tc_flight (const struct tst_mlchain *ch, size_t client_max, size_t chunk)
 {
@@ -528,6 +534,7 @@ tc_flight (const struct tst_mlchain *ch, size_t client_max, size_t chunk)
   cc.server_name = "example.test";
   cc.trust = trust;
   cc.max_message_len = client_max;
+  cc.no_certificate_compression = !tc_compress;
   sc.credentials.chain = ch->chain;
   sc.credentials.n_chain = 2;
   sc.credentials.key = ch->key;
@@ -577,6 +584,7 @@ flights_over_tcp (int mode)
   static const size_t chunks[] = { 0, 1460, 17, 1 };
   static struct tst_mlchain ch;
   size_t i, k, cert;
+  int over;
 
   for (i = 0; i < 3; i++)
     {
@@ -594,6 +602,23 @@ flights_over_tcp (int mode)
       CHECK_EQ (tc_flight (&ch, cert - 4, 0), GQ_OK);
       CHECK_EQ (tc_flight (&ch, cert - 5, 0), GQ_ERR_PROTOCOL);
       CHECK_EQ (tc_flight (&ch, cert - 5, 1), GQ_ERR_PROTOCOL);
+
+      /* The same with compression: the chain goes through it whole, and the
+         limit is held to the length it expands to (RFC 8879 section 4), not
+         to what was on the wire, which is why it is bad_certificate and not
+         the oversize message of the case above.  */
+      tc_compress = 1;
+      /* With nothing built in there is nothing compressed, and it is the
+         oversize message of the case above.  */
+      over = gq_certcomp_available (GQ_CERTCOMP_BROTLI)
+             || gq_certcomp_available (GQ_CERTCOMP_ZLIB)
+             ? GQ_ERR_CERT : GQ_ERR_PROTOCOL;
+      for (k = 0; k < sizeof chunks / sizeof chunks[0]; k++)
+        CHECK_EQ (tc_flight (&ch, 0, chunks[k]), GQ_OK);
+      CHECK_EQ (tc_flight (&ch, cert - 4, 0), GQ_OK);
+      CHECK_EQ (tc_flight (&ch, cert - 5, 0), over);
+      CHECK_EQ (tc_flight (&ch, cert - 5, 1), over);
+      tc_compress = 0;
       tst_free_mldsa_chain (&ch);
     }
 }
@@ -624,47 +649,37 @@ rs_tap (int dir, const uint8_t *d, size_t n)
     }
 }
 
-/* A handshake and 40000 bytes each way, with the client offering CL and the
-   server configured with SV (0 for neither).  Returns the status; the ends
-   are left in *CL and *SV for the caller to look at, and freed by it.  */
+/* A handshake and 40000 bytes each way between a client and a server of the
+   given configurations, with the server's chain CHAIN (N certificates).
+   Returns the status of the handshake; the ends are left in *CL and *SV for
+   the caller to look at, and freed by it.  */
 static int
-rs_connect (unsigned cl_limit, unsigned sv_limit, struct tc_end *cl,
-            struct tc_end *sv)
+pair_connect (gq_tls_config *cc, gq_tls_server_config *sc,
+              const gq_slice *chain, size_t n_chain, struct tc_end *cl,
+              struct tc_end *sv)
 {
-  gq_tls_config cc;
-  gq_tls_server_config sc;
   gq_tlsconn_events ce, se;
-  gq_slice chain;
   static uint8_t msg[40000];
   size_t i;
   int r;
 
   memset (cl, 0, sizeof *cl);
   memset (sv, 0, sizeof *sv);
-  memset (&cc, 0, sizeof cc);
-  memset (&sc, 0, sizeof sc);
   memset (&ce, 0, sizeof ce);
   memset (&se, 0, sizeof se);
-  chain.data = leaf_der;
-  chain.len = leaf_len;
-  cc.server_name = "example.test";
-  cc.trust = trust;
-  cc.record_size_limit = cl_limit;
-  sc.credentials.chain = &chain;
-  sc.credentials.n_chain = 1;
-  sc.credentials.key = server_key;
-  sc.record_size_limit = sv_limit;
+  cc->server_name = "example.test";
+  cc->trust = trust;
+  sc->credentials.chain = chain;
+  sc->credentials.n_chain = n_chain;
+  sc->credentials.key = server_key;
   ce.user = cl;
   se.user = sv;
   ce.write = se.write = tc_write;
   ce.data = se.data = tc_data;
   ce.connected = se.connected = tc_connected;
   ce.closed = se.closed = tc_closed;
-  CHECK_EQ (gq_tlsconn_client_new (&cl->c, &cc, &ce), GQ_OK);
-  CHECK_EQ (gq_tlsconn_server_new (&sv->c, &sc, &se), GQ_OK);
-  rs_max[0] = rs_max[1] = 0;
-  rs_count[0] = rs_count[1] = 0;
-  tc_tap = rs_tap;
+  CHECK_EQ (gq_tlsconn_client_new (&cl->c, cc, &ce), GQ_OK);
+  CHECK_EQ (gq_tlsconn_server_new (&sv->c, sc, &se), GQ_OK);
   CHECK_EQ (gq_tlsconn_start (cl->c), GQ_OK);
   r = tc_run (cl, sv, 0);
   if (r == GQ_OK)
@@ -678,6 +693,30 @@ rs_connect (unsigned cl_limit, unsigned sv_limit, struct tc_end *cl,
       CHECK (sv->app.n == sizeof msg && memcmp (sv->app.p, msg, sizeof msg) == 0);
       CHECK (cl->app.n == sizeof msg && memcmp (cl->app.p, msg, sizeof msg) == 0);
     }
+  return r;
+}
+
+/* The same, for the record_size_limit tests: the client offering CL (0 for
+   nothing) and the server configured with SV, and the record sizes tapped.  */
+static int
+rs_connect (unsigned cl_limit, unsigned sv_limit, struct tc_end *cl,
+            struct tc_end *sv)
+{
+  gq_tls_config cc;
+  gq_tls_server_config sc;
+  gq_slice chain;
+  int r;
+
+  memset (&cc, 0, sizeof cc);
+  memset (&sc, 0, sizeof sc);
+  chain.data = leaf_der;
+  chain.len = leaf_len;
+  cc.record_size_limit = cl_limit;
+  sc.record_size_limit = sv_limit;
+  rs_max[0] = rs_max[1] = 0;
+  rs_count[0] = rs_count[1] = 0;
+  tc_tap = rs_tap;
+  r = pair_connect (&cc, &sc, &chain, 1, cl, sv);
   tc_tap = NULL;
   return r;
 }
@@ -760,6 +799,94 @@ test_record_size_limit (void)
   /* Not with QUIC, which has no records.  */
   bad.quic = 1;
   CHECK_EQ (gq_tlsconn_client_new (&none, &bad, &ev), GQ_ERR_INVAL);
+}
+
+/* ---- Certificate compression (RFC 8879) ---- */
+
+/* Bytes of records each side wrote, all of them: what the server's flight
+   weighs is what a smaller Certificate message saves.  */
+static size_t cc_bytes[2];
+
+static void
+cc_tap (int dir, const uint8_t *d, size_t n)
+{
+  (void) d;
+  cc_bytes[dir] += n;
+}
+
+/* A handshake with the server sending the chain leaf, CA (the CA's
+   certificate is left in so that there is something to compress: a chain of
+   one certificate of random numbers barely shrinks), and the client and
+   server either allowing compression or not.  */
+static int
+cc_connect (int client_off, int server_off, struct tc_end *cl,
+            struct tc_end *sv)
+{
+  gq_tls_config cc;
+  gq_tls_server_config sc;
+  gq_slice chain[2];
+  int r;
+
+  memset (&cc, 0, sizeof cc);
+  memset (&sc, 0, sizeof sc);
+  chain[0].data = leaf_der;
+  chain[0].len = leaf_len;
+  chain[1].data = ca_der;
+  chain[1].len = ca_len;
+  cc.no_certificate_compression = client_off;
+  sc.no_certificate_compression = server_off;
+  cc_bytes[0] = cc_bytes[1] = 0;
+  tc_tap = cc_tap;
+  r = pair_connect (&cc, &sc, chain, 2, cl, sv);
+  tc_tap = NULL;
+  return r;
+}
+
+static void
+test_certificate_compression (void)
+{
+  struct tc_end cl, sv;
+  unsigned want = 0;
+  size_t plain, packed;
+
+  if (gq_certcomp_available (GQ_CERTCOMP_BROTLI))
+    want = GQ_CERTCOMP_BROTLI;
+  else if (gq_certcomp_available (GQ_CERTCOMP_ZLIB))
+    want = GQ_CERTCOMP_ZLIB;
+
+  /* Neither side objects: the server's Certificate is compressed, and both
+     ends say so.  The data that follows is the proof that the transcript,
+     which the Finished messages sign, took the message as it was sent.  */
+  CHECK_EQ (cc_connect (0, 0, &cl, &sv), GQ_OK);
+  CHECK_EQ (cl.info.cert_compression, want);
+  CHECK_EQ (sv.info.cert_compression, want);
+  packed = cc_bytes[1];
+  rs_free (&cl, &sv);
+
+  /* The client takes none: nothing is compressed.  */
+  CHECK_EQ (cc_connect (1, 0, &cl, &sv), GQ_OK);
+  CHECK_EQ (cl.info.cert_compression, 0);
+  CHECK_EQ (sv.info.cert_compression, 0);
+  plain = cc_bytes[1];
+  rs_free (&cl, &sv);
+
+  /* The server sends it plain whatever the client would take.  */
+  CHECK_EQ (cc_connect (0, 1, &cl, &sv), GQ_OK);
+  CHECK_EQ (cl.info.cert_compression, 0);
+  CHECK_EQ (sv.info.cert_compression, 0);
+  /* The same flight, give or take the length of an ECDSA signature.  */
+  CHECK (cc_bytes[1] + 4 >= plain && plain + 4 >= cc_bytes[1]);
+  rs_free (&cl, &sv);
+
+  CHECK_EQ (cc_connect (1, 1, &cl, &sv), GQ_OK);
+  CHECK_EQ (cl.info.cert_compression + sv.info.cert_compression, 0);
+  rs_free (&cl, &sv);
+
+  /* The point of it: the server's flight is smaller.  */
+  if (want)
+    CHECK (packed + 100 < plain);
+  else
+    CHECK (packed + 4 >= plain && plain + 4 >= packed);
 }
 
 static void
@@ -1147,6 +1274,7 @@ main (void)
   test_rekey_by_count ();
   test_flights_over_tcp ();
   test_record_size_limit ();
+  test_certificate_compression ();
   test_coalesced_key_updates ();
   test_many_key_updates ();
   test_ccs_before_the_hello ();

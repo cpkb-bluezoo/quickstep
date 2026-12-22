@@ -23,6 +23,8 @@ libquickstep_la_SOURCES = \
   cc.h \
   rate.c \
   rate.h \
+  certcomp.c \
+  certcomp.h \
   bbr.c \
   bbr.h \
   qlog.c \
@@ -98,8 +100,8 @@ endif
 
 libquickstep_la_CPPFLAGS = -I$(top_srcdir)/include \
   -DLOCALEDIR=\"$(localedir)\"
-libquickstep_la_CFLAGS = $(STD_CFLAGS) $(WARN_CFLAGS) $(LIBGCRYPT_CFLAGS) $(GNUTLS_CFLAGS)
-libquickstep_la_LIBADD = $(LIBGCRYPT_LIBS) $(GNUTLS_LIBS) $(LTLIBINTL)
+libquickstep_la_CFLAGS = $(STD_CFLAGS) $(WARN_CFLAGS) $(LIBGCRYPT_CFLAGS) $(GNUTLS_CFLAGS) $(ZLIB_CFLAGS) $(BROTLI_CFLAGS)
+libquickstep_la_LIBADD = $(LIBGCRYPT_LIBS) $(GNUTLS_LIBS) $(ZLIB_LIBS) $(BROTLI_LIBS) $(LTLIBINTL)
 libquickstep_la_LDFLAGS = -version-info $(LIBQUICKSTEP_LTVERSION) \
   -export-symbols-regex '^gq_'
 

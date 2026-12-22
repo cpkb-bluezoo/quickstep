@@ -112,7 +112,10 @@ Requires libgcrypt >= 1.12 and, by default, GnuTLS >= 3.8.
   make
   make check
 
-Use --with-x509=no to build without certificate validation.  --with-crypto=gcrypt, the only crypto backend so far and the
+Use --with-x509=no to build without certificate validation.
+--with-compression=auto|zlib|brotli|zlib,brotli|no chooses which certificate
+compression algorithms (RFC 8879) are built in, from the system's zlib and
+Brotli; the default is every one that is found.  --with-crypto=gcrypt, the only crypto backend so far and the
 default, picks the library behind src/backend.h; see "Crypto backends" in
 the manual.  The build is expected to be free of compiler warnings.
 

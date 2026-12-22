@@ -126,6 +126,49 @@ AM_CONDITIONAL([X509_GNUTLS], [test "x$with_x509" = xgnutls])
 AM_CONDITIONAL([HAVE_X509], [test "x$with_x509" != xno])
 AM_CONDITIONAL([HAVE_GNUTLS], [test "x$with_x509" = xgnutls])
 
+dnl Certificate compression (RFC 8879).  The algorithms are other people's
+dnl libraries and are optional: an endpoint offers and uses only those built
+dnl in, and with none it does not offer the extension at all.  The default
+dnl is every one that is found; a list asks for exactly those and fails if
+dnl one is missing.  zstd is not done.
+AC_ARG_WITH([compression],
+  [AS_HELP_STRING([--with-compression=LIST],
+     [certificate compression algorithms to build in (RFC 8879): a
+      comma separated list of zlib and brotli, or no for none
+      @<:@default=every one found@:>@])],
+  [], [with_compression=auto])
+gq_zlib=no
+gq_brotli=no
+AS_CASE([$with_compression],
+  [auto],
+    [PKG_CHECK_MODULES([ZLIB], [zlib], [gq_zlib=yes], [:])
+     PKG_CHECK_MODULES([BROTLI], [libbrotlienc libbrotlidec], [gq_brotli=yes], [:])],
+  [no], [],
+  [gq_save_IFS=$IFS
+   IFS=,
+   for gq_alg in $with_compression; do
+     case $gq_alg in
+       zlib)
+         PKG_CHECK_MODULES([ZLIB], [zlib], [gq_zlib=yes],
+           [AC_MSG_ERROR([zlib was asked for with --with-compression and was not found])]) ;;
+       brotli)
+         PKG_CHECK_MODULES([BROTLI], [libbrotlienc libbrotlidec], [gq_brotli=yes],
+           [AC_MSG_ERROR([Brotli was asked for with --with-compression and was not found])]) ;;
+       *)
+         AC_MSG_ERROR([unknown certificate compression algorithm '$gq_alg' (known: zlib, brotli)]) ;;
+     esac
+   done
+   IFS=$gq_save_IFS])
+AS_IF([test "x$gq_zlib" = xyes],
+  [AC_DEFINE([GQ_HAVE_ZLIB], [1], [Define if zlib certificate compression is built in])])
+AS_IF([test "x$gq_brotli" = xyes],
+  [AC_DEFINE([GQ_HAVE_BROTLI], [1], [Define if Brotli certificate compression is built in])])
+COMPRESSION_PC_REQUIRES=
+AS_IF([test "x$gq_zlib" = xyes], [COMPRESSION_PC_REQUIRES="$COMPRESSION_PC_REQUIRES zlib"])
+AS_IF([test "x$gq_brotli" = xyes],
+  [COMPRESSION_PC_REQUIRES="$COMPRESSION_PC_REQUIRES libbrotlienc libbrotlidec"])
+AC_SUBST([COMPRESSION_PC_REQUIRES])
+
 dnl wolfSSL is an optional test dependency: an independent DTLS 1.3 peer for
 dnl the interoperability tests (integration/interop-dtls.sh).  The library itself
 dnl never uses it.

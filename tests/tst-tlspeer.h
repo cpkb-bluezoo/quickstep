@@ -36,6 +36,7 @@
 #include <quickstep/sign.h>
 
 #include "tst-util.h"
+#include "certcomp.h"
 
 #define FLIGHT_MAX 8
 
@@ -79,6 +80,13 @@ struct tst_peer
   unsigned hrr_group;
   int hrr_cookie;
   int request_cert;
+  /* RFC 8879: send the Certificate as a CompressedCertificate made with this
+     algorithm (0: plain).  COMPRESS_CLAIM is the uncompressed_length to say
+     (0: the true one), and COMPRESS_NOISE sends noise in place of the
+     compressed bytes.  An algorithm that is not built in gets noise too.  */
+  unsigned compress_alg;
+  size_t compress_claim;
+  int compress_noise;
   unsigned pick_suite;		/* 0: server preference.  */
   unsigned pick_group;		/* 0: the client's first offered share.  */
 
@@ -300,7 +308,30 @@ peer_handle_ch (struct tst_peer *p, const uint8_t *ch, size_t chlen,
 
   gq_wbuf_init (&w, buf, sizeof buf);
   gq_build_certificate (&w, (gq_slice) { NULL, 0 }, p->chain, p->n_chain);
-  peer_finish_wbuf (&w, hs, p->tr);
+  if (p->compress_alg)
+    {
+      /* The body of the message is what is compressed, without its header
+         (RFC 8879 section 4; the length is that of the body too).  */
+      uint8_t comp[sizeof buf], packed[sizeof buf];
+      size_t body = w.len - 4, cn = 0;
+      gq_wbuf w2;
+
+      if (p->compress_noise
+          || gqi_certcomp_compress ((uint16_t) p->compress_alg, buf + 4, body,
+                                    comp, sizeof comp, &cn) != GQ_OK)
+        {
+          cn = body < 64 ? body : 64;
+          memset (comp, 0xa5, cn);
+        }
+      gq_wbuf_init (&w2, packed, sizeof packed);
+      gq_build_compressed_certificate (&w2, (uint16_t) p->compress_alg,
+                                       p->compress_claim ? p->compress_claim
+                                                         : body,
+                                       (gq_slice) { comp, cn });
+      peer_finish_wbuf (&w2, hs, p->tr);
+    }
+  else
+    peer_finish_wbuf (&w, hs, p->tr);
 
   {
     uint8_t content[200], sig[GQ_SIGNATURE_MAX];

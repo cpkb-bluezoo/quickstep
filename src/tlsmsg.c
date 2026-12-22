@@ -527,6 +527,53 @@ gq_cert_entry_next (gq_slice *entries, gq_slice *cert, gq_slice *exts)
   return 1;
 }
 
+/* CertificateCompressionAlgorithms: a vector of uint16, two to 254 octets.  */
+int
+gq_compress_certificate_parse (gq_slice value, gq_slice *list)
+{
+  struct rd r = rd_of (value);
+
+  TRY (rd_vec (&r, 1, list));
+  TRY (rd_end (&r));
+  if (list->len < 2 || list->len > 254 || (list->len & 1) != 0)
+    return GQ_ERR_ENCODING;
+  return GQ_OK;
+}
+
+int
+gq_compressed_certificate_parse (gq_slice body, uint16_t *algorithm,
+                                 size_t *uncompressed_length,
+                                 gq_slice *compressed)
+{
+  struct rd r = rd_of (body);
+  unsigned alg;
+  unsigned long len;
+
+  TRY (rd_u16 (&r, &alg));
+  TRY (rd_uint (&r, 3, &len));
+  TRY (rd_vec (&r, 3, compressed));
+  TRY (rd_end (&r));
+  if (compressed->len == 0)		/* opaque<1..2^24-1>.  */
+    return GQ_ERR_ENCODING;
+  *algorithm = (uint16_t) alg;
+  *uncompressed_length = len;
+  return GQ_OK;
+}
+
+void
+gq_build_compressed_certificate (gq_wbuf *w, uint16_t algorithm,
+                                 size_t uncompressed_length,
+                                 gq_slice compressed)
+{
+  gq_wbuf_hs_open (w, GQ_HS_COMPRESSED_CERTIFICATE);
+  gq_wbuf_u16 (w, algorithm);
+  gq_wbuf_u24 (w, (unsigned long) uncompressed_length);
+  gq_wbuf_open (w, 3);
+  gq_wbuf_slice (w, compressed);
+  gq_wbuf_close (w);
+  gq_wbuf_close (w);
+}
+
 int
 gq_certificate_request_parse (gq_slice body, gq_slice *context,
                               gq_slice *exts)

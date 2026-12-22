@@ -61,6 +61,7 @@ enum gq_hs_type
   GQ_HS_CERTIFICATE_VERIFY = 15,
   GQ_HS_FINISHED = 20,
   GQ_HS_KEY_UPDATE = 24,
+  GQ_HS_COMPRESSED_CERTIFICATE = 25,
   GQ_HS_MESSAGE_HASH = 254
 };
 
@@ -70,6 +71,7 @@ enum gq_ext_type
   GQ_EXT_SUPPORTED_GROUPS = 10,
   GQ_EXT_SIGNATURE_ALGORITHMS = 13,
   GQ_EXT_ALPN = 16,
+  GQ_EXT_COMPRESS_CERTIFICATE = 27,
   GQ_EXT_RECORD_SIZE_LIMIT = 28,
   GQ_EXT_PRE_SHARED_KEY = 41,
   GQ_EXT_EARLY_DATA = 42,
@@ -138,6 +140,19 @@ int gq_certificate_parse (gq_slice body, gq_slice *context,
                           gq_slice *entries);
 int gq_cert_entry_next (gq_slice *entries, gq_slice *cert_der,
                         gq_slice *extensions);
+
+/* compress_certificate (RFC 8879 section 3): VALUE is the extension's data,
+   a vector of two to 254 octets, which is a whole number of uint16
+   algorithms.  LIST is those octets, read in pairs.  */
+int gq_compress_certificate_parse (gq_slice value, gq_slice *list);
+
+/* CompressedCertificate (RFC 8879 section 4): the algorithm, the length the
+   Certificate message will have once uncompressed, and the compressed bytes
+   (at least one).  The caller judges the length, which is only a number
+   here.  */
+int gq_compressed_certificate_parse (gq_slice body, uint16_t *algorithm,
+                                     size_t *uncompressed_length,
+                                     gq_slice *compressed);
 
 int gq_certificate_request_parse (gq_slice body, gq_slice *context,
                                   gq_slice *extensions);
@@ -282,6 +297,11 @@ void gq_build_server_hello (gq_wbuf *w, const gq_sh_params *p);
 void gq_build_encrypted_extensions (gq_wbuf *w, const gq_ext *exts, size_t n);
 void gq_build_certificate (gq_wbuf *w, gq_slice context,
                            const gq_slice *certs, size_t n);
+/* CompressedCertificate (RFC 8879), in place of a Certificate: see
+   gq_compressed_certificate_parse.  */
+void gq_build_compressed_certificate (gq_wbuf *w, uint16_t algorithm,
+                                      size_t uncompressed_length,
+                                      gq_slice compressed);
 void gq_build_certificate_verify (gq_wbuf *w, uint16_t scheme, gq_slice sig);
 void gq_build_finished (gq_wbuf *w, gq_slice verify);
 void gq_build_new_session_ticket (gq_wbuf *w, uint32_t lifetime,

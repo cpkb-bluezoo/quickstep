@@ -602,6 +602,113 @@ ready (void)
   return e;
 }
 
+/* The server's Certificate sent compressed (RFC 8879).  The test peer makes
+   the message and signs the transcript as the client must hold it, with the
+   CompressedCertificate in it, so the honest cases complete.  */
+static void
+test_compressed_certificate (void)
+{
+  struct env *e;
+  uint16_t algs[2];
+  size_t n = gqi_certcomp_list (algs), i;
+  int r;
+
+  for (i = 0; i < n; i++)
+    {
+      e = env_new ();
+      e->peer.compress_alg = algs[i];
+      env_create (e);
+      run_handshake (e, 0);
+      CHECK (e->lg.complete);
+      CHECK_EQ (e->lg.info.cert_compression, algs[i]);
+      check_keys_agree (e);
+      env_free (e);
+
+      /* In pieces the way the network may cut it.  */
+      e = env_new ();
+      e->peer.compress_alg = algs[i];
+      env_create (e);
+      run_handshake (e, 7);
+      CHECK (e->lg.complete);
+      CHECK_EQ (e->lg.info.cert_compression, algs[i]);
+      env_free (e);
+
+      /* One that says it is longer or shorter than it is: bad_certificate,
+         and so is one that says more than a message may hold (the limit is
+         that of a message that was not compressed).  The body is the request
+         context (1), the list (3) and the one certificate with its length
+         (3) and extensions (2).  */
+      {
+        const size_t body = 1 + 3 + 3 + leaf_len + 2;
+        const size_t claim[3] = { body + 1, body - 1, 0x00ffffff };
+        size_t k;
+
+        for (k = 0; k < 3; k++)
+          {
+            e = env_new ();
+            e->peer.compress_alg = algs[i];
+            e->peer.compress_claim = claim[k];
+            env_create (e);
+            env_start (e);
+            env_server (e);
+            feed_flight (e, GQ_LEVEL_INITIAL, &e->initial, 0);
+            r = feed_flight (e, GQ_LEVEL_HANDSHAKE, &e->hs, 0);
+            expect_fail (e, GQ_ERR_CERT, r, GQ_ALERT_BAD_CERTIFICATE);
+            env_free (e);
+          }
+      }
+
+      /* Noise where the compressed bytes should be.  */
+      e = env_new ();
+      e->peer.compress_alg = algs[i];
+      e->peer.compress_noise = 1;
+      env_create (e);
+      env_start (e);
+      env_server (e);
+      feed_flight (e, GQ_LEVEL_INITIAL, &e->initial, 0);
+      r = feed_flight (e, GQ_LEVEL_HANDSHAKE, &e->hs, 0);
+      expect_fail (e, GQ_ERR_CERT, r, GQ_ALERT_BAD_CERTIFICATE);
+      env_free (e);
+    }
+
+  /* An algorithm the client did not offer, or does not know: the extension
+     lists what it can take and nothing else is allowed (RFC 8879 section 4).
+     zstd is defined and is not offered.  */
+  {
+    static const unsigned bad[] = { GQ_CERTCOMP_ZSTD, 0x00ff, 0 + 4 };
+    size_t k;
+
+    for (k = 0; k < sizeof bad / sizeof bad[0]; k++)
+      {
+        e = env_new ();
+        e->peer.compress_alg = bad[k];
+        env_create (e);
+        env_start (e);
+        env_server (e);
+        feed_flight (e, GQ_LEVEL_INITIAL, &e->initial, 0);
+        r = feed_flight (e, GQ_LEVEL_HANDSHAKE, &e->hs, 0);
+        expect_fail (e, GQ_ERR_PROTOCOL, r, GQ_ALERT_ILLEGAL_PARAMETER);
+        env_free (e);
+      }
+  }
+
+  /* A client that offered nothing is not sent one, even of an algorithm it
+     has.  */
+  if (n)
+    {
+      e = env_new ();
+      e->cfg.no_certificate_compression = 1;
+      e->peer.compress_alg = algs[0];
+      env_create (e);
+      env_start (e);
+      env_server (e);
+      feed_flight (e, GQ_LEVEL_INITIAL, &e->initial, 0);
+      r = feed_flight (e, GQ_LEVEL_HANDSHAKE, &e->hs, 0);
+      expect_fail (e, GQ_ERR_PROTOCOL, r, GQ_ALERT_ILLEGAL_PARAMETER);
+      env_free (e);
+    }
+}
+
 static void
 test_certificate_failures (void)
 {
@@ -1453,6 +1560,7 @@ main (void)
   test_mtls (0);
   test_tickets_and_key_update ();
 
+  test_compressed_certificate ();
   test_certificate_failures ();
   test_signature_failures ();
   test_server_hello_failures ();

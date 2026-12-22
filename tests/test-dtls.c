@@ -32,6 +32,7 @@
 #include <quickstep/dtlshs.h>
 #include <quickstep/tlsmsg.h>
 #include <quickstep/crypto.h>
+#include <quickstep/tls.h>
 
 #include <time.h>
 
@@ -226,6 +227,7 @@ struct opts
   int no_server;		/* Do not create the server.  */
   int cookie;			/* Put gq_dtls_listen in front of it.  */
   unsigned client_rsl, server_rsl;	/* record_size_limit of each.  */
+  int no_compression;		/* The client allows no certificate compression.  */
 };
 
 static struct net *
@@ -262,6 +264,7 @@ net_new (const struct opts *o)
   cc.n_groups = o->n_cgroups;
   cc.resume = o->resume;
   cc.record_size_limit = o->client_rsl;
+  cc.no_certificate_compression = o->no_compression;
   if (o->client_id)
     {
       cc.client_chain = o->client_id->chain;
@@ -1118,6 +1121,7 @@ flights (int mode, int validate)
                 o.n_chain = 2;
                 o.no_validate = !validate;
                 o.cookie = cookie;
+                o.no_compression = 1;	/* The flight is meant to be big.  */
                 o.params.max_retransmits = 12;	/* Loss, not death.  */
                 n = net_new (&o);
                 n->reorder = modes[k].reorder;
@@ -1900,6 +1904,48 @@ test_cookie_age (void)
   net_free (n);
 }
 
+/* Certificate compression (RFC 8879) over DTLS: the CompressedCertificate
+   is a handshake message like any other, cut into fragments by the sender
+   and put together by the receiver, and the transcript keeps it as sent.
+   The chain is the same certificate three times, which is what it takes for
+   there to be something to save, so the client does not validate it.  */
+static void
+test_certificate_compression (void)
+{
+  static gq_slice dup[3];
+  struct opts o;
+  struct net *n;
+  unsigned want = 0;
+  size_t i;
+  int pass;
+
+  if (gq_certcomp_available (GQ_CERTCOMP_BROTLI))
+    want = GQ_CERTCOMP_BROTLI;
+  else if (gq_certcomp_available (GQ_CERTCOMP_ZLIB))
+    want = GQ_CERTCOMP_ZLIB;
+  for (i = 0; i < 3; i++)
+    dup[i] = fx_ec.chain[0];
+
+  /* Whole datagrams, then small ones so that the message is in pieces, and
+     the same with the client allowing none.  */
+  for (pass = 0; pass < 3; pass++)
+    {
+      memset (&o, 0, sizeof o);
+      o.chain = dup;
+      o.n_chain = 3;
+      o.no_validate = 1;
+      o.params.mtu = pass == 1 ? 256 : 0;
+      o.no_compression = pass == 2;
+      n = net_new (&o);
+      CHECK (handshake (n, 20000));
+      expect_ok (n);
+      CHECK_EQ (n->s[0].info.cert_compression, pass == 2 ? 0 : want);
+      CHECK_EQ (n->s[1].info.cert_compression, pass == 2 ? 0 : want);
+      exchange (n, 3, 1);
+      net_free (n);
+    }
+}
+
 /* record_size_limit (RFC 8449) for DTLS 1.3.  Every protected record each
    side writes keeps to what the other asked: the handshake fragments leave
    room for their 12 octet headers, an application datagram over the limit
@@ -2078,6 +2124,7 @@ main (void)
   test_alerts_by_type ();
   test_empty_send ();
   test_record_size_limit ();
+  test_certificate_compression ();
   TST_DONE ();
 }
 

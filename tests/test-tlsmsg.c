@@ -520,9 +520,95 @@ test_wbuf (void)
   CHECK_EQ (gq_wbuf_status (&w), GQ_ERR_INVAL);
 }
 
+/* compress_certificate and CompressedCertificate (RFC 8879).  */
+static void
+test_compressed_certificate (void)
+{
+  static const uint8_t data[5] = { 1, 2, 3, 4, 5 };
+  static const uint8_t want[] = {
+    25, 0, 0, 13,			/* CompressedCertificate, 13 bytes.  */
+    0, 2,				/* Brotli.  */
+    1, 2, 3,				/* Uncompressed length 0x010203.  */
+    0, 0, 5, 1, 2, 3, 4, 5		/* The compressed message.  */
+  };
+  uint8_t buf[64];
+  gq_wbuf w;
+  uint16_t alg = 0;
+  size_t ulen = 0;
+  gq_slice body, comp, list;
+
+  gq_wbuf_init (&w, buf, sizeof buf);
+  gq_build_compressed_certificate (&w, 2, 0x010203, sl (data, sizeof data));
+  CHECK_EQ (gq_wbuf_status (&w), GQ_OK);
+  CHECK_EQ (w.len, sizeof want);
+  CHECK (memcmp (buf, want, sizeof want) == 0);
+  body = sl (buf + 4, w.len - 4);
+  CHECK_EQ (gq_compressed_certificate_parse (body, &alg, &ulen, &comp), GQ_OK);
+  CHECK_EQ (alg, 2);
+  CHECK_EQ (ulen, 0x010203);
+  CHECK_EQ (comp.len, 5);
+  CHECK (memcmp (comp.data, data, 5) == 0);
+
+  /* A cut message, an empty one, and one with something after it.  */
+  CHECK_EQ (gq_compressed_certificate_parse (sl (buf + 4, 12), &alg, &ulen,
+                                             &comp), GQ_ERR_ENCODING);
+  CHECK_EQ (gq_compressed_certificate_parse (sl (buf + 4, 7), &alg, &ulen,
+                                             &comp), GQ_ERR_ENCODING);
+  CHECK_EQ (gq_compressed_certificate_parse (sl (buf + 4, 8), &alg, &ulen,
+                                             &comp), GQ_ERR_ENCODING);
+  buf[w.len] = 0;
+  CHECK_EQ (gq_compressed_certificate_parse (sl (buf + 4, w.len - 3), &alg,
+                                             &ulen, &comp), GQ_ERR_ENCODING);
+  /* A vector that claims more than there is, and one with nothing in it:
+     the compressed bytes are opaque<1..2^24-1>.  */
+  buf[4 + 7] = 6;
+  CHECK_EQ (gq_compressed_certificate_parse (body, &alg, &ulen, &comp),
+            GQ_ERR_ENCODING);
+  {
+    static const uint8_t empty[] = { 0, 2, 0, 0, 9, 0, 0, 0 };
+
+    CHECK_EQ (gq_compressed_certificate_parse (sl (empty, sizeof empty), &alg,
+                                               &ulen, &comp), GQ_ERR_ENCODING);
+  }
+
+  /* The extension: a list of algorithms behind a one octet length.  */
+  {
+    static const uint8_t two[] = { 4, 0, 2, 0, 1 };
+    static const uint8_t none[] = { 0 };
+    static const uint8_t odd[] = { 3, 0, 2, 0 };
+    static const uint8_t cut[] = { 4, 0, 2, 0 };
+    static const uint8_t extra[] = { 2, 0, 2, 9 };
+    uint8_t long_list[1 + 256];
+
+    CHECK_EQ (gq_compress_certificate_parse (sl (two, sizeof two), &list),
+              GQ_OK);
+    CHECK_EQ (list.len, 4);
+    CHECK (list.data[0] == 0 && list.data[1] == 2);
+    CHECK (list.data[2] == 0 && list.data[3] == 1);
+    CHECK_EQ (gq_compress_certificate_parse (sl (none, sizeof none), &list),
+              GQ_ERR_ENCODING);
+    CHECK_EQ (gq_compress_certificate_parse (sl (odd, sizeof odd), &list),
+              GQ_ERR_ENCODING);
+    CHECK_EQ (gq_compress_certificate_parse (sl (cut, sizeof cut), &list),
+              GQ_ERR_ENCODING);
+    CHECK_EQ (gq_compress_certificate_parse (sl (extra, sizeof extra), &list),
+              GQ_ERR_ENCODING);
+    /* 254 octets is the most the vector may hold, 256 are over it.  */
+    memset (long_list, 0, sizeof long_list);
+    long_list[0] = 254;
+    CHECK_EQ (gq_compress_certificate_parse (sl (long_list, 255), &list),
+              GQ_OK);
+    CHECK_EQ (list.len, 254);
+    long_list[0] = 255;
+    CHECK_EQ (gq_compress_certificate_parse (sl (long_list, 256), &list),
+              GQ_ERR_ENCODING);
+  }
+}
+
 int
 main (void)
 {
+  test_compressed_certificate ();
   test_framing ();
   test_client_hello ();
   test_hello_errors ();

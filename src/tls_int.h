@@ -134,6 +134,11 @@ struct gq_tls
   uint16_t rsl_own;			/* record_size_limit: ours, as sent (client:
 					   0 if not offered).  */
   uint16_t rsl_peer;			/* Server: the client's, 0 if none.  */
+  uint16_t cc_algs[2];			/* Certificate compression (RFC 8879),
+					   client: the algorithms offered, in
+					   order.  */
+  size_t n_cc;
+  uint16_t cc_pick;			/* Server: the one chosen, 0 if none.  */
   int early_accepted;
   int early_candidate;			/* Server: eligible, pending replay check.  */
   int hs_write_deferred;		/* Client: hold handshake write keys until

@@ -127,6 +127,19 @@ typedef struct gq_tls_secret
   uint8_t secret[GQ_MAX_HASH_LEN];
 } gq_tls_secret;
 
+/* Certificate compression algorithms (RFC 8879).  zstd is defined by the
+   RFC and not done here.  */
+enum gq_cert_compression
+{
+  GQ_CERTCOMP_ZLIB = 1,
+  GQ_CERTCOMP_BROTLI = 2,
+  GQ_CERTCOMP_ZSTD = 3
+};
+
+/* Whether ALG (an enum gq_cert_compression) was built in, which is a choice
+   made when the library was configured (--with-compression).  */
+int gq_certcomp_available (unsigned alg);
+
 /* Outcome of a completed handshake.  */
 typedef struct gq_tls_info
 {
@@ -158,6 +171,11 @@ typedef struct gq_tls_info
      content than the limit.  */
   uint16_t record_send_limit;
   uint16_t record_recv_limit;
+  /* Certificate compression (RFC 8879): the enum gq_cert_compression
+     algorithm the server's Certificate was sent with, the same for both
+     ends, or 0 if it was not compressed (or there was none: a resumed
+     session).  */
+  uint16_t cert_compression;
 } gq_tls_info;
 
 /* A session ticket received from the server, with the PSK derived for
@@ -324,6 +342,10 @@ typedef struct gq_tls_config
      offers it the server's reply is optional.  Refused with quic and
      also_tls12.  */
   unsigned record_size_limit;
+  /* Certificate compression (RFC 8879): by default a client offers the
+     algorithms built in (gq_certcomp_available) and accepts a compressed
+     Certificate from the server.  Set this to offer none.  */
+  int no_certificate_compression;
   /* DTLS (RFC 9147 for the 1.3 engine, RFC 6347 for the 1.2 engine of
      tls12.h): set by gq_dtls and gq_dtls12, not by applications.  For 1.3:
      version 0xfefc, the legacy_cookie field, no compatibility session ID,
@@ -401,6 +423,10 @@ typedef struct gq_tls_server_config
      whether this is set or not.  We never offer it unasked.  Refused with
      quic.  */
   unsigned record_size_limit;
+  /* Certificate compression (RFC 8879): by default a server compresses its
+     Certificate for a client that offered an algorithm built in, when that
+     makes the message smaller.  Set this to send it plain.  */
+  int no_certificate_compression;
   /* Resumption.  With a key ring the server issues stateless tickets
      after each handshake (TICKETS per handshake, default 2) valid for
      TICKET_LIFETIME seconds (default 86400, at most 604800) and accepts

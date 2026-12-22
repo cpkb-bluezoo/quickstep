@@ -1096,6 +1096,7 @@ fill_events (gq_conn_events *e, struct app *a)
 static const uint16_t *g_cgroups;
 static size_t g_n_cgroups;
 static const struct ident *g_server_ident;	/* NULL: fx_ec.  */
+static int g_no_cert_comp;	/* Neither end uses certificate compression.  */
 static const struct ident *g_client_ident;	/* NULL: no certificate.  */
 static int g_client_auth;	/* The server's gq_client_auth.  */
 static const gq_slice *g_server_chain;	/* With it: a longer chain.  */
@@ -1132,6 +1133,8 @@ pair_new (const gq_conn_config *ccfg, const gq_conn_config *scfg,
   p->scfg.credentials.key = (g_server_ident ? g_server_ident : &fx_ec)->key;
   p->scfg.alpn = alpn_list;
   p->scfg.n_alpn = 1;
+  p->ccfg.no_certificate_compression = g_no_cert_comp;
+  p->scfg.no_certificate_compression = g_no_cert_comp;
   if (g_client_ident)
     {
       p->ccfg.client_chain = g_client_ident->chain;
@@ -1238,6 +1241,8 @@ pair_new_admit (const gq_conn_config *ccfg, unsigned loss, uint32_t seed,
   p->scfg.credentials.key = fx_ec.key;
   p->scfg.alpn = alpn_list;
   p->scfg.n_alpn = 1;
+  p->ccfg.no_certificate_compression = g_no_cert_comp;
+  p->scfg.no_certificate_compression = g_no_cert_comp;
   if (g_client_ident)
     {
       p->ccfg.client_chain = g_client_ident->chain;
@@ -1577,6 +1582,9 @@ test_flight_cost (int mode)
   struct pair *p;
   gq_conn_config cfg;
 
+  /* What the flights cost is counted without certificate compression, which
+     would shrink them (and is tried at the end).  */
+  g_no_cert_comp = 1;
   for (v = 0; v < 2; v++)
     {
       memset (&cfg, 0, sizeof cfg);
@@ -1608,9 +1616,22 @@ test_flight_cost (int mode)
           CHECK (s >= 2.4 && s <= 2.6);
           CHECK (p->cli.connected && p->srv.connected);
           pair_free (p);
+
+          /* The same chain with compression, which the client offers and
+             the server takes.  The chain's size is made up with padding
+             (see tst-mldsa-cert.h), which compresses as real keys and
+             signatures do not, so only this is checked: that it completes
+             and takes no more round trips.  */
+          g_no_cert_comp = 0;
+          p = run_flight (&id, ch.chain, 2, &cfg, 0, 0, 1, 2000000, &c, &s);
+          CHECK (c <= 2.1);
+          CHECK (p->cli.connected && p->srv.connected);
+          pair_free (p);
+          g_no_cert_comp = 1;
           tst_free_mldsa_chain (&ch);
         }
     }
+  g_no_cert_comp = 0;
 }
 
 /* The limit itself.  The client's datagrams stop arriving after the first
@@ -1626,6 +1647,8 @@ test_flight_amplification (int mode)
   size_t i;
   int allow;
 
+  /* The flight is the whole chain, as it is without compression.  */
+  g_no_cert_comp = 1;
   for (allow = 1; allow <= 2; allow++)
     for (i = 0; i < 4; i++)
       {
@@ -1669,6 +1692,7 @@ test_flight_amplification (int mode)
         if (i < 3)
           tst_free_mldsa_chain (&ch);
       }
+  g_no_cert_comp = 0;
 }
 
 

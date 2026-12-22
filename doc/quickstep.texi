@@ -530,6 +530,7 @@ that everything excluded here is rejected.
 * Cipher suites::
 * TLS 1.2 hardening::
 * Record size limit::
+* Certificate compression::
 * DTLS 1.3::
 * DTLS 1.2::
 * QUIC policy::
@@ -774,6 +775,64 @@ are not limited.
 The wire format has been checked only by the library's own tests
 and by reading RFC 8449 and Hopf's implementation of it; it has not been run
 against another stack.
+
+@node Certificate compression
+@section Certificate compression
+@cindex certificate compression
+@cindex RFC 8879
+@cindex zlib
+@cindex Brotli
+
+A server's chain is most of what it sends in a handshake, and over QUIC it
+is what counts against the amplification limit before the client's address
+is validated.  Certificate compression (RFC 8879) lets the server send
+the chain compressed.  It is done in the TLS 1.3 engine, so it works for
+TLS (@code{gq_tlsconn}), DTLS 1.3 and QUIC alike.  TLS 1.2 and DTLS 1.2
+ignore the extension.
+
+Two algorithms are built in, both from system libraries (nothing is
+bundled): zlib and Brotli.  @command{configure} takes
+@option{--with-compression=LIST}, where LIST is @code{auto} (the default:
+every one that is found), @code{no}, or a comma separated list of
+@code{zlib} and @code{brotli}.  Asking for one that is not found is an
+error.  zstd, the
+RFC's third algorithm, is not done.  A library built with
+neither can still take the extension from a client, and ignores it.
+@code{gq_certcomp_available} says which are built in.
+
+By default a client offers the algorithms that are built in (Brotli first)
+and accepts a CompressedCertificate from the server, and a server compresses
+its Certificate for a client that offered one it has, choosing the first the
+client listed, but only when that makes the message smaller.  Set
+@code{no_certificate_compression} in @code{gq_tls_config} or
+@code{gq_tls_server_config} to offer none, or to send the Certificate as it
+is.  What was used is in @code{gq_tls_info.cert_compression}, the same on both
+ends: 0 if the Certificate was not compressed, or there was none because a
+session was resumed.  The extension is never repeated in
+EncryptedExtensions.
+
+A client refuses a CompressedCertificate with an algorithm it did not offer
+(@code{illegal_parameter}).  It refuses one that does not decompress to
+exactly the length it says, or says a length over @code{max_message_len}
+(the limit of any message, which a compressed one may not be used to get
+past), with @code{bad_certificate}, and it decompresses into a buffer of that
+length and no more.  The compressed bytes are the body of the Certificate
+message, without its four octet header, as Gumdrop and Hopf have it and
+as the RFC's text can be read; the transcript, which the Finished messages
+and CertificateVerify cover, has the CompressedCertificate as it was
+sent.
+
+Not done: compressing a client's certificate (a server's CertificateRequest
+does not offer the extension), zstd, and a cache of compressed chains,
+which would also allow a slower, tighter setting than the one used, which
+is zlib level 6 and Brotli quality 5.  On a set of real certificates from the
+system's trust store, in chains of two and three, those settings save about 15%
+and cost about 90 microseconds for each handshake; certificates are mostly
+key and signature, which do not compress, and the figure for a leaf with its
+names and extensions and an intermediate, which is more text, may be
+better.  ML-DSA chains, which are almost all key and signature, will save
+little.  The compression has been tested against the library's own
+client and server, and not against another stack.
 
 @node DTLS 1.3
 @section DTLS 1.3
@@ -2299,8 +2358,7 @@ client and server, in a separate repository or under @file{examples/}.
 
 Decided: nothing is vendored, gnulib included, if it can be avoided;
 portability shims are written here or taken from the system.  Open:
-Encrypted Client Hello and certificate compression, which Gumdrop has and
-are deferred here.  (The timer interface was
+Encrypted Client Hello, which Gumdrop has and is deferred here.  (The timer interface was
 decided: a ``next timeout'' query, for connections and endpoints alike.)
 
 Not implemented anywhere yet: the server's
@@ -2329,8 +2387,7 @@ plaintext IDs are not rotated for unlinkability.  Today a
 @code{gq_quiclb_config} is fixed for a connection's lifetime.
 
 @item
-Gaps found by comparing with Gumdrop and Hopf: certificate compression
-(RFC 8879); Encrypted Client Hello
+Gaps found by comparing with Gumdrop and Hopf: Encrypted Client Hello
 (RFC 9849) including rotation and DTLS; the server's preferred_address;
 asynchronous crypto offload; and a DANE/TLSA verifier.  The library also
 never sends STREAMS_BLOCKED, which RFC 9000 section 4.6 says an endpoint
@@ -2338,7 +2395,8 @@ unable to open a stream for the peer's limit should send (the state to do
 it is kept, but nothing sends it).
 Whether to send Retry by default is also open.  Done since: the QUIC
 keep-alive PING (@pxref{QUIC connections}), the streams-available event
-(@pxref{QUIC connections}), and segmentation offload, which the library
+(@pxref{QUIC connections}), certificate compression
+(@pxref{Certificate compression}), and segmentation offload, which the library
 leaves to the application and which @ref{Running a server} describes.
 @end itemize
 

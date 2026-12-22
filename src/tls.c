@@ -37,6 +37,7 @@
 #define TRY(expr) do { int r_ = (expr); if (r_ != GQ_OK) return r_; } while (0)
 
 #include "tls_int.h"
+#include "certcomp.h"
 
 /* ------------------------------------------------------------------ */
 /* Helpers                                                            */
@@ -333,6 +334,7 @@ gq_tls_client_new (gq_tls **out, const gq_tls_config *cfg,
                            ? GQ_RSL_MAX : cfg->record_size_limit);
   if (t->cfg.max_message_len == 0)
     t->cfg.max_message_len = 65536;
+  t->n_cc = cfg->no_certificate_compression ? 0 : gqi_certcomp_list (t->cc_algs);
 
   if (cfg->also_tls12)
     {
@@ -545,6 +547,17 @@ put_ch (gq_tls *t, gq_wbuf *w, int second, size_t *binders_off)
     {
       gq_wbuf_ext_open (w, GQ_EXT_RECORD_SIZE_LIMIT);
       gq_wbuf_u16 (w, t->rsl_own);
+      gq_wbuf_close (w);
+    }
+  if (t->n_cc)
+    {
+      size_t k;
+
+      gq_wbuf_ext_open (w, GQ_EXT_COMPRESS_CERTIFICATE);
+      gq_wbuf_open (w, 1);
+      for (k = 0; k < t->n_cc; k++)
+        gq_wbuf_u16 (w, t->cc_algs[k]);
+      gq_wbuf_close (w);
       gq_wbuf_close (w);
     }
   if (second && t->cookie_len && !t->dtls)
@@ -1234,6 +1247,47 @@ on_certificate (gq_tls *t, gq_slice msg, gq_slice body)
   return GQ_OK;
 }
 
+/* A CompressedCertificate (RFC 8879) in place of the Certificate.  It has to
+   be an algorithm we listed, and say how long the Certificate message body
+   will be, which is held to the limit of any message; the decompressed
+   bytes are exactly that long or the message is bad.  Then it is the
+   Certificate, as if it had come that way, except that the transcript has
+   the message as it was sent.  */
+static int
+on_compressed_certificate (gq_tls *t, gq_slice msg, gq_slice body)
+{
+  uint16_t alg;
+  size_t ulen, k;
+  gq_slice comp;
+  uint8_t *plain;
+  int r, offered = 0;
+
+  r = gq_compressed_certificate_parse (body, &alg, &ulen, &comp);
+  if (r != GQ_OK)
+    return gqi_fail_parse (t, r);
+  for (k = 0; k < t->n_cc; k++)
+    if (t->cc_algs[k] == alg)
+      offered = 1;
+  if (!offered)
+    return gqi_fail (t, GQ_ALERT_ILLEGAL_PARAMETER, GQ_ERR_PROTOCOL);
+  if (ulen == 0 || ulen > t->cfg.max_message_len)
+    return gqi_fail (t, GQ_ALERT_BAD_CERTIFICATE, GQ_ERR_CERT);
+  plain = malloc (ulen);
+  if (plain == NULL)
+    return gqi_fail (t, GQ_ALERT_INTERNAL_ERROR, GQ_ERR_NOMEM);
+  if (gqi_certcomp_decompress (alg, comp.data, comp.len, plain, ulen)
+      != GQ_OK)
+    {
+      free (plain);
+      return gqi_fail (t, GQ_ALERT_BAD_CERTIFICATE, GQ_ERR_CERT);
+    }
+  r = on_certificate (t, msg, (gq_slice) { plain, ulen });
+  free (plain);
+  if (r == GQ_OK)
+    t->info.cert_compression = alg;
+  return r;
+}
+
 /* Content signed by CertificateVerify (RFC 8446 section 4.4.3).  */
 size_t
 gqi_cv_content (uint8_t *out, int server, const uint8_t *th, size_t hlen)
@@ -1597,10 +1651,14 @@ dispatch (gq_tls *t, enum gq_level level, gq_slice msg)
         return on_certificate_request (t, msg, body);
       if (type == GQ_HS_CERTIFICATE)
         return on_certificate (t, msg, body);
+      if (type == GQ_HS_COMPRESSED_CERTIFICATE)
+        return on_compressed_certificate (t, msg, body);
       break;
     case ST_WAIT_CERT:
       if (type == GQ_HS_CERTIFICATE && level == GQ_LEVEL_HANDSHAKE)
         return on_certificate (t, msg, body);
+      if (type == GQ_HS_COMPRESSED_CERTIFICATE && level == GQ_LEVEL_HANDSHAKE)
+        return on_compressed_certificate (t, msg, body);
       break;
     case ST_WAIT_CV:
       if (type == GQ_HS_CERTIFICATE_VERIFY && level == GQ_LEVEL_HANDSHAKE)
