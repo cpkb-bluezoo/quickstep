@@ -21,6 +21,10 @@ lib_LTLIBRARIES = libquickstep.la
 libquickstep_la_SOURCES = \
   cc.c \
   cc.h \
+  rate.c \
+  rate.h \
+  bbr.c \
+  bbr.h \
   qlog.c \
   conn_qlog.c \
   qlog.h \

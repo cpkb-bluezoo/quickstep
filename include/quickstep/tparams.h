@@ -69,6 +69,12 @@ enum
   GQ_TP_MAX_DATAGRAM_FRAME_SIZE = 0x20
 };
 
+/* min_ack_delay (draft-ietf-quic-ack-frequency-14, section 3): the smallest
+   delay, in microseconds, the sender will take for the other's
+   acknowledgements.  The codepoint is provisional.  It does not fit in an
+   enum constant.  */
+#define GQ_TP_MIN_ACK_DELAY UINT32_C (0xff04de1b)
+
 typedef struct gq_cid
 {
   uint8_t len;
@@ -95,7 +101,8 @@ typedef struct gq_preferred_address
    which parameters were actually on the wire, and is what gq_tp_encode
    uses to decide what to send.  Bit N of PRESENT corresponds to
    parameter id N for ids below 32 (GQ_TP_MAX_DATAGRAM_FRAME_SIZE is
-   bit 0x20 and lives in PRESENT_HI as bit 0).  Use gq_tp_has and
+   bit 0x20 and lives in PRESENT_HI as bit 0, GQ_TP_MIN_ACK_DELAY as bit 1).
+   Use gq_tp_has and
    gq_tp_set_present rather than touching the masks directly.  */
 typedef struct gq_transport_params
 {
@@ -117,6 +124,7 @@ typedef struct gq_transport_params
   uint64_t max_ack_delay;		/* Milliseconds.  */
   uint64_t active_connection_id_limit;
   uint64_t max_datagram_frame_size;	/* 0 = DATAGRAM not supported.  */
+  uint64_t min_ack_delay;		/* Microseconds; see gq_tp_has.  */
   gq_preferred_address preferred_address;
   /* version_information (RFC 9368): the version in use and the versions
      the sender is willing to use.  */

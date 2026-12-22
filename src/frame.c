@@ -39,7 +39,8 @@ enum
   T_RETIRE_CONNECTION_ID = 0x19, T_PATH_CHALLENGE = 0x1a,
   T_PATH_RESPONSE = 0x1b, T_CONNECTION_CLOSE = 0x1c,
   T_CONNECTION_CLOSE_APP = 0x1d, T_HANDSHAKE_DONE = 0x1e,
-  T_DATAGRAM = 0x30, T_DATAGRAM_LEN = 0x31
+  T_DATAGRAM = 0x30, T_DATAGRAM_LEN = 0x31,
+  T_IMMEDIATE_ACK = 0x1f, T_ACK_FREQUENCY = 0xaf
 };
 
 #define STREAM_FIN 0x01
@@ -283,6 +284,17 @@ parse_one (struct cur *c, gq_frame *f)
 
     case T_HANDSHAKE_DONE:
       f->type = GQ_FRAME_HANDSHAKE_DONE;
+      return GQ_OK;
+
+    case T_ACK_FREQUENCY:
+      f->type = GQ_FRAME_ACK_FREQUENCY;
+      TRY (get_vi (c, &f->u.ack_frequency.seq));
+      TRY (get_vi (c, &f->u.ack_frequency.ack_eliciting_threshold));
+      TRY (get_vi (c, &f->u.ack_frequency.max_ack_delay));
+      return get_vi (c, &f->u.ack_frequency.reordering_threshold);
+
+    case T_IMMEDIATE_ACK:
+      f->type = GQ_FRAME_IMMEDIATE_ACK;
       return GQ_OK;
 
     case T_DATAGRAM:
@@ -552,6 +564,18 @@ gq_frame_write (const gq_frame *f, uint8_t *out, size_t outlen,
     case GQ_FRAME_DATAGRAM:
       TRY (put_vi (&w, T_DATAGRAM_LEN));
       TRY (put_slice (&w, &f->u.datagram.data));
+      break;
+
+    case GQ_FRAME_ACK_FREQUENCY:
+      TRY (put_vi (&w, T_ACK_FREQUENCY));
+      TRY (put_vi (&w, f->u.ack_frequency.seq));
+      TRY (put_vi (&w, f->u.ack_frequency.ack_eliciting_threshold));
+      TRY (put_vi (&w, f->u.ack_frequency.max_ack_delay));
+      TRY (put_vi (&w, f->u.ack_frequency.reordering_threshold));
+      break;
+
+    case GQ_FRAME_IMMEDIATE_ACK:
+      TRY (put_vi (&w, T_IMMEDIATE_ACK));
       break;
 
     default:

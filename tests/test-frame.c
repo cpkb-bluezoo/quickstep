@@ -163,6 +163,13 @@ on_frame (void *user, const gq_frame *f)
       logf_ (l, "\n");
       break;
     case GQ_FRAME_HANDSHAKE_DONE: logf_ (l, "HSDONE\n"); break;
+    case GQ_FRAME_ACK_FREQUENCY:
+      logf_ (l, "ACKFREQ %llu %llu %llu %llu\n", U (f->u.ack_frequency.seq),
+             U (f->u.ack_frequency.ack_eliciting_threshold),
+             U (f->u.ack_frequency.max_ack_delay),
+             U (f->u.ack_frequency.reordering_threshold));
+      break;
+    case GQ_FRAME_IMMEDIATE_ACK: logf_ (l, "IMMACK\n"); break;
     case GQ_FRAME_DATAGRAM:
       logf_ (l, "DGRAM ");
       log_hex (l, f->u.datagram.data);
@@ -260,6 +267,15 @@ build_corpus (uint8_t *out, size_t cap)
   f.type = GQ_FRAME_HANDSHAKE_DONE; EMIT ();
   memset (&f, 0, sizeof f);
   f.type = GQ_FRAME_DATAGRAM; f.u.datagram.data = d; EMIT ();
+  memset (&f, 0, sizeof f);
+  f.type = GQ_FRAME_ACK_FREQUENCY;
+  f.u.ack_frequency.seq = 7;
+  f.u.ack_frequency.ack_eliciting_threshold = 10;
+  f.u.ack_frequency.max_ack_delay = 25000;
+  f.u.ack_frequency.reordering_threshold = 3;
+  EMIT ();
+  memset (&f, 0, sizeof f);
+  f.type = GQ_FRAME_IMMEDIATE_ACK; EMIT ();
   return off;
 }
 
@@ -304,7 +320,7 @@ test_chunk_splits (void)
 
   CHECK (n > 100);
   CHECK_EQ (feed_chunked (corpus, n, n, &whole), GQ_OK);
-  CHECK (whole.count == 24);
+  CHECK (whole.count == 26);
 
   for (chunk = 1; chunk <= 64; chunk++)
     {
@@ -349,8 +365,11 @@ test_errors (void)
   /* ACK whose gap runs below zero.  */
   CHECK_EQ (parse_all ("020a00010a00""00", &left, &l), GQ_ERR_ENCODING);
   /* Reserved/unknown type.  */
-  CHECK_EQ (parse_all ("1f", &left, &l), GQ_ERR_ENCODING);
+  CHECK_EQ (parse_all ("20", &left, &l), GQ_ERR_ENCODING);
   CHECK_EQ (parse_all ("2f", &left, &l), GQ_ERR_ENCODING);
+  /* IMMEDIATE_ACK, and an ACK_FREQUENCY missing its last field.  */
+  CHECK_EQ (parse_all ("1f", &left, &l), GQ_OK);
+  CHECK_EQ (parse_all ("40af0709", &left, &l), GQ_NEED_MORE);
   /* Empty NEW_TOKEN.  */
   CHECK_EQ (parse_all ("0700", &left, &l), GQ_ERR_ENCODING);
   /* NEW_CONNECTION_ID with zero-length CID.  */

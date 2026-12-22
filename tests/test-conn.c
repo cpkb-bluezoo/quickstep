@@ -67,6 +67,7 @@ struct sbuf
   size_t out_total, out_done;	/* What we are sending on it.  */
   int out_fin;
   int closed;
+  int writable;			/* stream_writable events.  */
 };
 
 struct app
@@ -83,6 +84,7 @@ struct app
   gq_tls_info info;
   uint8_t token[512];
   size_t token_len;
+  uint32_t token_version;	/* That of the connection that gave it.  */
   int tokens;
   gq_tls_session sess;
   int have_sess;
@@ -166,7 +168,18 @@ struct net
   size_t mtu, mtu_then;
   uint64_t mtu_change_at;
   unsigned mtu_drops;
+  /* The local interface's limit (0: none): a datagram longer than that is
+     refused to the sender, as EMSGSIZE is, and never reaches the network.  */
+  size_t local_mtu;
+  unsigned emsgsize_hits, emsgsize_first_n;
+  size_t emsgsize_first;
   unsigned ce_every[2], ce_count[2];
+  /* A bottleneck link in each direction (from the client: 0, from the
+     server: 1): it carries LINK_RATE bytes a second, one datagram after
+     another, and holds QUEUE_LIMIT bytes of those waiting, dropping what
+     does not fit.  0: no limit.  */
+  uint64_t link_rate[2], queue_limit[2], link_free[2];
+  unsigned queue_drops;
   int hold;			/* Stash datagrams to EXT-0 instead of sending.  */
   int cross;			/* What is sent to L[2] arrives on L[0].  */
   struct pkt *held[8];
@@ -284,16 +297,23 @@ ev_stopped (void *u, uint64_t id, uint64_t err)
 }
 
 static void
+ev_writable (void *u, uint64_t id)
+{
+  sb_get (u, id)->writable++;
+}
+
+static void
 ev_stream_closed (void *u, uint64_t id)
 {
   sb_get (u, id)->closed = 1;
 }
 
 static void
-ev_new_token (void *u, const uint8_t *t, size_t n)
+ev_new_token (void *u, const uint8_t *t, size_t n, uint32_t version)
 {
   struct app *a = u;
 
+  a->token_version = version;
   CHECK (n <= sizeof a->token);
   memcpy (a->token, t, n);
   a->token_len = n;
@@ -657,6 +677,23 @@ enqueue (struct net *n, int from, const uint8_t *d, size_t len,
   p = &n->q[n->nq++];
   p->to = 1 - from;
   p->at = n->now + n->latency + (n->reorder && rnd (n) % 4 == 0 ? 7000 : 0);
+  if (n->link_rate[from])
+    {
+      uint64_t start = n->link_free[from] > n->now ? n->link_free[from]
+                                                    : n->now;
+      uint64_t waiting = (start - n->now) * n->link_rate[from] / 1000000;
+
+      if (n->queue_limit[from] && waiting + len > n->queue_limit[from])
+        {
+          n->nq--;
+          n->dropped++;
+          n->queue_drops++;
+          return;
+        }
+      n->link_free[from] = start + (uint64_t) len * 1000000
+                                   / n->link_rate[from];
+      p->at = n->link_free[from] + n->latency;
+    }
   p->len = len;
   p->from = src;
   p->has_from = has_from;
@@ -708,6 +745,15 @@ flush (struct net *n)
           if (len == 0)
             break;
           CHECK (len <= sizeof buf);
+          if (n->local_mtu && len > n->local_mtu)
+            {
+              if (n->emsgsize_hits++ == 0)
+                n->emsgsize_first = len;
+              if (len == n->emsgsize_first)
+                n->emsgsize_first_n++;
+              gq_conn_send_too_big (a->c, n->now, len);
+              continue;
+            }
           enqueue (n, s, buf, len, n->paths ? &to : NULL, ecn);
         }
     }
@@ -1006,6 +1052,7 @@ fill_events (gq_conn_events *e, struct app *a)
   e->stream_data = ev_data;
   e->stream_reset = ev_reset;
   e->stream_stopped = ev_stopped;
+  e->stream_writable = ev_writable;
   e->stream_closed = ev_stream_closed;
   e->closed = ev_closed;
   e->cid_issued = ev_cid;
@@ -1026,6 +1073,8 @@ fill_events (gq_conn_events *e, struct app *a)
 static const uint16_t *g_cgroups;
 static size_t g_n_cgroups;
 static const struct ident *g_server_ident;	/* NULL: fx_ec.  */
+static const struct ident *g_client_ident;	/* NULL: no certificate.  */
+static int g_client_auth;	/* The server's gq_client_auth.  */
 static const gq_slice *g_server_chain;	/* With it: a longer chain.  */
 static size_t g_server_n_chain;
 
@@ -1060,6 +1109,17 @@ pair_new (const gq_conn_config *ccfg, const gq_conn_config *scfg,
   p->scfg.credentials.key = (g_server_ident ? g_server_ident : &fx_ec)->key;
   p->scfg.alpn = alpn_list;
   p->scfg.n_alpn = 1;
+  if (g_client_ident)
+    {
+      p->ccfg.client_chain = g_client_ident->chain;
+      p->ccfg.n_client_chain = 1;
+      p->ccfg.client_key = g_client_ident->key;
+    }
+  if (g_client_auth)
+    {
+      p->scfg.client_auth = (enum gq_client_auth) g_client_auth;
+      p->scfg.client_trust = fx_trust;
+    }
   p->scfg.ticket_keys = g_ring;
   p->ccfg.resume = g_resume;
   p->ccfg.groups = g_cgroups;
@@ -1155,6 +1215,17 @@ pair_new_admit (const gq_conn_config *ccfg, unsigned loss, uint32_t seed,
   p->scfg.credentials.key = fx_ec.key;
   p->scfg.alpn = alpn_list;
   p->scfg.n_alpn = 1;
+  if (g_client_ident)
+    {
+      p->ccfg.client_chain = g_client_ident->chain;
+      p->ccfg.n_client_chain = 1;
+      p->ccfg.client_key = g_client_ident->key;
+    }
+  if (g_client_auth)
+    {
+      p->scfg.client_auth = (enum gq_client_auth) g_client_auth;
+      p->scfg.client_trust = fx_trust;
+    }
   p->scfg.ticket_keys = g_ring;
   p->ccfg.resume = g_resume;
   fill_events (&p->cev, &p->cli);
@@ -2288,6 +2359,66 @@ test_pacing (int algo)
   pair_free (p);
 }
 
+/* DATAGRAM frames are paced like stream data: queued all at once on a
+   connection whose window a transfer has opened, they are spread over the
+   round trip, not put on the wire in one burst (they come ahead of stream
+   data in a packet, but are as much a load on the path).  All arrive.  */
+static void
+test_pacing_datagrams (void)
+{
+  gq_conn_config cfg;
+  struct pair *p;
+  struct pace_obs obs;
+  gq_conn_stats st;
+  uint64_t id;
+  struct sbuf *s;
+  const size_t size = 1000000;
+  const int n = 150;
+  int i;
+
+  memset (&cfg, 0, sizeof cfg);
+  cfg.initial_max_data = 100u << 20;
+  cfg.initial_max_stream_data = 100u << 20;
+  cfg.max_datagram_frame_size = 1200;
+  cfg.datagram_queue = 400000;
+  p = pair_new (&cfg, &cfg, 0, 32);
+  p->net.latency = 50000;
+  p->srv.respond = size;
+  CHECK (run (&p->net, both_connected, 30000000));
+  run (&p->net, NULL, 500000);
+  CHECK_EQ (gq_conn_stream_open (p->cli.c, 1, &id), GQ_OK);
+  s = sb_get (&p->cli, id);
+  s->out_total = 10;
+  s->out_fin = 1;
+  CHECK (wait_for_stream (p, s, size, 120000000));
+  gq_conn_get_stats (p->srv.c, &st);
+  CHECK (st.cwnd > 100000);
+  run (&p->net, NULL, 2000000);
+  memset (&obs, 0, sizeof obs);
+  obs.armed = 1;
+  p->net.tap = pace_tap;
+  p->net.tap_user = &obs;
+  for (i = 0; i < n; i++)
+    {
+      uint8_t buf[1000];
+      size_t k;
+
+      buf[0] = (uint8_t) (i >> 8);
+      buf[1] = (uint8_t) i;
+      for (k = 2; k < sizeof buf; k++)
+        buf[k] = (uint8_t) ((size_t) i * 5 + k);
+      CHECK_EQ (gq_conn_datagram_send (p->srv.c, buf, sizeof buf, &id),
+                GQ_OK);
+    }
+  run (&p->net, NULL, 3000000);
+  CHECK_EQ (p->cli.dg_recv, n);
+  CHECK_EQ (p->cli.dg_bad, 0);
+  CHECK_EQ (obs.over, 0);
+  CHECK (obs.max_run >= 2);
+  CHECK_EQ (p->cli.bad + p->srv.bad, 0);
+  pair_free (p);
+}
+
 static int
 one_stream_done (struct net *n)
 {
@@ -2358,6 +2489,7 @@ test_tokens (void)
   CHECK_EQ (p->cli.tokens, 1);
   memcpy (token, p->cli.token, p->cli.token_len);
   tl = p->cli.token_len;
+  cfg.version = p->cli.token_version;
   saved = p->keys;
   pair_free (p);
   /* With Retry required, a NEW_TOKEN from before skips the Retry.  */
@@ -2391,6 +2523,165 @@ test_tokens (void)
   exchange (q);
   CHECK (q->net.replies >= 1);
   pair_free (q);
+}
+
+/* The host part of the test addresses: four bytes of IP, two of port.  */
+static size_t
+test_host_of (void *user, const uint8_t *addr, size_t len, uint8_t *out)
+{
+  (void) user;
+  if (len < 2)
+    return 0;
+  memcpy (out, addr, len - 2);
+  return len - 2;
+}
+
+/* A NEW_TOKEN is good for the client's host, wherever its port is now; a
+   Retry token is good for the one address it was sent to.  */
+static void
+test_token_host (void)
+{
+  struct pair *p, *q;
+  uint8_t token[512];
+  size_t tl;
+  gq_token_keys saved;
+  gq_conn_config cfg;
+
+  memset (&cfg, 0, sizeof cfg);
+  cfg.wall_seconds = sim_wall;
+  p = pair_new_admit (&cfg, 0, 35, 0, NULL, 0);
+  p->net.admit.host_of = test_host_of;
+  exchange (p);
+  run (&p->net, NULL, 1000000);
+  CHECK_EQ (p->cli.tokens, 1);
+  memcpy (token, p->cli.token, p->cli.token_len);
+  tl = p->cli.token_len;
+  cfg.version = p->cli.token_version;
+  saved = p->keys;
+  pair_free (p);
+  /* The same host from another port: no Retry.  */
+  q = pair_new_admit (&cfg, 0, 36, 1, token, tl);
+  q->keys = saved;
+  q->net.admit.host_of = test_host_of;
+  q->net.addr[5] ^= 1;
+  exchange (q);
+  CHECK_EQ (q->net.replies, 0);
+  pair_free (q);
+  /* Another host is still refused.  */
+  q = pair_new_admit (&cfg, 0, 37, 1, token, tl);
+  q->keys = saved;
+  q->net.admit.host_of = test_host_of;
+  q->net.addr[3] = 9;
+  exchange (q);
+  CHECK (q->net.replies >= 1);
+  pair_free (q);
+  /* A Retry token is not given the same latitude: the port counts.  */
+  q = pair_new_admit (&cfg, 0, 38, 1, NULL, 0);
+  q->net.admit.host_of = test_host_of;
+  {
+    uint8_t d1[1500], retry[1500], again[1500];
+    size_t l1, lr = 0, la;
+    gq_conn_accept acc;
+
+    CHECK_EQ (gq_conn_send (q->cli.c, q->net.now, d1, sizeof d1, &l1),
+              GQ_OK);
+    CHECK_EQ (gq_quic_admit (&q->keys, &q->net.admit, q->net.addr, 6, d1,
+                             l1, 1, retry, sizeof retry, &lr, &acc),
+              GQ_ADMIT_REPLY);
+    gq_conn_recv (q->cli.c, q->net.now, retry, lr);
+    CHECK_EQ (gq_conn_send (q->cli.c, q->net.now, again, sizeof again, &la),
+              GQ_OK);
+    CHECK_EQ (gq_quic_admit (&q->keys, &q->net.admit, q->net.addr, 6, again,
+                             la, 1, retry, sizeof retry, &lr, &acc),
+              GQ_ADMIT_ACCEPT);
+    CHECK (acc.validated);
+    q->net.addr[5] ^= 1;
+    CHECK_EQ (gq_quic_admit (&q->keys, &q->net.admit, q->net.addr, 6, again,
+                             la, 1, retry, sizeof retry, &lr, &acc),
+              GQ_ADMIT_REPLY);
+  }
+  pair_free (q);
+}
+
+/* A NEW_TOKEN is specific to the QUIC version of the connection that gave
+   it (RFC 9369 section 5): offered on a connection of the other version it
+   is not taken, and the client is made to prove its address again.  */
+static void
+test_token_version (uint32_t first, uint32_t second, int seed)
+{
+  struct pair *p, *q;
+  uint8_t token[512];
+  size_t tl;
+  gq_token_keys saved;
+  gq_conn_config cfg;
+
+  memset (&cfg, 0, sizeof cfg);
+  cfg.wall_seconds = sim_wall;
+  cfg.version = first;
+  p = pair_new_admit (&cfg, 0, seed, 0, NULL, 0);
+  exchange (p);
+  run (&p->net, NULL, 1000000);
+  CHECK_EQ (p->cli.tokens, 1);
+  memcpy (token, p->cli.token, p->cli.token_len);
+  tl = p->cli.token_len;
+  saved = p->keys;
+  pair_free (p);
+  /* The same version: taken.  */
+  cfg.version = first;
+  q = pair_new_admit (&cfg, 0, seed + 1, 1, token, tl);
+  q->keys = saved;
+  exchange (q);
+  CHECK_EQ (q->net.replies, 0);
+  pair_free (q);
+  /* The other: a Retry.  */
+  cfg.version = second;
+  q = pair_new_admit (&cfg, 0, seed + 2, 1, token, tl);
+  q->keys = saved;
+  exchange (q);
+  CHECK (q->net.replies >= 1);
+  pair_free (q);
+}
+
+/* A Retry token that comes back too late is not answered with a second
+   Retry, which a client takes no notice of: the connection is refused with
+   INVALID_TOKEN (RFC 9000 section 8.1.3), in an Initial packet the server
+   can protect without keeping anything.  */
+static void
+test_invalid_retry_token (uint32_t version)
+{
+  struct pair *p;
+  gq_conn_config cfg;
+  uint8_t d1[1500], retry[1500], again[1500], close_pkt[1500];
+  size_t l1, lr = 0, la, lc = 0;
+  gq_conn_accept acc;
+
+  memset (&cfg, 0, sizeof cfg);
+  cfg.version = version;
+  cfg.wall_seconds = sim_wall;
+  p = pair_new_admit (&cfg, 0, 39, 1, NULL, 0);
+  p->net.admit.retry_lifetime_s = 10;
+  CHECK_EQ (gq_conn_send (p->cli.c, p->net.now, d1, sizeof d1, &l1), GQ_OK);
+  CHECK_EQ (gq_quic_admit (&p->keys, &p->net.admit, p->net.addr, 6, d1, l1,
+                           100, retry, sizeof retry, &lr, &acc),
+            GQ_ADMIT_REPLY);
+  gq_conn_recv (p->cli.c, p->net.now, retry, lr);
+  CHECK_EQ (gq_conn_send (p->cli.c, p->net.now, again, sizeof again, &la),
+            GQ_OK);
+  CHECK_EQ (la, 1200);
+  /* In time, it is accepted.  */
+  CHECK_EQ (gq_quic_admit (&p->keys, &p->net.admit, p->net.addr, 6, again,
+                           la, 105, close_pkt, sizeof close_pkt, &lc, &acc),
+            GQ_ADMIT_ACCEPT);
+  /* A minute later it is not, and the client is told so.  */
+  CHECK_EQ (gq_quic_admit (&p->keys, &p->net.admit, p->net.addr, 6, again,
+                           la, 160, close_pkt, sizeof close_pkt, &lc, &acc),
+            GQ_ADMIT_REPLY);
+  CHECK (lc > 0 && lc <= 1200);
+  gq_conn_recv (p->cli.c, p->net.now, close_pkt, lc);
+  CHECK_EQ (p->cli.closed, 1);
+  CHECK (p->cli.ci.source == GQ_CLOSE_PEER && !p->cli.ci.application);
+  CHECK_EQ (p->cli.ci.error, GQ_QERR_INVALID_TOKEN);
+  pair_free (p);
 }
 
 /* Tokens from other implementations are longer than ours: quic-go's Retry
@@ -3748,6 +4039,9 @@ test_stream_hold (void)
   memset (&small, 0, sizeof small);
   small.initial_max_stream_data = 6000;
   small.initial_max_data = 1u << 20;
+  /* The window is meant to stay 6000 bytes: no tuning.  */
+  small.max_stream_data_ceiling = 1;
+  small.max_data_ceiling = 1;
   p = pair_new (&small, &small, 0, 21);
   CHECK (run (&p->net, both_connected, 30000000));
   CHECK_EQ (gq_conn_stream_open (p->cli.c, 1, &held), GQ_OK);
@@ -3898,11 +4192,17 @@ main (void)
     test_qlog_handshake ();
     test_qlog_loss ();
     test_pacing (GQ_CC_NEWRENO);
+    test_pacing_datagrams ();
   }
   test_retry (0, 0, 40);
   test_retry (GQ_VERSION_2, 0, 41);
   test_retry (0, 20, 42);
   test_tokens ();
+  test_token_host ();
+  test_token_version (GQ_VERSION_1, GQ_VERSION_2, 90);
+  test_token_version (GQ_VERSION_2, GQ_VERSION_1, 93);
+  test_invalid_retry_token (GQ_VERSION_1);
+  test_invalid_retry_token (GQ_VERSION_2);
   test_long_token ();
   test_zero_tail_is_not_a_reset ();
   test_initial_rtt ();

@@ -593,19 +593,55 @@ gq_rstream_stop_lost (gq_rstream *s)
     s->stop_pending = 1;
 }
 
-int
-gq_rstream_take_update (gq_rstream *s, uint64_t window, uint64_t *max)
+uint64_t
+gq_window_tune (uint64_t window, uint64_t ceiling, int raised,
+                uint64_t raised_at, uint64_t now, uint64_t recent)
 {
+  uint64_t twice;
+
+  if (!raised || now < raised_at || now - raised_at >= recent
+      || ceiling <= window)
+    return window;
+  twice = window > ceiling / 2 ? ceiling : 2 * window;
+  return twice > window ? twice : window;
+}
+
+uint64_t
+gq_rstream_window (const gq_rstream *s, uint64_t initial)
+{
+  return s->win ? s->win : initial;
+}
+
+int
+gq_rstream_take_tuned (gq_rstream *s, uint64_t initial, uint64_t ceiling,
+                       uint64_t now, uint64_t recent, uint64_t *max)
+{
+  uint64_t window = gq_rstream_window (s, initial);
+
   if (s->reset || s->final_known)
     return 0;
   if (!s->hold && s->off + window > s->max_data
       && s->off + window - s->max_data >= window / 2)
-    s->max_data = s->off + window;
+    {
+      window = gq_window_tune (window, ceiling, s->win_raised,
+                               s->win_raised_at, now, recent);
+      if (window != initial && window != s->win)
+        s->win = window;	/* Only a tuned window is kept.  */
+      s->win_raised = 1;
+      s->win_raised_at = now;
+      s->max_data = s->off + window;
+    }
   if (s->max_data <= s->max_sent)
     return 0;
   s->max_sent = s->max_data;
   *max = s->max_data;
   return 1;
+}
+
+int
+gq_rstream_take_update (gq_rstream *s, uint64_t window, uint64_t *max)
+{
+  return gq_rstream_take_tuned (s, window, 0, 0, 0, max);
 }
 
 void

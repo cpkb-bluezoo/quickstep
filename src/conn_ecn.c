@@ -244,6 +244,7 @@ conn_ecn_on_ack (gq_conn *c, int sp, const gq_frame *f, const sent_pkt *got,
      kept, about a round trip ago.  Not persistent congestion (RFC 9002
      section 7.1): it is not loss.  */
   sent_us = n ? got[n - 1].time_us : (now > c->srtt ? now - c->srtt : 0);
+  cong_on_ecn_ce (&c->cc);
   if (cong_on_congestion_event (&c->cc, sent_us, now))
     {
       c->congestion_events++;

@@ -79,7 +79,10 @@ enum gq_frame_type
   GQ_FRAME_PATH_RESPONSE,
   GQ_FRAME_CONNECTION_CLOSE,
   GQ_FRAME_HANDSHAKE_DONE,
-  GQ_FRAME_DATAGRAM
+  GQ_FRAME_DATAGRAM,
+  /* draft-ietf-quic-ack-frequency-14: the codepoints are provisional.  */
+  GQ_FRAME_ACK_FREQUENCY,
+  GQ_FRAME_IMMEDIATE_ACK
 };
 
 #define GQ_MAX_CID_LEN 20
@@ -128,6 +131,13 @@ typedef struct gq_frame
       gq_slice reason;
     } connection_close;
     struct { gq_slice data; } datagram;
+    struct
+    {
+      uint64_t seq;		/* Increases with each frame sent.  */
+      uint64_t ack_eliciting_threshold;
+      uint64_t max_ack_delay;	/* Microseconds.  */
+      uint64_t reordering_threshold;
+    } ack_frequency;
   } u;
 } gq_frame;
 

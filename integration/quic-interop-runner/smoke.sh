@@ -20,6 +20,8 @@
 EP=${QUIC_INTEROP_ENDPOINT:-./quic-interop-endpoint}
 [ -x "$EP" ] || exit 77
 case $EP in /*) ;; *) EP=$(pwd)/$EP ;; esac
+ORIG=${srcdir:-.}/quic-interop-runner
+case $ORIG in /*) ;; *) ORIG=$(pwd)/$ORIG ;; esac
 # The checker of the qlogs the endpoints write; without it they are not read.
 LINT=${QLOG_LINT:-./qlog-lint}
 case $LINT in /*) ;; *) LINT=$(pwd)/$LINT ;; esac
@@ -111,8 +113,21 @@ case_ ()
     sleep 0.1
     i=$((i + 1))
   done
+  # RELAY=every: the client talks to a relay that changes the port the
+  # server hears it from after each that many datagrams (a NAT rebinding).
+  cport=$port
+  if [ -n "$RELAY" ]; then
+    cport=$((port + 10000))
+    python3 "$RELAYPY" $cport $port "$RELAY" 3 > "$name.relay.log" 2>&1 &
+    RPID=$!
+    i=0
+    while ! grep -q 'RELAY READY' "$name.relay.log" 2>/dev/null && [ $i -lt 50 ]; do
+      sleep 0.1
+      i=$((i + 1))
+    done
+  fi
   reqs=
-  for f in "$@"; do reqs="$reqs https://$host:$port/$f"; done
+  for f in "$@"; do reqs="$reqs https://$host:$cport/$f"; done
   # The runner starts a client that is to migrate as a plain transfer.
   ctc=$tc
   [ "$tc" = connectionmigration ] && ctc=transfer
@@ -123,6 +138,10 @@ case_ ()
   kill $PID 2>/dev/null
   wait $PID 2>/dev/null
   PID=
+  if [ -n "$RELAY" ]; then
+    kill $RPID 2>/dev/null
+    wait $RPID 2>/dev/null
+  fi
   for f in "$@"; do
     cmp -s "dl-$name/$f" "www/$f" || { echo "     $f differs"; rc=1; }
   done
@@ -151,6 +170,17 @@ case_ ()
   esac
   case $tc in
     keyupdate) grep -q '^KEY_UPDATE' "$name.cli.log" || rc=1 ;;
+    transfer)
+      if [ -n "$RELAY" ]; then
+        # The relay changed the port at least twice, and the transfer
+        # went on.
+        [ "$(grep -c '^REBIND ' "$name.relay.log")" -ge 2 ] \
+          || { echo "     the port changed fewer than twice"; rc=1; }
+        # The server validated each new path and moved to it.
+        [ "$(cat "ql-$name"/*_server.qlog.txt \
+             | grep -c ' quic:migration_state_updated .*new=migration_complete')" -ge 2 ] \
+          || { echo "     the server did not follow the client twice"; rc=1; }
+      fi ;;
     connectionmigration*)
       # The server offered its second port, the client moved to it, and both
       # ends validated the path and switched.
@@ -205,6 +235,14 @@ case_ zerortt zerortt localhost small f1 f2 f3 f4 f5 f6 f7 f8
 # Many requests over one connection, past the server's initial stream limit.
 case_ multiplexing transfer localhost $(n=0; while [ $n -lt 300 ]; do echo f$n; n=$((n + 1)); done)
 case_ ipv4 handshake 127.0.0.1 small
+# A NAT rebinding: the server hears the client from another port, three
+# times in the course of a transfer.  Needs python3 for the relay.
+RELAYPY=$ORIG/rebind_relay.py
+if command -v python3 >/dev/null 2>&1 && [ -f "$RELAYPY" ]; then
+  RELAY=20
+  case_ rebind transfer 127.0.0.1 big
+  RELAY=
+fi
 case_ ipv6 ipv6 '[::1]' small tiny
 
 # What the endpoint does not implement is reported as such (exit 127), which

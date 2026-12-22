@@ -25,8 +25,11 @@
 
      drop       the datagram is not a valid first Initial;
      reply      send back what it wrote to OUT: a Version Negotiation
-                packet for a version we do not speak, or a Retry asking
-                the client to prove its address;
+                packet for a version we do not speak, a Retry asking
+                the client to prove its address, or, for a Retry token
+                that came back too late or on the wrong destination ID,
+                an Initial packet closing with INVALID_TOKEN (a client
+                takes no notice of a second Retry);
      accept     create a connection with gq_conn_server_accept, passing
                 the filled gq_conn_accept, and give it this datagram.
 
@@ -64,6 +67,18 @@ typedef struct gq_admit_config
      any other version is answered with the list.  Empty: v1 and v2.  */
   uint32_t versions[GQ_TP_MAX_VERSIONS];
   size_t n_versions;
+  /* NEW_TOKEN tokens are bound to the client's host only: a client that
+     comes back from another port (it was given a new one by the system, or
+     a NAT) still gets the benefit, as RFC 9000 section 8.1.3 intends.  A
+     Retry token is bound to the whole address.  The library does not know
+     what the bytes of an address mean, so HOST_OF says: it writes the host
+     part of ADDR (LEN bytes) to OUT, which has room for 64, and returns how
+     many bytes it wrote.  Returning 0, or leaving HOST_OF NULL, binds a
+     NEW_TOKEN to the whole address as before, which a client from a new
+     port then cannot use.  */
+  size_t (*host_of) (void *user, const uint8_t *addr, size_t len,
+                     uint8_t *out);
+  void *host_of_user;
 } gq_admit_config;
 
 enum gq_admit_action

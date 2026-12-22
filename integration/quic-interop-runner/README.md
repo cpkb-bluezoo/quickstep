@@ -16,6 +16,7 @@ everything needed to be one of those implementations:
 | `run_endpoint.sh` | Container entrypoint: simulator routing, then the endpoint |
 | `ack_stats.py`, `dump_frames.py` | Read the runner's packet captures: ACK-only packet counts, and a packet-by-packet decode (see below) |
 | `smoke.sh` | The endpoint against itself over loopback, once per test case; part of `make check-integration` |
+| `rebind_relay.py` | A UDP relay that changes the source port the server sees, for the `rebind` case of `smoke.sh` |
 | `qlog_lint.c` | `qlog-lint`: checks the qlog files the endpoint writes against the qlog draft (see below) |
 
 The matrix is run by the `QUIC interop` GitHub Actions workflow
@@ -176,6 +177,14 @@ ROLE=client TESTCASE=handshake INTEROP_DOWNLOADS=/tmp/downloads INTEROP_CERTS=/t
 The certificate needs a subject alternative name for the host the client
 connects to. `GQ_INTEROP_FILTER=text smoke.sh` runs only the cases whose
 names contain `text`.
+
+The `rebind` case of `smoke.sh` stands in for the runner's `rebind-port`
+test, which the simulator does and the endpoint needs no test case for: it
+puts `rebind_relay.py` between the client and the server, so that the
+server hears the client from a new port after every 20 datagrams, three
+times in a transfer, and checks that the transfer finishes and that the
+server validated and moved to each new port. It needs `python3` and is
+left out without it.
 
 ## The workflow
 

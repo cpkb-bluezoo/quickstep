@@ -1,5 +1,138 @@
 quickstep NEWS - history of user-visible changes.
 
+* Noteworthy changes in the next release
+
+** QUIC, catching up with Gumdrop and Hopf (docs/ of those projects).
+** API: gq_admit_config gains host_of.  A NEW_TOKEN token was bound to the
+client's whole address, port included, so a client that came back from
+another port (nearly always) was never helped by it.  host_of says what the
+host part of an address is, and NEW_TOKEN tokens are bound to that; a Retry
+token is still bound to the whole address.  Without it nothing changes.
+
+** QUIC: when a connection moved to another address, what was in flight on
+the old path went on holding space in the new congestion window, and its
+acknowledgement or loss went on measuring and adjusting it, which RFC 9000
+section 9.4 forbids: a window of 64 KB in flight left a server unable to send
+on the new path until the old packets were acknowledged or declared lost, and
+their loss then cut the new window.  Such packets now stop counting as in
+flight at the move, and give no round trip time sample, window growth or
+reduction.  A move of the port alone, with same_host, is unchanged.
+** QUIC: STREAM_DATA_BLOCKED now goes in the packet that reaches the
+stream's limit when there is room, not always in a packet of its own after
+it: in a test with a 6000 byte window half of the 41 hints that went alone
+now go with the data.  Where the credit comes in whole packets the packet
+that reaches the limit is full, and the hint still goes alone.
+** QUIC: a Retry token that comes back too late, or on a destination ID other
+than the one the Retry chose, no longer draws a second Retry, which a
+client ignores and so waits for the idle timeout.  gq_quic_admit replies
+with an Initial packet that closes with INVALID_TOKEN (RFC 9000 section
+8.1.3), made without keeping any state.  A token that cannot be opened at
+all, or a NEW_TOKEN that has expired, is still taken for no token.
+** Manual: a new chapter, "Running a server", on socket buffers, batching
+sends and receives (GSO, GRO, recvmmsg) and running an endpoint on each of
+several threads, including what an endpoint does not share with another.
+** QUIC: BBRv3 congestion control (draft-ietf-ccwg-bbr-07), chosen with
+gq_conn_config.congestion_control = GQ_CC_BBR (new; CUBIC stays the default;
+QUICKSTEP_CC=bbr in the interop endpoint).  It models the path's bandwidth
+and round trip time from delivery rate samples instead of reacting to loss:
+on a simulated 10 Mbit/s, 40 ms link it fills the link as CUBIC does with no
+drops where CUBIC drops 51 datagrams, and at 1% random loss 3 MB takes 2.9 s
+against CUBIC's 9.0.  cong_on_persistent gains an argument (internal).
+** QUIC: the receiving side of the ACK_FREQUENCY extension
+(draft-ietf-quic-ack-frequency-14).  The transport parameter min_ack_delay is
+sent (gq_conn_config.min_ack_delay_us, 1 millisecond by default) and read;
+ACK_FREQUENCY and IMMEDIATE_ACK frames change how a connection acknowledges:
+the number of packets, the delay, and the reordering that calls for an
+acknowledgement at once.  A bad delay is a PROTOCOL_VIOLATION.  New
+frame types GQ_FRAME_ACK_FREQUENCY and GQ_FRAME_IMMEDIATE_ACK (the qlog
+shows them as unknown frames, with their wire types).
+gq_conn_config.no_ack_frequency leaves it all out.
+** QUIC: the sending side of ACK_FREQUENCY.  To a peer that sent
+min_ack_delay, once the handshake is confirmed, a connection asks for a delay
+of a round trip, an acknowledgement every quarter window, and a reordering
+threshold of 3; again when that has changed twofold, when the frame is lost
+and on a new path.  The probe timeout allows for the delay in flight.
+IMMEDIATE_ACK goes in probes, and after a packet has been out more than a
+round trip and the delay asked for.  A 2 MB download costs the receiver about
+a tenth of the acknowledgement packets.
+** QUIC: the first path MTU probe is sent a second after the handshake is
+confirmed, not at once (and the wait starts again on a new path).  A probe is
+a datagram of padding that a connection over in a few round trips pays for
+and gains nothing from; it took the interop zerortt case over its limit on
+1-RTT bytes.  A short connection now sends none, a bulk transfer reaches the
+larger size a second later.
+** QUIC: receive windows are tuned to the round trip (RFC 9000 section 4.2).
+The credit given a peer, for the connection and for each stream, was a window
+of fixed size (initial_max_data, initial_max_stream_data: 1 MiB and 256 KiB
+by default), so a transfer could never move more than one window a round
+trip: 2.6 MB/s over a path of 100 milliseconds.  A window that has to be slid
+again within two round trips of the last time is now doubled, up to the new
+gq_conn_config.max_data_ceiling and max_stream_data_ceiling (16 MiB and 8
+MiB by default; a ceiling no larger than the initial value turns it off).
+Data held for a gap can now take that much memory a stream, so lower them for
+a server with many connections.  gq_conn_config.send_buffer, 256 KiB, still
+bounds what is in flight on one stream and is worth raising for such paths.
+New: gq_window_tune, gq_rstream_window and gq_rstream_take_tuned.
+** API: gq_conn_config gains same_host.  A move to another address reset the
+congestion controller and the round trip time estimate, as RFC 9000 section
+9.4 says, but it also says not to when only the port changed, which is
+probably a NAT rebinding on the same path.  The library cannot tell a port
+from the rest of an address, so same_host does; without it any change resets
+them as before.
+** QUIC: gq_conn_events gains path_allowed, for a server to refuse to follow a
+client to an address it does not serve, as it can refuse a new connection
+(the accept callback of the endpoint).  Without it a client could leave the
+address lists of the application by migrating: the server challenged the new
+address and moved to it.
+** QUIC: a client with a bidirectional stream open sends a PING once half the
+idle timeout has passed without a packet from the peer (RFC 9000 section
+10.1.2), where a slow response, or a session that is quiet, was cut off by
+the idle timeout.  A server never does, so that a peer cannot hold its
+connections open by acknowledging.  gq_conn_config.no_keepalive turns it
+off.  An application that waited for the idle timeout to end a client
+connection it had abandoned must close it itself now, if it left a stream
+open.
+** QUIC: DATAGRAM frames (RFC 9221) are paced like stream data.  They went
+ahead of stream data and past the pacer, so a window's worth queued at once
+left in one burst.  They wait for the pacer's credit now, and the timer it
+asks for wakes the connection.
+** QUIC: an endpoint that only acknowledges (a server receiving a long upload)
+could not replace its keys: an update waits for an acknowledgement of a packet
+sent in the keys in use (RFC 9001 section 6.1), and it sent none that wants
+one, so it ran into the limit on what a key may protect and closed the
+connection with AEAD_LIMIT_REACHED.  It sends a PING to get one when an update
+is due.  gq_conn_config.key_update_packets sets how many packets are sent
+under a key (2^22, the default and the most, when 0).
+** QUIC: gq_conn_send_too_big reports a datagram that the local stack refused
+as too large (EMSGSIZE).  A path MTU probe of that size is ruled out at once,
+and a size in use is given up for 1200 bytes and a search below it, where a
+connection otherwise learned the same only after three probes, or three
+timeouts.
+** qlog: quic:datagram_dropped (draft-ietf-quic-qlog-quic-events-14, section
+5.17) reports DATAGRAM data (RFC 9221) discarded locally, with the direction,
+the number of bytes and the reason: too_large and buffer_full for a datagram
+that gq_conn_datagram_send refuses, and no_handler for one that arrives when
+the connection has no datagram callback.  A datagram with no callback is not
+reported as moved to the application any longer.
+** QUIC: gq_conn_get_peer_chain returns the certificate chain the peer
+presented and that was accepted: the server's for a client, and for a server
+the client's (when it asked for one with client_auth and the client sent
+it), which the connection did not report before beyond a flag.  New in the
+TLS engine's sink: peer_chain, called after the chain is accepted.
+** QUIC (incompatible): tokens are bound to the QUIC version (RFC 9369
+section 5 says a server must not accept a token made for another version).
+gq_token_make and gq_token_check take the version, after the kind and
+before the address; the new_token event of gq_conn_events carries the
+version of the connection that gave the token.  A client must keep a token
+with its version and start the connection that presents it in that version
+(gq_conn_config.version): a version 2 token from a connection that began in
+version 1 is refused in a version 1 Initial, and the client is sent a Retry.
+** QUIC: a server sends a new NEW_TOKEN after it has verified a client's new
+address (RFC 9000 section 9.3 says it should), bound to that address: the
+tokens the client holds are for the one it began at.  gq_conn_config.host_of
+(as gq_admit_config.host_of) lets it tell a new host from a new port of the
+same host, for which nothing is sent.
+
 * Noteworthy changes in release 0.0.4 (2026-11-28)
 
 ** Security review.  Changes that need an application to adapt come first

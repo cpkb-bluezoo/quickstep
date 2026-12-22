@@ -1182,6 +1182,8 @@ on_certificate (gq_tls *t, gq_slice msg, gq_slice body)
     }
   if (gq_pubkey_from_cert (&t->peer_key, chain[0].data, chain[0].len) != GQ_OK)
     return gqi_fail (t, GQ_ALERT_BAD_CERTIFICATE, GQ_ERR_CERT);
+  if (t->sink.peer_chain)
+    t->sink.peer_chain (t->sink.user, chain, n);
   if (gqi_tr_update (t, msg) != GQ_OK)
     return gqi_fail (t, GQ_ALERT_INTERNAL_ERROR, GQ_ERR_CRYPTO);
   t->st = ST_WAIT_CV;

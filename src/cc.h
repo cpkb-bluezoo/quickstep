@@ -17,8 +17,8 @@
    <https://www.gnu.org/licenses/>.  */
 
 /* Congestion control and pacing, apart from the connection: NewReno (RFC
-   9002 section 7) or CUBIC (RFC 9438) with HyStart++ (RFC 9406) in slow
-   start, and the token bucket that spreads a window over the round trip
+   9002 section 7), CUBIC (RFC 9438) with HyStart++ (RFC 9406) in slow
+   start, or BBRv3 (bbr.h), and the token bucket that spreads a window over the round trip
    (RFC 9002 section 7.7).  Both take the time as an argument, in
    microseconds from any origin, and know nothing of packets: the
    connection reports what it sent, what was acknowledged and what was
@@ -32,9 +32,12 @@
 
 #include <quickstep/conn.h>
 
+#include "bbr.h"
+#include "rate.h"
+
 typedef struct cong
 {
-  int algo;			/* GQ_CC_CUBIC or GQ_CC_NEWRENO.  */
+  int algo;			/* GQ_CC_CUBIC, GQ_CC_NEWRENO or GQ_CC_BBR.  */
   uint32_t mss;			/* The maximum datagram size.  */
   uint64_t cwnd, ssthresh;	/* Congestion window; UINT64_MAX: none.  */
   /* When recovery began, or 0: not in recovery.  A packet sent at or
@@ -63,11 +66,17 @@ typedef struct cong
   uint64_t hs_last_min_rtt, hs_cur_min_rtt;	/* UINT64_MAX: none.  */
   unsigned hs_samples, hs_css_rounds;
   uint64_t hs_css_baseline;
+
+  /* BBRv3, which keeps its own window: cwnd above follows it.  */
+  bbr bbr;
 } cong;
 
 /* Start (or start again, as on a new path) with the initial window.  ALGO
    is GQ_CC_CUBIC or GQ_CC_NEWRENO.  */
 void cong_init (cong *cc, int algo, uint32_t mss);
+
+/* The same, with the seed that BBR draws the timing of its probes from.  */
+void cong_init_seeded (cong *cc, int algo, uint32_t mss, uint64_t seed);
 
 /* The maximum datagram size changed (path MTU discovery): the minimum window
    and the growth in a round trip follow.  The window itself does not.  */
@@ -90,8 +99,33 @@ void cong_on_rtt_sample (cong *cc, uint64_t rtt_us);
 int cong_on_congestion_event (cong *cc, uint64_t lost_sent_us,
                               uint64_t now_us);
 
-/* Persistent congestion (RFC 9002 section 7.6.2): the minimum window.  */
-void cong_on_persistent (cong *cc);
+/* Persistent congestion (RFC 9002 section 7.6.2): the minimum window.
+   IN_FLIGHT is what is still in flight (BBR's window is that and a
+   datagram).  */
+void cong_on_persistent (cong *cc, uint64_t in_flight);
+
+/* What BBR wants to know, and that the others do not: a packet of SIZE bytes
+   left at NOW_US with IN_FLIGHT_BEFORE bytes ahead of it (APP_LIMITED: the
+   sender had nothing more to send); what an acknowledgement says of the
+   path; a packet recorded as *TX was declared lost, leaving IN_FLIGHT; a
+   packet was marked CE.  Nothing for CUBIC and NewReno.  */
+void cong_on_sent (cong *cc, uint64_t now_us, uint32_t size,
+                   uint64_t in_flight_before, int app_limited);
+void cong_on_rate_sample (cong *cc, const rate_sample *rs, uint64_t now_us,
+                          uint64_t in_flight);
+void cong_on_lost (cong *cc, uint32_t size, const tx_state *tx,
+                   uint64_t now_us, uint64_t in_flight);
+void cong_on_ecn_ce (cong *cc);
+
+/* The pacing rate in bytes per microsecond, for a smoothed round trip of
+   SRTT_US; 0 without one.  BBR's is its own; the others pace the window.  */
+double cong_pacing_rate (const cong *cc, uint64_t srtt_us);
+
+/* Whether a sender held back by the controller itself, not by what there is
+   to send, is to count as application-limited, and whether the controller is
+   in its first growth of the window.  */
+int cong_wants_app_limited (const cong *cc);
+int cong_in_slow_start (const cong *cc);
 
 /* The cube root, without a math library.  */
 double cong_cbrt (double x);

@@ -1054,6 +1054,8 @@ on_client_certificate (gq_tls *t, gq_slice msg, gq_slice body)
   if (gq_pubkey_from_cert (&t->peer_key, chain[0].data, chain[0].len)
       != GQ_OK)
     return gqi_fail (t, GQ_ALERT_BAD_CERTIFICATE, GQ_ERR_CERT);
+  if (t->sink.peer_chain)
+    t->sink.peer_chain (t->sink.user, chain, n);
   t->st = ST_S_WAIT_CCV;
   return GQ_OK;
 }

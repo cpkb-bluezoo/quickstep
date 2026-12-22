@@ -19,8 +19,10 @@
 /* Path MTU discovery (RFC 9000 section 14.3, RFC 8899).
 
    Datagrams start at the smallest size every path must carry, 1200 bytes.
-   After the handshake is confirmed a probe, a 1-RTT packet of PING and
-   padding of a larger size, is sent; when it is acknowledged that is the
+   A second after the handshake is confirmed (a probe is a packet of padding,
+   which a connection that is over in a few round trips would pay for and
+   never gain from) a probe, a 1-RTT packet of PING and padding of a larger
+   size, is sent; when it is acknowledged that is the
    size, and when it is lost three times the path does not take it.  The
    first probe is at the ceiling (gq_conn_config.max_udp_payload, bounded by
    the peer's max_udp_payload_size), which most paths take; after a failure
@@ -48,6 +50,7 @@
 #define PMTU_GRANULARITY 16
 #define PMTU_BLACK_HOLE_PTOS 3	/* Timeouts in a row that say the size is too big.  */
 #define PMTU_RAISE_US 600000000ull
+#define PMTU_FIRST_PROBE_US 1000000ull	/* The wait before a search.  */
 
 void
 conn_pmtu_init (gq_conn *c)
@@ -60,6 +63,7 @@ conn_pmtu_init (gq_conn *c)
   c->pmtu_probe_size = 0;
   c->pmtu_fails = 0;
   c->pmtu_raise_at = 0;
+  c->pmtu_start_at = 0;
   c->pmtu_gen++;		/* Probes still out are of the time before.  */
 }
 
@@ -125,6 +129,14 @@ conn_pmtu_next_probe (gq_conn *c, size_t cap)
       || !c->sp[SP_APP].have_wk || c->sp[SP_APP].discarded
       || c->sp[SP_APP].probes)
     return 0;
+  if (c->pmtu_state == PMTU_START)
+    {
+      /* The wait starts the first time the search could.  */
+      if (c->pmtu_start_at == 0)
+        c->pmtu_start_at = c->now + PMTU_FIRST_PROBE_US;
+      if (c->now < c->pmtu_start_at)
+        return 0;
+    }
   if (c->pmtu_state == PMTU_START || c->pmtu_probe_size == 0)
     plan (c);
   if (c->pmtu_state == PMTU_DONE)
@@ -232,10 +244,12 @@ conn_pmtu_switch (gq_conn *c, int old, int idx)
     }
 }
 
-/* The raise timer.  */
+/* The raise timer, and the end of the wait before the first probe.  */
 uint64_t
 conn_pmtu_deadline (const gq_conn *c)
 {
+  if (c->pmtu_state == PMTU_START)
+    return c->pmtu_start_at > c->now ? c->pmtu_start_at : 0;
   return c->pmtu_state == PMTU_DONE ? c->pmtu_raise_at : 0;
 }
 
@@ -251,4 +265,41 @@ conn_pmtu_on_timeout (gq_conn *c, uint64_t now)
   c->pmtu_hi = (uint32_t) (ceiling_of (c) + 1);
   c->pmtu_probe_size = 0;
   plan (c);
+}
+
+/* The local stack refused a datagram of SIZE bytes (EMSGSIZE).  A probe of
+   that size is ruled out without waiting to lose it three times; a size the
+   connection was using is no longer one, and the search starts again below
+   it, as for a black hole but at the first sign of it.  The generation moves
+   on so that the fate of what was sent, which is not going to arrive, says
+   nothing to the search.  */
+void
+gq_conn_send_too_big (gq_conn *c, uint64_t now_us, size_t size)
+{
+  if (c == NULL || size <= PMTU_BASE || c->state != GQ_CONN_ESTABLISHED)
+    return;
+  c->now = now_us;
+  if (size > c->pmtu_cur)
+    {
+      if (!c->pmtu_probe_out || size != c->pmtu_probe_size)
+        return;
+      c->pmtu_gen++;
+      c->pmtu_probe_out = 0;
+      c->pmtu_probe_size = 0;
+      c->pmtu_hi = (uint32_t) size;
+      plan (c);
+    }
+  else
+    {
+      c->pmtu_gen++;
+      c->pmtu_probe_out = 0;
+      c->pmtu_probe_size = 0;
+      c->pmtu_raise_at = 0;
+      c->pmtu_state = PMTU_SEARCH;
+      c->pmtu_lo = PMTU_BASE;
+      c->pmtu_hi = (uint32_t) size;
+      set_size (c, PMTU_BASE);
+      plan (c);
+    }
+  conn_wake (c);
 }

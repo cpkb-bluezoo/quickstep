@@ -80,14 +80,35 @@ hystart_reset (cong *cc)
   cc->hs_css_rounds = 0;
 }
 
+/* BBR keeps its own window and recovery state; the rest of the connection
+   reads them where CUBIC and NewReno keep theirs.  */
+static void
+sync_bbr (cong *cc)
+{
+  cc->cwnd = cc->bbr.cwnd;
+  cc->in_recovery = cc->bbr.in_recovery;
+  cc->recovery_start = cc->bbr.in_recovery ? cc->bbr.recovery_start : 0;
+}
+
 void
 cong_set_mss (cong *cc, uint32_t mss)
 {
   cc->mss = mss;
+  if (cc->algo == GQ_CC_BBR)
+    {
+      bbr_set_mss (&cc->bbr, mss);
+      sync_bbr (cc);
+    }
 }
 
 void
 cong_init (cong *cc, int algo, uint32_t mss)
+{
+  cong_init_seeded (cc, algo, mss, UINT64_C (0x9e3779b97f4a7c15));
+}
+
+void
+cong_init_seeded (cong *cc, int algo, uint32_t mss, uint64_t seed)
 {
   uint64_t w = 2 * (uint64_t) mss;
 
@@ -101,6 +122,11 @@ cong_init (cong *cc, int algo, uint32_t mss)
   cc->cwnd = w;
   cc->ssthresh = UINT64_MAX;
   hystart_reset (cc);
+  if (algo == GQ_CC_BBR)
+    {
+      bbr_init (&cc->bbr, mss, seed);
+      sync_bbr (cc);
+    }
 }
 
 void
@@ -226,6 +252,13 @@ void
 cong_on_ack (cong *cc, uint64_t sent_us, uint32_t size, int limited,
              uint64_t now_us, uint64_t srtt_us)
 {
+  if (cc->algo == GQ_CC_BBR)
+    {
+      /* The window moves on the rate sample of the whole frame.  */
+      bbr_on_acked (&cc->bbr, sent_us);
+      sync_bbr (cc);
+      return;
+    }
   if (cc->in_recovery && cc->recovery_start && sent_us > cc->recovery_start)
     cc->in_recovery = 0;
   if (!limited)
@@ -256,6 +289,14 @@ cong_on_congestion_event (cong *cc, uint64_t lost_sent_us, uint64_t now_us)
 {
   uint64_t min = 2 * (uint64_t) cc->mss;
 
+  if (cc->algo == GQ_CC_BBR)
+    {
+      /* The model, not the loss, sets the window.  */
+      int r = bbr_on_congestion_event (&cc->bbr, lost_sent_us, now_us);
+
+      sync_bbr (cc);
+      return r;
+    }
   if (cc->recovery_start && lost_sent_us <= cc->recovery_start)
     return 0;			/* Already in recovery for this loss.  */
   cc->recovery_start = now_us;
@@ -288,14 +329,81 @@ cong_on_congestion_event (cong *cc, uint64_t lost_sent_us, uint64_t now_us)
    epoch ends too: congestion avoidance starts a fresh curve from the lower
    window.  */
 void
-cong_on_persistent (cong *cc)
+cong_on_persistent (cong *cc, uint64_t in_flight)
 {
+  if (cc->algo == GQ_CC_BBR)
+    {
+      bbr_on_persistent (&cc->bbr, in_flight);
+      sync_bbr (cc);
+      return;
+    }
   cc->cwnd = 2 * (uint64_t) cc->mss;
   cc->recovery_start = 0;
   cc->in_recovery = 0;
   cc->ca_acked = 0;
   cc->epoch_started = 0;
   hystart_reset (cc);
+}
+
+void
+cong_on_sent (cong *cc, uint64_t now_us, uint32_t size,
+              uint64_t in_flight_before, int app_limited)
+{
+  if (cc->algo != GQ_CC_BBR)
+    return;
+  bbr_on_sent (&cc->bbr, now_us, size, in_flight_before, app_limited);
+  sync_bbr (cc);
+}
+
+void
+cong_on_rate_sample (cong *cc, const rate_sample *rs, uint64_t now_us,
+                     uint64_t in_flight)
+{
+  if (cc->algo != GQ_CC_BBR)
+    return;
+  bbr_on_rate_sample (&cc->bbr, rs, now_us, in_flight);
+  sync_bbr (cc);
+}
+
+void
+cong_on_lost (cong *cc, uint32_t size, const tx_state *tx, uint64_t now_us,
+              uint64_t in_flight)
+{
+  if (cc->algo != GQ_CC_BBR)
+    return;
+  bbr_on_lost (&cc->bbr, size, tx, now_us, in_flight);
+  sync_bbr (cc);
+}
+
+void
+cong_on_ecn_ce (cong *cc)
+{
+  if (cc->algo == GQ_CC_BBR)
+    bbr_on_ecn_ce (&cc->bbr);
+}
+
+double
+cong_pacing_rate (const cong *cc, uint64_t srtt_us)
+{
+  if (srtt_us == 0)
+    return 0;
+  if (cc->algo == GQ_CC_BBR)
+    return bbr_pacing_rate (&cc->bbr, srtt_us);
+  return pacer_rate (cc->cwnd, cc->ssthresh, srtt_us);
+}
+
+int
+cong_wants_app_limited (const cong *cc)
+{
+  return cc->algo == GQ_CC_BBR && bbr_wants_app_limited (&cc->bbr);
+}
+
+int
+cong_in_slow_start (const cong *cc)
+{
+  if (cc->algo == GQ_CC_BBR)
+    return !cc->bbr.full_bw_reached;
+  return cc->cwnd < cc->ssthresh;
 }
 
 /* ---- Pacing ---- */

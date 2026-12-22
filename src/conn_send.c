@@ -104,6 +104,20 @@ window_credit (uint64_t max, uint64_t used)
   return max > used ? max - used : 0;
 }
 
+/* "Two round trips" for the tuning of receive windows.  */
+static uint64_t
+recent_us (const gq_conn *c)
+{
+  return 2 * c->srtt > K_GRANULARITY ? 2 * c->srtt : K_GRANULARITY;
+}
+
+/* The connection's receive window now.  */
+static uint64_t
+conn_window (const gq_conn *c)
+{
+  return c->rwin ? c->rwin : c->cfg.initial_max_data;
+}
+
 /* ---- What is waiting to be sent? ---- */
 
 static int
@@ -129,11 +143,15 @@ stream_wants (const gq_conn *c, stream *st)
       if (!st->r.final_known && !st->r.reset
           && st->r.max_data > st->r.max_sent)
         return 1;
-      if (!st->r.final_known && !st->r.reset && !st->r.hold
-          && st->r.off + c->cfg.initial_max_stream_data > st->r.max_data
-          && st->r.off + c->cfg.initial_max_stream_data - st->r.max_data
-             >= c->cfg.initial_max_stream_data / 2)
-        return 1;
+      if (!st->r.final_known && !st->r.reset && !st->r.hold)
+        {
+          uint64_t w = gq_rstream_window (&st->r,
+                                          c->cfg.initial_max_stream_data);
+
+          if (st->r.off + w > st->r.max_data
+              && st->r.off + w - st->r.max_data >= w / 2)
+            return 1;
+        }
     }
   return 0;
 }
@@ -141,7 +159,7 @@ stream_wants (const gq_conn *c, stream *st)
 static int
 conn_update_wanted (const gq_conn *c)
 {
-  uint64_t w = c->cfg.initial_max_data;
+  uint64_t w = conn_window (c);
 
   return c->max_data_local > c->max_data_sent
          || (c->data_consumed + w > c->max_data_local
@@ -155,7 +173,8 @@ app_pending (gq_conn *c)
 
   if (c->handshake_done_pending || c->new_token_pending || c->dq_n
       || c->paths[c->cur_path].n_resp || c->paths[c->cur_path].need_challenge
-      || conn_update_wanted (c))
+      || conn_update_wanted (c) || c->keepalive_pending || c->phase_ping
+      || c->imm_pending || conn_af_wanted (c))
     return 1;
   for (i = 0; i < MAX_LCID; i++)
     if (c->l[i].used && c->l[i].need_send)
@@ -253,6 +272,8 @@ add_ack (gq_conn *c, pk *p, uint64_t now)
     {
       p->ack_valid = 1;
       p->ack_largest = r[0].hi;
+      s->largest_ack_sent = r[0].hi;
+      s->have_ack_sent = 1;
       s->ack_pending = s->ack_now = 0;
       s->ack_deadline = 0;
       s->ae_since_ack = 0;
@@ -327,6 +348,27 @@ add_simple (pk *p, enum gq_frame_type t, uint64_t v1, uint64_t v2,
   return add (p, &f, 1, e);
 }
 
+/* STREAM_DATA_BLOCKED, once the data that reaches the stream's limit has
+   been put in: the hint goes in that packet, when there is room, and not in
+   a small one of its own, which on a path whose queue counts packets
+   displaces data.  */
+static void
+add_stream_blocked (gq_conn *c, pk *p, stream *st)
+{
+  sent_frame e;
+  uint64_t v;
+
+  (void) c;
+  if (!st->has_send || room (p) < 20 || !gq_sstream_take_blocked (&st->s, &v))
+    return;
+  memset (&e, 0, sizeof e);
+  e.type = SF_STREAM_DATA_BLOCKED;
+  e.a = st->id;
+  e.b = v;
+  if (add_simple (p, GQ_FRAME_STREAM_DATA_BLOCKED, st->id, v, &e))
+    st->s.blocked_at = 0;
+}
+
 static void
 add_stream_control (gq_conn *c, pk *p, stream *st)
 {
@@ -351,14 +393,6 @@ add_stream_control (gq_conn *c, pk *p, stream *st)
             gq_sstream_reset_lost (&st->s);
           ql_stream_states (c, st, "local");
         }
-      if (room (p) >= 20 && gq_sstream_take_blocked (&st->s, &v))
-        {
-          e.type = SF_STREAM_DATA_BLOCKED;
-          e.a = st->id;
-          e.b = v;
-          if (add_simple (p, GQ_FRAME_STREAM_DATA_BLOCKED, st->id, v, &e))
-            st->s.blocked_at = 0;
-        }
     }
   if (st->has_recv)
     {
@@ -370,8 +404,9 @@ add_stream_control (gq_conn *c, pk *p, stream *st)
             gq_rstream_stop_lost (&st->r);
         }
       if (room (p) >= 20
-          && gq_rstream_take_update (&st->r, c->cfg.initial_max_stream_data,
-                                     &v))
+          && gq_rstream_take_tuned (&st->r, c->cfg.initial_max_stream_data,
+                                    c->cfg.max_stream_data_ceiling, c->now,
+                                    recent_us (c), &v))
         {
           e.type = SF_MAX_STREAM_DATA;
           e.a = st->id;
@@ -429,12 +464,34 @@ add_stream_data (gq_conn *c, pk *p, stream *st)
     }
 }
 
+/* Whether the pacer has credit for a packet of data.  If not, the time it
+   will take to earn it is noted for the timer, and 0 returned.  The ACKs,
+   probes, path validation and close are never paced; stream data and
+   DATAGRAM frames are.  */
+static int
+pacer_ready (gq_conn *c)
+{
+  uint64_t wait = pacer_delay (&c->pace, (uint32_t) conn_max_datagram (c),
+                               c->now, conn_pacing_rate (c),
+                               c->bytes_in_flight == 0);
+
+  if (wait == 0)
+    return 1;
+  if (c->pace_wait_us == 0 || wait < c->pace_wait_us)
+    c->pace_wait_us = wait;
+  return 0;
+}
+
 static void
 add_datagrams (gq_conn *c, pk *p)
 {
   sent_frame e;
 
-  /* Datagrams before stream data: they are the latency sensitive ones.  */
+  /* Datagrams before stream data: they are the latency sensitive ones.
+     They wait for the pacer like stream data does, one packet's worth at a
+     time (a packet that holds several is charged as one).  */
+  if (c->dq_n && !pacer_ready (c))
+    return;
   while (c->dq_n)
     {
       struct dgram *d = datagram_front (c);
@@ -497,6 +554,8 @@ add_streams (gq_conn *c, pk *p)
   pace = pacing_allows_data (c);
   for (i = 0; pace && i < c->n_streams; i++)
     add_stream_data (c, p, c->streams[(start + i) % c->n_streams]);
+  for (i = 0; i < c->n_streams; i++)
+    add_stream_blocked (c, p, c->streams[(start + i) % c->n_streams]);
   if (c->n_streams)
     c->rr = (start + 1) % c->n_streams;
 }
@@ -517,13 +576,47 @@ add_app_frames (gq_conn *c, pk *p)
       if (add (p, &f, 1, &e) == 0)
         c->handshake_done_pending = 0;
     }
+  if (conn_af_wanted (c) && room (p) >= 32)
+    {
+      uint64_t thr, delay, reorder;
+
+      conn_af_values (c, &thr, &delay, &reorder);
+      memset (&f, 0, sizeof f);
+      f.type = GQ_FRAME_ACK_FREQUENCY;
+      f.u.ack_frequency.seq = c->af_next_seq;
+      f.u.ack_frequency.ack_eliciting_threshold = thr;
+      f.u.ack_frequency.max_ack_delay = delay;
+      f.u.ack_frequency.reordering_threshold = reorder;
+      memset (&e, 0, sizeof e);
+      e.type = SF_ACK_FREQUENCY;
+      e.a = c->af_next_seq;
+      e.b = delay;
+      if (add (p, &f, 1, &e) == 0)
+        {
+          c->af_next_seq++;
+          c->af_sent_any = 1;
+          c->af_pending = 0;
+          c->af_thr = thr;
+          c->af_delay_us = delay;
+          c->af_reorder = reorder;
+          c->af_last_time = c->now;
+          c->af_inflight_us = delay;
+        }
+    }
+  if (c->imm_pending && room (p) >= 1)
+    {
+      memset (&f, 0, sizeof f);
+      f.type = GQ_FRAME_IMMEDIATE_ACK;
+      if (add (p, &f, 1, NULL) == 0)
+        c->imm_pending = 0;
+    }
   if (c->new_token_pending && room (p) >= GQ_TOKEN_MAX + 8)
     {
       uint8_t tok[GQ_TOKEN_MAX];
       size_t tl;
 
-      if (gq_token_make (c->token_keys, GQ_TOKEN_NEW_TOKEN, c->addr,
-                         c->addr_len, NULL, NULL, conn_wall_seconds (c), tok,
+      if (gq_token_make (c->token_keys, GQ_TOKEN_NEW_TOKEN, c->version,
+                         c->addr, c->addr_len, NULL, NULL, conn_wall_seconds (c), tok,
                          &tl) == GQ_OK)
         {
           memset (&f, 0, sizeof f);
@@ -601,11 +694,18 @@ add_app_frames (gq_conn *c, pk *p)
       }
   /* Connection-level credit.  */
   {
-    uint64_t w = c->cfg.initial_max_data;
+    uint64_t w = conn_window (c);
 
     if (c->data_consumed + w > c->max_data_local
         && c->data_consumed + w - c->max_data_local >= w / 2)
-      c->max_data_local = c->data_consumed + w;
+      {
+        w = gq_window_tune (w, c->cfg.max_data_ceiling, c->rwin_raised,
+                            c->rwin_raised_at, c->now, recent_us (c));
+        c->rwin = w;
+        c->rwin_raised = 1;
+        c->rwin_raised_at = c->now;
+        c->max_data_local = c->data_consumed + w;
+      }
   }
   if (c->max_data_local > c->max_data_sent && room (p) >= 10)
     {
@@ -804,10 +904,46 @@ assemble (gq_conn *c, int sp, uint64_t now, size_t budget, size_t maxdg,
         conn_probe_crypto (c, sp);
       add_crypto (c, p);
       if (sp == SP_APP)
-        add_app_frames (c, p);
+        {
+          add_app_frames (c, p);
+          if (c->phase_ping && !p->ae && room (p) >= 1)
+            {
+              gq_frame f;
+
+              memset (&f, 0, sizeof f);
+              f.type = GQ_FRAME_PING;
+              if (add (p, &f, 1, NULL) == 0)
+                {
+                  c->phase_ping = 0;
+                  c->phase_ping_sent = 1;
+                }
+            }
+          if (c->keepalive_pending && room (p) >= 1)
+            {
+              gq_frame f;
+
+              memset (&f, 0, sizeof f);
+              f.type = GQ_FRAME_PING;
+              if (add (p, &f, 1, NULL) == 0)
+                {
+                  c->keepalive_pending = 0;
+                  c->keepalive_sent = 1;
+                }
+            }
+        }
     }
   if (s->probes)
     {
+      /* A probe is sent because nothing has been heard: the peer is to
+         answer it at once, whatever it was asked to wait for (section 8.3).  */
+      if (sp == SP_APP && conn_af_peer_ok (c) && room (p) >= 1)
+        {
+          gq_frame f;
+
+          memset (&f, 0, sizeof f);
+          f.type = GQ_FRAME_IMMEDIATE_ACK;
+          add (p, &f, 1, NULL);
+        }
       if (!p->ae && room (p) >= 1)
         {
           gq_frame f;
@@ -1073,9 +1209,15 @@ finish_datagram (gq_conn *c, uint64_t now, pk **pks, const uint64_t *pns,
     }
   if (sent_handshake && c->role == GQ_ROLE_CLIENT)
     conn_discard_space (c, SP_INITIAL);
-  /* Rekey before the AEAD limits (2^23 packets for AES-GCM).  */
-  if (c->sp[SP_APP].next_pn - c->w_first_pn > ((uint64_t) 1 << 22))
-    gq_conn_update_keys (c, now);
+  /* Rekey before the AEAD limits (2^23 packets for AES-GCM).  The update
+     waits for an acknowledgement of a packet sent in the keys now in use
+     (RFC 9001 section 6.1); an endpoint that only acknowledges has sent
+     nothing to be acknowledged, so it asks for one.  */
+  if (c->sp[SP_APP].next_pn - c->w_first_pn > c->cfg.key_update_packets
+      && gq_conn_update_keys (c, now) != GQ_OK && !c->w_phase_acked
+      && c->w_phase == c->r_phase && c->handshake_confirmed
+      && !c->phase_ping_sent)
+    c->phase_ping = 1;
   return GQ_OK;
 }
 
@@ -1420,6 +1562,10 @@ conn_build_datagram (gq_conn *c, uint64_t now, uint8_t *out, size_t cap,
   if (*len == 0)
     {
       c->send_blocked = (uint8_t) window_limited (c);
+      /* Nothing more to send, and the window not in the way: what goes out
+         now says nothing of what the path can carry.  */
+      if (!c->send_blocked || cong_wants_app_limited (&c->cc))
+        drate_on_app_limited (&c->dr, c->bytes_in_flight);
       log_blocked (c);
     }
   return r;

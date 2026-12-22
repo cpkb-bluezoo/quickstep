@@ -647,7 +647,7 @@ ql_recovery_parameters (gq_conn *c)
   qkv_u64 (w, "initial_congestion_window", c->cc.cwnd);
   qkv_u64 (w, "minimum_congestion_window", 2 * (uint64_t) c->cc.mss);
   qkv_milli (w, "loss_reduction_factor",
-             c->cc.algo == GQ_CC_CUBIC ? 700 : 500);
+             c->cc.algo == GQ_CC_NEWRENO ? 500 : 700);
   qkv_u64 (w, "persistent_congestion_threshold",
            K_PERSISTENT_CONGESTION_THRESHOLD);
   qlog_end (c, QE_RECOVERY_PARAMETERS_SET);
@@ -1040,7 +1040,7 @@ cc_state_name (const gq_conn *c)
 {
   if (c->cc.in_recovery)
     return "recovery";
-  if (c->cc.cwnd < c->cc.ssthresh)
+  if (cong_in_slow_start (&c->cc))
     return c->cc.hs_css ? "conservative_slow_start" : "slow_start";
   return "congestion_avoidance";
 }
@@ -1288,6 +1288,24 @@ ql_datagram_moved (gq_conn *c, const char *from, const char *to, size_t len)
   qkv_u64 (w, "length", len);
   qkv_pop (w);
   qlog_end (c, QE_DATAGRAM_DATA_MOVED);
+}
+
+/* DATAGRAM data (RFC 9221) discarded locally, before it is sent or after it
+   arrives, and why.  Not the UDP datagrams of ql_datagram_dropped.  */
+void
+ql_datagram_data_dropped (gq_conn *c, const char *direction,
+                          const char *trigger, size_t len)
+{
+  qkv *w;
+
+  if ((w = qlog_begin (c, QE_DATAGRAM_DROPPED, NULL)) == NULL)
+    return;
+  qkv_str (w, "direction", direction);
+  qkv_push (w, "raw");
+  qkv_u64 (w, "length", len);
+  qkv_pop (w);
+  qkv_str (w, "trigger", trigger);
+  qlog_end (c, QE_DATAGRAM_DROPPED);
 }
 
 /* ---- Blocked ---- */

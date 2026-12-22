@@ -81,4 +81,5 @@ EXTRA_DIST = interop.sh interop-dtls.sh interop-dtls12.sh interop-quic.sh \
   interop-util.h quic-interop-runner/smoke.sh quic-interop-runner/README.md \
   quic-interop-runner/Dockerfile quic-interop-runner/run_endpoint.sh \
   quic-interop-runner/ack_stats.py quic-interop-runner/dump_frames.py \
+  quic-interop-runner/rebind_relay.py \
   quic-interop-runner/qlog_lint.c

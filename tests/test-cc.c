@@ -424,7 +424,7 @@ test_cubic_persistent_and_reset (void)
 
   grow_to (&cc, 120000, 1000);
   cong_on_congestion_event (&cc, 500, 900000);
-  cong_on_persistent (&cc);
+  cong_on_persistent (&cc, 0);
   CHECK_EQ (cc.cwnd, 2 * MSS);
   CHECK_EQ (cc.recovery_start, 0);
   /* Slow start again up to ssthresh; no jump towards the old W_max.  */
@@ -628,7 +628,7 @@ test_mss_change (void)
       cong_on_congestion_event (&cc, 2000, 3000);
       CHECK_EQ (cc.cwnd, 2 * 1452);
       CHECK_EQ (cc.ssthresh, 2 * 1452);
-      cong_on_persistent (&cc);
+      cong_on_persistent (&cc, 0);
       CHECK_EQ (cc.cwnd, 2 * 1452);
       pacer_init (&p, 12000, 1200);
       pacer_set_dgram (&p, 1452);

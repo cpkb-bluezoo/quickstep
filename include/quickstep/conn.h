@@ -192,6 +192,14 @@ typedef struct gq_conn_events
      validation).  */
   void (*path_validated) (void *user, const gq_path *path);
   void (*path_failed) (void *user, const gq_path *path);
+  /* Server: the client's packets have started to arrive from PATH, which
+     is not the one it has been using.  Return 0 to refuse to follow it: no
+     PATH_CHALLENGE goes there, a PATH_CHALLENGE from there is not answered,
+     and the connection stays on the path it is on.  For a server that keeps
+     lists of the addresses it serves, which a client may not escape by
+     moving.  Asked again of the same address only after ten seconds.  NULL
+     allows any.  */
+  int (*path_allowed) (void *user, const gq_path *path);
   void (*migrated) (void *user, const gq_path *path);
   /* Client: the server offers an address to move to (RFC 9000 section
      9.6), told once, when the handshake is confirmed.  PA has the server's
@@ -206,8 +214,14 @@ typedef struct gq_conn_events
      the library; an application whose early data depended on the server's
      settings must redo that itself.  */
   void (*early_data_result) (void *user, int accepted);
-  /* Client: NEW_TOKEN from the server, to keep for a later connection.  */
-  void (*new_token) (void *user, const uint8_t *token, size_t len);
+  /* Client: NEW_TOKEN from the server, to keep for a later connection, with
+     the QUIC version of this connection (the one it ended with, after
+     compatible negotiation).  A token is good only for connections of the
+     version it came from (RFC 9369 section 5): keep it with VERSION, and
+     start the next connection in that version (gq_conn_config.version) to
+     present it.  */
+  void (*new_token) (void *user, const uint8_t *token, size_t len,
+                     uint32_t version);
   /* Client: session ticket for resumption, with the QUIC version of this
      connection.  A ticket is good only for connections of the version it
      came from (RFC 9369 section 5): offer it (gq_tls_config.resume) only
@@ -235,7 +249,10 @@ enum gq_cc_algorithm
 {
   GQ_CC_DEFAULT = 0,		/* GQ_CC_CUBIC.  */
   GQ_CC_CUBIC,			/* RFC 9438: 0.7 on loss, a cubic recovery.  */
-  GQ_CC_NEWRENO			/* RFC 9002 section 7: halve on loss.  */
+  GQ_CC_NEWRENO,		/* RFC 9002 section 7: halve on loss.  */
+  GQ_CC_BBR			/* BBRv3, draft-ietf-ccwg-bbr-07: a model of the
+				   path's rate and delay, not a reaction to
+				   loss.  */
 };
 
 /* Zero means the default in every field.  */
@@ -257,6 +274,25 @@ typedef struct gq_conn_config
   uint32_t versions[GQ_TP_MAX_VERSIONS];
   size_t n_versions;
   uint64_t idle_timeout_ms;		/* 0: 30000.  */
+  /* A client with a bidirectional stream open sends a PING once half the
+     idle timeout has passed without hearing from the peer, so that a slow
+     response, or a session that is quiet, is not cut off by the timeout
+     (RFC 9000 section 10.1.2).  A server never does, so that a peer cannot
+     hold its connections open by acknowledging.  Nonzero turns it off.  */
+  int no_keepalive;
+  /* The peer may ask, with ACK_FREQUENCY and IMMEDIATE_ACK frames
+     (draft-ietf-quic-ack-frequency-14), for fewer acknowledgements than the
+     one in two packets, within 25 milliseconds, that is the default.  The
+     transport parameter min_ack_delay says how little delay the peer may
+     ask for, in microseconds: 0 is 1000.  Nonzero no_ack_frequency leaves
+     the parameter out, takes no notice of the frames, and sends none.  */
+  uint64_t min_ack_delay_us;
+  int no_ack_frequency;
+  /* Keys are replaced (RFC 9001 section 6) after this many packets sent
+     under them, before the limit on what one key may protect.  0: 2^22,
+     which is also the most that is taken.  An endpoint that only
+     acknowledges sends a PING so that the peer's answer lets it update.  */
+  uint64_t key_update_packets;
   /* The round trip time assumed until one is measured, in microseconds
      (RFC 9002 section 6.2.2: 333 ms unless the endpoint knows better).  It
      sets how soon the first probes go out and how fast they back off, so a
@@ -269,6 +305,16 @@ typedef struct gq_conn_config
   int congestion_control;
   uint64_t initial_max_data;		/* 0: 1 MiB.  */
   uint64_t initial_max_stream_data;	/* Each stream type; 0: 256 KiB.  */
+  /* Receive windows are tuned to the round trip (RFC 9000 section 4.2): the
+     credit given a peer starts at initial_max_data and
+     initial_max_stream_data, and each time it has to be raised again within
+     two round trips of the last, the window was what held the peer back and
+     is doubled, up to these.  Without that a transfer is held to one window
+     per round trip however fast the path.  0: 16 MiB and 8 MiB.  A ceiling
+     no larger than the initial value turns the tuning off; a window is never
+     made smaller.  */
+  uint64_t max_data_ceiling;
+  uint64_t max_stream_data_ceiling;
   uint64_t initial_max_streams_bidi;	/* 0: 100.  */
   uint64_t initial_max_streams_uni;	/* 0: 100.  */
   size_t send_buffer;			/* Per stream; 0: 256 KiB.  */
@@ -314,7 +360,10 @@ typedef struct gq_conn_config
   uint64_t max_datagram_frame_size;
   size_t datagram_queue;
   /* Client: a token from an earlier connection's NEW_TOKEN, sent in the
-     first Initial (copied; at most 512 bytes).  */
+     first Initial (copied; at most 512 bytes).  The connection must start in
+     the version the token was given for (VERSION above); a server takes no
+     token of another version, and makes the client prove its address
+     again.  */
   const uint8_t *token;
   size_t token_len;
   /* The path the connection starts on, if known: a client's is its socket
@@ -349,6 +398,24 @@ typedef struct gq_conn_config
   /* Wall clock in seconds, for token ages.  NULL uses time().  */
   uint64_t (*wall_seconds) (void *user);
   void *wall_user;
+  /* Whether two addresses are those of one host, differing at most in the
+     port, which the library cannot tell from their bytes.  A peer that
+     turns up at another port of the same host (a NAT rebinding) is likely
+     on the same path, so, as RFC 9000 section 9.4 says, its congestion
+     controller and round trip time estimate are kept; they are reset for
+     any other change.  Return nonzero for the same host.  Without it, any
+     change resets them.  */
+  int (*same_host) (void *user, const gq_addr *a, const gq_addr *b);
+  void *same_host_user;
+  /* Server: what the host part of an address is, as
+     gq_admit_config.host_of says (listen.h), for the tokens a connection
+     sends after the client's address changes: RFC 9000 section 9.3 has the
+     server send new address validation tokens once it has verified a new
+     client address, bound to that address, or to its host part if this is
+     set.  Without it they are bound to the whole address.  */
+  size_t (*host_of) (void *user, const uint8_t *addr, size_t len,
+                     uint8_t *out);
+  void *host_of_user;
   /* qlog (qlog.h): if set, called with each event of
      draft-ietf-quic-qlog-quic-events the connection produces, of the
      importance QLOG_IMPORTANCE (a gq_qlog_importance) and the ones before it:
@@ -384,7 +451,8 @@ typedef struct gq_conn_accept
 				   becomes our first source ID.  */
   const gq_token_keys *token_keys;	/* Non-NULL: send NEW_TOKEN after the
 				   handshake.  Must outlive the connection.  */
-  uint8_t addr[64];		/* The client's address, as bound to tokens.  */
+  uint8_t addr[64];		/* The client's address as bound to NEW_TOKEN
+				   tokens: its host part (listen.h).  */
   size_t addr_len;
 } gq_conn_accept;
 
@@ -487,6 +555,27 @@ int gq_conn_send_path (gq_conn *c, uint64_t now_us, uint8_t *out, size_t cap,
    handshake.  TO may be NULL.  */
 int gq_conn_send_ecn (gq_conn *c, uint64_t now_us, uint8_t *out, size_t cap,
                       size_t *len, gq_path *to, int *ecn);
+
+/* The application's send of a datagram of SIZE bytes, built by one of the
+   calls above, failed because it is larger than the local interface or
+   route carries (EMSGSIZE).  The datagram is dropped as if the network had
+   lost it, but is not waited for: a path MTU probe of that size is ruled out
+   at once, and a datagram of a size the connection was using takes it back
+   to 1200 bytes and searches again below SIZE, where otherwise the
+   connection would wait for several timeouts to learn the same (RFC 8899
+   section 4.4).  */
+void gq_conn_send_too_big (gq_conn *c, uint64_t now_us, size_t size);
+
+/* The certificate chain the peer presented and that was accepted, leaf
+   first, N certificates, in DER.  A client gets the server's; a server gets
+   the client's, which exists only if the server asked for one (client_auth
+   in its gq_tls_server_config) and the client sent it.  Valid until the
+   connection is freed; from the connected event on.  GQ_ERR_UNAVAILABLE if
+   there is none: the handshake is not done, the session was resumed (no
+   certificates are exchanged), or the server did not ask and the client
+   sent none.  */
+int gq_conn_get_peer_chain (const gq_conn *c, const gq_slice **chain,
+                            size_t *n);
 
 /* The path the connection currently sends on; GQ_ERR_UNAVAILABLE if it is
    not known yet.  */
@@ -644,7 +733,15 @@ int gq_conn_stream_stop_sending (gq_conn *c, uint64_t id, uint64_t error);
    instead of buffering without bound.  */
 int gq_conn_stream_hold (gq_conn *c, uint64_t id, int hold);
 
-/* Room left in the send buffer of a stream.  */
+/* Room left in the send buffer of a stream: what gq_conn_stream_write takes
+   now.  The buffer holds what has not been acknowledged, up to
+   gq_conn_config.send_buffer, so a stream the peer's flow control has
+   stopped fills it and stays full, which is the backpressure; room returns,
+   with a stream_writable event, as the peer takes data.  It is 0 once the
+   sending side has been finished or reset (STOP_SENDING included) or the
+   connection is closing, where a write fails and the writer has been told
+   by stream_stopped or closed.  How long to wait for room is the caller's
+   to bound, with its own timer.  */
 size_t gq_conn_stream_room (const gq_conn *c, uint64_t id);
 
 /* ---- DATAGRAM (RFC 9221) ---- */

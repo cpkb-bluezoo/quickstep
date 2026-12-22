@@ -20,6 +20,8 @@
 # include <config.h>
 #endif
 
+#include <stdio.h>
+
 #include <quickstep/status.h>
 #include <quickstep/tparams.h>
 #include <quickstep/packet.h>
@@ -283,9 +285,59 @@ test_version_information (void)
   }
 }
 
+/* min_ack_delay (draft-ietf-quic-ack-frequency-14, section 3): in
+   microseconds, and not more than max_ack_delay, in milliseconds, whichever
+   comes first on the wire.  */
+static void
+test_min_ack_delay (void)
+{
+  gq_transport_params tp, back;
+  uint8_t b[64];
+  size_t n;
+  const char *id = "c0000000ff04de1b";
+  char hex[128];
+
+  /* 1000 microseconds, with the default max_ack_delay of 25 milliseconds.  */
+  snprintf (hex, sizeof hex, "%s02" "43e8", id);
+  CHECK_EQ (decode_hex (hex, GQ_ROLE_CLIENT), GQ_OK);
+  /* 25000 is as much as 25 milliseconds, 25001 is more.  */
+  snprintf (hex, sizeof hex, "%s04" "800061a8", id);
+  CHECK_EQ (decode_hex (hex, GQ_ROLE_SERVER), GQ_OK);
+  snprintf (hex, sizeof hex, "%s04" "800061a9", id);
+  CHECK_EQ (decode_hex (hex, GQ_ROLE_SERVER), GQ_ERR_ENCODING);
+  /* Against an explicit max_ack_delay, in either order.  */
+  snprintf (hex, sizeof hex, "0b0101%s02" "43e8", id);	/* 1 ms; 1000 us */
+  CHECK_EQ (decode_hex (hex, GQ_ROLE_CLIENT), GQ_OK);
+  snprintf (hex, sizeof hex, "%s02" "43e9" "0b0101", id);	/* 1001 us */
+  CHECK_EQ (decode_hex (hex, GQ_ROLE_CLIENT), GQ_ERR_ENCODING);
+  /* Twice, or with a length that is not one varint.  */
+  snprintf (hex, sizeof hex, "%s0100%s0100", id, id);
+  CHECK_EQ (decode_hex (hex, GQ_ROLE_CLIENT), GQ_ERR_ENCODING);
+  snprintf (hex, sizeof hex, "%s0240", id);
+  CHECK_EQ (decode_hex (hex, GQ_ROLE_CLIENT), GQ_ERR_ENCODING);
+
+  /* A round trip, after the parameters that come before it.  */
+  gq_tp_defaults (&tp);
+  tp.max_idle_timeout = 30000;
+  gq_tp_set_present (&tp, GQ_TP_MAX_IDLE_TIMEOUT);
+  tp.min_ack_delay = 2500;
+  gq_tp_set_present (&tp, GQ_TP_MIN_ACK_DELAY);
+  CHECK_EQ (gq_tp_encode (&tp, GQ_ROLE_CLIENT, b, sizeof b, &n), GQ_OK);
+  CHECK_EQ (gq_tp_decode (b, n, GQ_ROLE_CLIENT, &back), GQ_OK);
+  CHECK (gq_tp_has (&back, GQ_TP_MIN_ACK_DELAY));
+  CHECK_EQ (back.min_ack_delay, 2500);
+  CHECK_EQ (back.max_idle_timeout, 30000);
+  /* Absent means absent, not zero.  */
+  gq_tp_defaults (&tp);
+  CHECK_EQ (gq_tp_encode (&tp, GQ_ROLE_CLIENT, b, sizeof b, &n), GQ_OK);
+  CHECK_EQ (gq_tp_decode (b, n, GQ_ROLE_CLIENT, &back), GQ_OK);
+  CHECK (!gq_tp_has (&back, GQ_TP_MIN_ACK_DELAY));
+}
+
 int
 main (void)
 {
+  test_min_ack_delay ();
   test_rfc_vector ();
   test_server_roundtrip ();
   test_rejects ();

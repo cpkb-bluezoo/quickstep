@@ -341,7 +341,8 @@ env_or (const char *name, const char *fallback)
   return v && *v ? v : fallback;
 }
 
-/* The congestion controller, from QUICKSTEP_CC: "cubic", "newreno", or unset
+/* The congestion controller, from QUICKSTEP_CC: "cubic", "newreno", "bbr", or
+   unset
    for the library's default.  The runner passes the container only its own
    variables, so the image sets this (Dockerfile, CONGESTION_CONTROL).  An
    unknown value is an error rather than a silent default, so that a
@@ -357,7 +358,9 @@ congestion_control (void)
     return GQ_CC_CUBIC;
   if (!strcmp (v, "newreno"))
     return GQ_CC_NEWRENO;
-  fprintf (stderr, "unknown QUICKSTEP_CC \"%s\" (cubic or newreno)\n", v);
+  if (!strcmp (v, "bbr"))
+    return GQ_CC_BBR;
+  fprintf (stderr, "unknown QUICKSTEP_CC \"%s\" (cubic, newreno or bbr)\n", v);
   exit (1);
 }
 
@@ -368,6 +371,8 @@ congestion_control_name (void)
     {
     case GQ_CC_NEWRENO:
       return "newreno";
+    case GQ_CC_BBR:
+      return "bbr";
     default:
       return "cubic";
     }
@@ -508,6 +513,26 @@ sa_to_addr (const struct sockaddr *sa, gq_addr *a)
       memcpy (a->data, &s4->sin_addr, 4);
       memcpy (a->data + 4, &s4->sin_port, 2);
     }
+}
+
+/* The host part of an address made by sa_to_addr: all but the port.  */
+static size_t
+host_of (void *user, const uint8_t *addr, size_t len, uint8_t *out)
+{
+  (void) user;
+  if (len != 6 && len != 18)
+    return 0;
+  memcpy (out, addr, len - 2);
+  return len - 2;
+}
+
+/* Whether two addresses made by sa_to_addr are one host: all but the port.  */
+static int
+same_host (void *user, const gq_addr *a, const gq_addr *b)
+{
+  (void) user;
+  return a->len == b->len && a->len > 2
+         && memcmp (a->data, b->data, a->len - 2) == 0;
 }
 
 static socklen_t
@@ -1448,11 +1473,14 @@ run_server (struct run *r, const char *cert, const char *key)
 
   memset (&ec, 0, sizeof ec);
   ec.conn.initial_rtt_us = INITIAL_RTT_US;
+  ec.conn.same_host = same_host;
+  ec.conn.host_of = host_of;
   ec.conn.congestion_control = congestion_control ();
   qlog_setup (&ec.conn, 1);
   ec.server = &sc;
   /* Only the retry case may send a Retry: handshake fails if one arrives.  */
   ec.admit.require_retry = r->tc == TC_RETRY;
+  ec.admit.host_of = host_of;
   ec.tickets = 1;
   /* A ticket is worth caching to some clients (xquic's) only if it allows
      early data, so resumption issues such tickets too; a client then asks for
@@ -1710,6 +1738,7 @@ client_session (struct run *r, const gq_trust *trust, size_t first,
     }
   memset (&cc, 0, sizeof cc);
   cc.initial_rtt_us = INITIAL_RTT_US;
+  cc.same_host = same_host;
   cc.congestion_control = congestion_control ();
   qlog_setup (&cc, 0);
   /* Open in v1 whatever else is offered, as the runner checks; the v2 case

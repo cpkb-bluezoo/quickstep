@@ -568,6 +568,66 @@ test_buffer_churn (void)
   gq_sstream_free (&s);
 }
 
+/* The window tuned to the round trip: doubled when it has to be slid again
+   within two round trips, up to the ceiling, never made smaller.  */
+static void
+test_window_tuning (void)
+{
+  gq_rstream r;
+  uint64_t up = 0;
+  uint8_t d[400];
+  int i;
+
+  /* The arithmetic.  */
+  CHECK_EQ (gq_window_tune (100, 1000, 0, 0, 50, 20), 100);	/* Never slid.  */
+  CHECK_EQ (gq_window_tune (100, 1000, 1, 40, 50, 20), 200);	/* Soon.  */
+  CHECK_EQ (gq_window_tune (100, 1000, 1, 10, 50, 20), 100);	/* Late.  */
+  CHECK_EQ (gq_window_tune (100, 1000, 1, 40, 50, 10), 100);	/* Not within.  */
+  CHECK_EQ (gq_window_tune (600, 1000, 1, 40, 50, 20), 1000);	/* Ceiling.  */
+  CHECK_EQ (gq_window_tune (1000, 1000, 1, 40, 50, 20), 1000);
+  CHECK_EQ (gq_window_tune (2000, 1000, 1, 40, 50, 20), 2000);	/* Not less.  */
+  CHECK_EQ (gq_window_tune (100, 0, 1, 40, 50, 20), 100);	/* Off.  */
+  CHECK_EQ (gq_window_tune (100, 1000, 1, 60, 50, 20), 100);	/* Clock back.  */
+  CHECK_EQ (gq_window_tune ((uint64_t) 1 << 62, (uint64_t) 1 << 62, 1, 40, 50,
+                            20), (uint64_t) 1 << 62);
+
+  /* A stream: the first slide keeps the window, a second one soon after
+     doubles it, and one long after does not.  */
+  memset (d, 0, sizeof d);
+  gq_rstream_init (&r, 100);
+  CHECK_EQ (gq_rstream_window (&r, 100), 100);
+  CHECK_EQ (gq_rstream_push (&r, 0, d, 60, 0, NULL, NULL, NULL), GQ_OK);
+  r.off = 60;			/* The application took 60 bytes.  */
+  CHECK (gq_rstream_take_tuned (&r, 100, 1000, 1000, 100, &up) && up == 160);
+  CHECK_EQ (gq_rstream_window (&r, 100), 100);
+  r.off = 120;
+  CHECK (gq_rstream_take_tuned (&r, 100, 1000, 1050, 100, &up)
+         && up == 120 + 200);
+  CHECK_EQ (gq_rstream_window (&r, 100), 200);
+  r.off = 230;
+  CHECK (gq_rstream_take_tuned (&r, 100, 1000, 5000, 100, &up)
+         && up == 230 + 200);	/* Too late to double.  */
+  for (i = 0; i < 10; i++)
+    {
+      r.off = r.max_data - 100;
+      if (gq_rstream_take_tuned (&r, 100, 1000, 5050 + 10 * (uint64_t) i, 100,
+                                 &up))
+        CHECK (up <= r.off + 1000);
+    }
+  CHECK (gq_rstream_window (&r, 100) <= 1000);
+  /* Without a ceiling above the initial window it stays as it was.  */
+  gq_rstream_free (&r);
+  gq_rstream_init (&r, 100);
+  for (i = 0; i < 6; i++)
+    {
+      r.off = r.max_data - 40;
+      CHECK (gq_rstream_take_tuned (&r, 100, 100, 100 + (uint64_t) i, 100,
+                                    &up));
+      CHECK_EQ (gq_rstream_window (&r, 100), 100);
+    }
+  gq_rstream_free (&r);
+}
+
 int
 main (void)
 {
@@ -577,5 +637,6 @@ main (void)
   test_ack_keeps_data_in_place ();
   test_buffer_churn ();
   test_recv_rules ();
+  test_window_tuning ();
   TST_DONE ();
 }

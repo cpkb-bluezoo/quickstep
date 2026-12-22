@@ -3,7 +3,6 @@
 # regenerates everything below).
 **/.git
 **/.github
-**/.claude
 /autom4te.cache
 /aclocal.m4
 /configure

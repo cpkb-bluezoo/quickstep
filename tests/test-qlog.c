@@ -232,6 +232,7 @@ static const struct
   { "quic:frames_processed", GQ_QLOG_EXTRA },
   { "quic:stream_data_moved", GQ_QLOG_BASE },
   { "quic:datagram_data_moved", GQ_QLOG_BASE },
+  { "quic:datagram_dropped", GQ_QLOG_BASE },
   { "quic:connection_data_blocked_updated", GQ_QLOG_EXTRA },
   { "quic:stream_data_blocked_updated", GQ_QLOG_EXTRA },
   { "quic:datagram_data_blocked_updated", GQ_QLOG_EXTRA },

@@ -58,6 +58,7 @@ Documentation License''.
 * Address validation::    Retry, tokens and the admission step.
 * Version negotiation::   Version Negotiation and RFC 9368.
 * Path validation and migration::  Moving between network paths.
+* Running a server::     Sockets, batching and threads around the library.
 * Roadmap::               Implementation status and plans.
 * Internationalization::  Message catalogues and the translation domain.
 * GNU Free Documentation License::  Copying this manual.
@@ -1130,6 +1131,35 @@ stream opened, stream data, reset, stop sending, closed, connection ID
 issued and retired) reach the caller through callbacks that run inside
 the call that caused them.
 
+@heading The peer's certificates
+@code{gq_conn_get_peer_chain} returns the chain the peer presented and that
+was accepted, leaf first, in DER, from the connected event on and until the
+connection is freed.  A client gets the server's.  A server gets the
+client's, which it only has if it asked for one
+(@code{gq_tls_server_config.client_auth}) and the client sent one, so that
+the identity of a client that authenticated is available to whatever
+handles its streams.  There is none for a resumed session, which exchanges
+no certificates (the ticket records only that the original handshake
+verified a client), so a server that needs the identity of every
+connection should not offer tickets to clients that authenticate.
+
+@heading Writing to a stream
+@code{gq_conn_stream_write} takes what fits in the stream's send buffer,
+which holds the bytes not yet acknowledged, up to
+@code{gq_conn_config.send_buffer} (256 KiB by default), and returns the number
+taken; @code{gq_conn_stream_room} says how many that is.  The peer's flow
+control does not enlarge it: a peer that grants little leaves the buffer
+full, a writer waits for @code{stream_writable} and the memory is bounded
+whatever the peer does.  The event comes once each time room appears after a
+write was short, and not at all while the peer takes nothing.  A writer is
+never left waiting for it on a stream that has ended: STOP_SENDING calls
+@code{stream_stopped}, after which writes fail and there is no room, and the
+end of the connection calls @code{closed}.  The library has no write timeout,
+because it has no timers of its own: a caller that wants to give up on a
+peer that grants no credit uses its own, and resets the stream or closes the
+connection.  @code{send_buffer} also bounds the data in flight on one
+stream, so a path with a large bandwidth-delay product needs it raised.
+
 @heading Streams
 @file{stream.h} holds the two halves of a stream as separate objects.
 The send half buffers only bytes not yet acknowledged, hands out lost
@@ -1140,6 +1170,86 @@ ahead of a gap, and enforces the final size, flow control and reset rules
 of RFC 9000 section 3.  Both use @file{ranges.h}, a bounded sorted set of
 half-open ranges, so a peer cannot make their bookkeeping grow without
 limit.
+
+@heading Key update
+A connection replaces its 1-RTT keys by itself (RFC 9001 section 6) once it
+has sent @code{gq_conn_config.key_update_packets} packets in them, 2^22 by
+default and at the most, well short of the limit on what one AES-GCM key may
+protect (2^23, at which the connection is closed).  An update waits for an
+acknowledgement of a packet sent in the keys in use, so an endpoint that only
+acknowledges, as a server does for an upload, sends a PING to get one.  The
+peer's update is followed at once, and @code{gq_conn_update_keys} asks for
+one by hand.
+
+@heading Idle timeout and keep-alive
+A connection with nothing received for the smaller of the two advertised
+idle timeouts (@code{gq_conn_config.idle_timeout_ms}, 30 seconds by default)
+is discarded, and the closed event reports @code{GQ_CLOSE_IDLE}.  The timer
+restarts when a packet is received, and when the first ack-eliciting packet
+is sent after one (RFC 9000 section 10.1).  A client with a bidirectional
+stream open is waiting for something, so once half the timeout has passed
+without a packet it sends a PING, which the peer must acknowledge
+(section 10.1.2): a slow response, or a quiet session, is not cut off.  A
+server does not, so that a peer cannot hold its connections open merely by
+acknowledging; @code{no_keepalive} turns it off for a client.
+
+@heading Acknowledgement frequency
+By default an acknowledgement goes out for every second ack-eliciting
+packet, at once for one that is out of order or marked CE, and in any case
+within 25 milliseconds (RFC 9000 section 13.2).  A peer that has few
+packets to say it for, or that sends so many that acknowledging each pair
+costs more than it saves, can ask for something else with the extension
+draft-ietf-quic-ack-frequency (draft 14, whose codepoints are still
+provisional), and quickstep takes the frames.  The transport parameter
+@code{min_ack_delay} (microseconds; @code{gq_conn_config.min_ack_delay_us},
+1000 by default) says how short a delay the peer may ask for.
+An ACK_FREQUENCY frame names the number of ack-eliciting packets that may be
+received before one is acknowledged, the longest delay, and how far out of
+order a packet has to be before it is acknowledged at once (0 is never, 1 the
+usual rule, more a distance in packet numbers from the packet last
+acknowledged, as in section 6.2 of the draft).  An older frame is ignored, and
+a delay below @code{min_ack_delay} or of 16384 milliseconds or more closes the
+connection with PROTOCOL_VIOLATION.  IMMEDIATE_ACK asks for the packet that
+carries it to be acknowledged at once.  Neither may be in 0-RTT.  With a
+threshold above 1 only the first of a run of CE marks is acknowledged at
+once.  @code{gq_conn_config.no_ack_frequency} leaves the parameter out, takes no
+notice of the frames, and sends none.
+
+Quickstep asks the same of a peer that has sent @code{min_ack_delay}, once the
+handshake is confirmed and there is a round trip time to go by.  It asks for
+a delay of one smoothed round trip (not below the peer's minimum), an
+acknowledgement every quarter of the congestion window in packets, and
+a reordering threshold of 3, the packet threshold of loss detection.  It asks
+again, with the next sequence number, when what it would ask for has
+changed twofold (and not more than once a round trip), when the frame is
+lost, and when the path changes.  A 2 MB download costs the downloading side
+about a tenth of the packets it did.  Until a frame is known to have arrived
+the probe timeout allows for the longer of the delay the peer applies and the
+one asked for.  An IMMEDIATE_ACK goes in each probe, and when the oldest
+ack-eliciting packet still out is more than a round trip and the delay asked
+for old, since the peer may be holding an acknowledgement for a threshold
+that will not be reached.  It is not sent as the last packet before the
+connection goes idle, nor with the first one after, nor with path MTU probes.
+Quickstep does not yet acknowledge after a round trip without one when a
+threshold above 1 is in force.
+
+@heading Receive windows
+The credit given the peer, for the connection (MAX_DATA) and for each
+stream (MAX_STREAM_DATA), is a window that slides: once half of it has been
+used it is raised so that it again reaches a window beyond what the
+application has taken.  A window of fixed size holds a transfer to that much
+a round trip, however fast the path, so it is tuned (RFC 9000 section 4.2):
+if it has to be slid again within two round trips of the last time, the
+peer was held back by the window and not by the path, and the window is
+doubled, up to @code{gq_conn_config.max_data_ceiling} (16 MiB by default)
+and @code{max_stream_data_ceiling} (8 MiB).  It starts at
+@code{initial_max_data} and @code{initial_max_stream_data}, is never made
+smaller, and stays as it is for a ceiling that is no larger.  The ceilings
+are what a peer can make a connection hold for it when data arrives ahead of
+a gap, so lower them on a server that has many connections.
+@code{gq_conn_config.send_buffer} bounds what the sending side keeps in
+flight on a stream in the same way, and wants to be raised as well for a
+path with a long round trip and a high rate.
 
 @heading Packets that come before their keys
 Datagrams can be reordered, so a Handshake or 1-RTT packet can arrive before
@@ -1197,12 +1307,13 @@ in each direction.
 @cindex pacing
 @cindex CUBIC
 @cindex NewReno
+@cindex BBR
 @cindex HyStart++
 What a connection may have in flight is limited by a congestion window
 (@file{src/cc.c}, apart from the connection and testable on its own).
 @code{gq_conn_config.congestion_control} chooses the controller:
-@code{GQ_CC_CUBIC} (the default; RFC 9438) or @code{GQ_CC_NEWRENO} (RFC 9002
-section 7).  Both start from the initial window of RFC 9002 section 7.2
+@code{GQ_CC_CUBIC} (the default; RFC 9438), @code{GQ_CC_NEWRENO} (RFC 9002
+section 7) or @code{GQ_CC_BBR} (described below).  CUBIC and NewReno start from the initial window of RFC 9002 section 7.2
 (ten datagrams) and share slow start, recovery periods and persistent
 congestion; they differ in how far the window falls on loss (0.7 for CUBIC,
 0.5 for NewReno) and how it grows afterwards.  CUBIC follows
@@ -1211,6 +1322,60 @@ window where the loss happened and on beyond it, grows like Reno while that
 would be faster (a small window on a short path), and lowers @math{W_max}
 further when a loss comes before the last maximum was regained (fast
 convergence).
+
+@heading BBR
+@code{GQ_CC_BBR} is BBRv3 (draft-ietf-ccwg-bbr-07, @file{src/bbr.c}).  CUBIC
+and NewReno fill whatever queue the bottleneck has and back off on any loss;
+BBR instead keeps a model of the path, its bandwidth (the largest delivery
+rate recently measured, from @file{src/rate.c}) and its round trip time, and
+sends at the rate and with the window that model gives.  It sends faster than
+the model for a round trip in every few seconds to see whether there is more
+(ProbeBW), slows to a few datagrams for 200 milliseconds once in ten seconds
+to see the true round trip (ProbeRTT), and treats a loss as a signal only if
+more than 2% of what was in flight is lost, so that a path that drops one
+datagram in a hundred does not slow it.  Pacing is at its own rate, not the
+window's.  The model is bounded in the short term after lossy rounds and in
+the long term after a probe that lost too much.
+
+Two departures from the draft.  It gives no response to ECN: here a round trip
+that sees new CE marks lowers the short-term bounds as a lossy one does.
+And loss recovery here never finds that a loss was spurious, so the state the
+draft saves to undo its response to one is not kept.  Connection migration
+starts the model over, except for a change of port alone.
+
+@cindex controllers, measured
+All three controllers on the test network's simulated bottleneck link, 10
+Mbit/s with 40 ms of round trip time, sending a download of the size shown.
+A transfer cannot take less than its size divided by 1.25 bytes a
+microsecond (the last column).  ``Drops'' is datagrams the queue threw away.
+One run each: BBR's times vary by a few percent between runs, since it
+draws the timing of its probes at random.
+
+@multitable @columnfractions .27 .13 .13 .13 .17 .17
+@headitem Link @tab NewReno @tab CUBIC @tab BBR @tab Drops (NewReno / CUBIC / BBR) @tab Least possible
+@item 6 MB, queue of 120000 bytes (2.4 BDP)
+@tab 5.07 s @tab 5.07 s @tab 5.06 s @tab 40 / 51 / 0 @tab 4.80 s
+@item 6 MB, queue of 20000 bytes (0.4 BDP)
+@tab 5.66 s @tab 5.34 s @tab 5.48 s @tab 55 / 68 / 93 @tab 4.80 s
+@item 3 MB, queue of 120000 bytes, and 1% of datagrams lost besides
+@tab 11.0 s @tab 9.0 s @tab 2.9 s @tab 0 / 0 / 0 @tab 2.40 s
+@item 18 MB, queue of 120000 bytes
+@tab 15.0 s @tab 15.0 s @tab 15.2 s @tab 41 / 56 / 0 @tab 14.4 s
+@end multitable
+
+The bandwidth-delay product (BDP) of this link is 50000 bytes, so the
+queue of the second row is shorter than it, which no controller escapes losing
+to.  The third row is the one random loss decides: CUBIC and NewReno take each lost datagram
+for congestion and keep their windows small, while BBR, which sees no rise in
+delay, does not.  BBR's estimate of the link was 1.2505 bytes a microsecond
+for a true 1.25, and its round trip time 40.03 ms for 40.  Where the queue is
+deep BBR keeps the bytes in flight near the bandwidth-delay product and
+loses nothing, which CUBIC and NewReno cannot, since they fill the queue
+before they find its end; where it is shallow BBR drops more than CUBIC.  Only
+the BBR and CUBIC times are bounds in @file{tests/test-conn-int.c}; the
+table is the output of the same runs with NewReno added.  BBR is not the
+default: it has only been run against itself on a simulated link, not
+against other implementations' bottlenecks.
 
 @heading Slow start
 Slow start runs HyStart++ (RFC 9406) for both controllers, so that a path
@@ -1221,7 +1386,7 @@ growth to a quarter, and five such rounds end slow start without waiting
 for a loss.  A round trip time that falls back returns to normal slow start.
 
 @heading Pacing
-Bulk stream data is paced (RFC 9002 section 7.7): a token bucket spreads the
+Bulk stream data and DATAGRAM frames are paced (RFC 9002 section 7.7): a token bucket spreads the
 window over the round trip at 1.25 windows per round trip, or 2 in slow
 start, rather than putting it on the wire back to back.  From idle the
 initial window may leave at once.  With data in flight, credit is held to one
@@ -1274,8 +1439,10 @@ and qlog has @code{ecn_state_updated} and the codepoint of each datagram.
 @heading Path MTU discovery
 Datagrams start at 1200 bytes, which every path carries (RFC 9000 section
 14), and grow (RFC 9000 section 14.3, RFC 8899).  Once the handshake is
-confirmed a probe is sent: a PING and padding in a datagram of the size to
-try, alone, so that it is acknowledged if the path takes the size and lost if
+confirmed, and a second has passed (a probe is padding, which a connection
+that is over in a few round trips would pay for and never gain from; the
+wait starts again on a new path), a probe is sent: a PING and padding in a
+datagram of the size to try, alone, so that it is acknowledged if the path takes the size and lost if
 not.  @code{gq_conn_config.max_udp_payload} is the ceiling, 1452 by default
 (within 1200 and 2048), and the peer's @code{max_udp_payload_size} bounds it
 too.  The first probe is at the ceiling, which most paths take.  After three
@@ -1293,7 +1460,12 @@ the connection returns to has the size it had.  Three timeouts in a row while
 datagrams are larger than 1200 bytes (a path that no longer takes the size,
 a ``black hole'') take the size back to 1200 and the search runs below the
 old size; and a search that ended below the ceiling is made again after 600
-seconds, as the path may have improved.  The congestion controller and the
+seconds, as the path may have improved.  A send that the local stack refuses as too large
+(@code{EMSGSIZE}, from an interface or route with a smaller MTU than the
+search has reached) is reported with @code{gq_conn_send_too_big}, with the
+size of the datagram: a probe of that size is ruled out at once, and a size
+the connection was using is given up for 1200 bytes and a search below it,
+without waiting for the timeouts.  The congestion controller and the
 pacer count in the size in use, so the minimum window and the growth per
 round trip follow it.  @code{gq_conn_get_stats} reports
 @code{max_datagram_size} and @code{pmtu_done}, and qlog has
@@ -1312,7 +1484,8 @@ Receive buffers must hold datagrams of @code{max_udp_payload}.
 @cindex events
 A connection can report what it does as the events of
 draft-ietf-quic-qlog-quic-events: packets sent, received and dropped,
-frames, streams, keys, the recovery metrics, losses, timers, paths.  Like
+frames, streams, DATAGRAM data moved and dropped, keys, the recovery
+metrics, losses, timers, paths.  Like
 everything in quickstep it is a callback and nothing else: the library opens
 no file, reads no environment variable and writes nothing to stderr.  Set
 @code{gq_conn_config.qlog} (@file{quickstep/qlog.h}) and each event arrives
@@ -1487,6 +1660,41 @@ NEW_TOKEN for the client to use next time (the client receives it through
 the @code{new_token} event and passes it as @code{token} in its
 configuration).
 
+A Retry token that has expired, or that comes back on a destination ID
+other than the one the Retry chose, is not answered with another Retry,
+which a client ignores: the reply is an Initial packet closing with
+INVALID_TOKEN, protected with the Initial keys of the client's own
+destination ID, so that nothing is kept.  A token that cannot be opened is
+taken for none, since it may be a NEW_TOKEN from a key that has rotated out
+or another server's.  A Retry token sent from a different address cannot be
+told from one of those, and gets a new Retry.
+
+A Retry token is bound to the client's whole address, but a NEW_TOKEN
+token is meant for a later connection, which often comes from another port
+(RFC 9000 section 8.1.3).  The library cannot tell what the bytes of an
+address mean, so @code{gq_admit_config.host_of} tells it: it writes the
+host part of an address, and NEW_TOKEN tokens are bound to that.  Without
+it they are bound to the whole address, and a client that comes back from
+another port is made to prove its address again.
+
+Tokens of both kinds are also bound to the QUIC version (RFC 9369 section
+5): a server takes none that was made for another version, and a connection
+that changed version by compatible negotiation gives its tokens the version
+it ended with.  The @code{new_token} event therefore carries the version.  A
+client keeps each token with it and starts the next connection in that
+version, with @code{gq_conn_config.version}; one that starts in version 1
+and is moved to version 2 holds a version 2 token, which its next version 1
+Initial cannot present, and which is refused (with a Retry for it to follow)
+when it does.
+
+After a server has verified that a client has moved to another address, it
+sends a new NEW_TOKEN for it (RFC 9000 section 9.3), since the ones the
+client holds are bound to the address it began at.  The connection needs the
+same @code{host_of} as the admission step, in @code{gq_conn_config.host_of},
+to tell a move to another host from a new port of the same one, for which
+the old tokens are still good and none is sent; without it a change of port
+counts too.
+
 The client follows a Retry automatically: it verifies the integrity tag,
 keeps the token, switches to the new destination ID and Initial keys and
 sends its first flight again.  It accepts one Retry, and only before
@@ -1590,7 +1798,23 @@ address until it validates, and validates it.  The previous path is kept
 until then.  If validation fails, the connection goes back to it and
 ignores the failed address for ten seconds so a spoofed or unreachable
 address cannot make it flap.  On a switch the congestion controller and
-RTT estimator start again (section 9.4).  At most three candidate paths
+RTT estimator start again (section 9.4), unless only a port changed, which
+is probably a NAT rebinding on the same path: the library cannot tell a port
+from the rest of an address, so @code{gq_conn_config.same_host} says whether
+two addresses are of one host, and with it a move to another port of the same
+host, at either end, keeps what was learned.  When they start again, what
+was in flight on the old path stops holding space in the new window, and its
+acknowledgement or loss measures nothing of the new path: it gives no round
+trip time sample, opens no window and causes no reduction.  Frames in packets
+lost on the old path are still sent again.
+
+A server that keeps lists of the addresses it serves can stop a client from
+leaving them by moving: the @code{path_allowed} event is asked about a path
+the client's packets have started to arrive from, before anything is done
+about it, and returning 0 refuses.  No PATH_CHALLENGE goes there, a
+PATH_CHALLENGE from there is not answered, and the connection stays where it
+was.  The refusal is remembered for ten seconds, so a stream of packets
+from that address does not ask again for each one.  At most three candidate paths
 are tracked.
 
 @heading Active migration
@@ -1640,6 +1864,111 @@ and ignores the one it receives.  Set @code{disable_spin_bit} in
 @heading Not done
 The server's preferred_address, multipath, and choosing among several
 local addresses are left to the application.
+
+@node Running a server
+@chapter Running a server
+
+@cindex socket buffers
+@cindex GSO
+@cindex GRO
+@cindex threads
+The library owns no socket, thread or timer, so how fast a server can go
+depends on what the application does around it.  This chapter says what the
+library allows.  It was written from the interfaces and the interop
+endpoint (@file{integration/quic-interop-runner/endpoint.c}); the batching
+and multi-threaded arrangements below have not been run.
+
+@heading Socket buffers
+A datagram that arrives while the socket's receive buffer is full is
+dropped by the kernel, and the connection takes it for a loss in the
+network.  Linux's default is a few hundred kilobytes, which a fast sender
+fills quickly while the application is busy elsewhere.  Raise @code{SO_RCVBUF} and @code{SO_SNDBUF}; the interop endpoint asks for
+2 MiB each.  The kernel limits the request to @code{net.core.rmem_max} and
+@code{net.core.wmem_max} (@code{SO_RCVBUFFORCE} lifts that for a process
+with @code{CAP_NET_ADMIN}), so check what @code{getsockopt} reports back.
+
+@heading Batching sends (GSO)
+@code{gq_endpoint_send} and @code{gq_conn_send} give one datagram a call.
+A caller that wants Linux's @code{UDP_SEGMENT} (generic segmentation
+offload) collects datagrams from successive calls and sends them with one
+@code{sendmsg}.  The kernel's rule is that every segment but the last has
+the same size, and a send has one destination and one ECN field, so a batch
+ends when a datagram:
+@itemize @bullet
+@item
+is for a different path than the first (@code{to}),
+@item
+has a different ECN field (@code{gq_endpoint_send_ecn} and
+@code{gq_conn_send_ecn} report it; set it with @code{IP_TOS} or
+@code{IPV6_TCLASS} in the control message of the send),
+@item
+is larger than the first, or
+@item
+is smaller than the first, which it may be, but only as the last.
+@end itemize
+Datagrams are paced (@ref{Congestion control}): the library holds credit to
+a datagram and a millisecond's worth at the current rate, so a connection
+that is held back by its pacer yields one datagram a call and there is
+nothing to batch, while a fast one yields several.  Batching does not
+change what is sent, only how it is handed to the kernel; the kernel takes
+at most 64 segments in a send.  If a batched send fails with @code{EMSGSIZE}, the
+kernel has not said which datagram was too big: send them one at a time, and
+report the one that fails with @code{gq_conn_send_too_big}.
+
+@heading Batching receives
+@code{gq_endpoint_recv} takes one datagram and decrypts it in place.  Read
+a batch with @code{recvmmsg}, or a coalesced one with @code{UDP_GRO} (the
+segment size comes in the control message), and make one call for each
+datagram, each with its own region of the buffer, since the call writes to
+it.  Receiving a batch before sending anything is fine: the endpoint marks
+the connections that have something to send, and the next calls to
+@code{gq_endpoint_send} serve them in turn.  The ECN field of each
+datagram is given to @code{gq_endpoint_recv_ecn}; read it from the control
+message that came with the datagram.
+
+@heading Threads
+An endpoint, like a connection, is used by one thread at a time.  A server
+that uses several cores runs one endpoint on each, each with its own
+socket, binding the same address and port with @code{SO_REUSEPORT} so that
+the kernel spreads clients between them.  Nothing in an endpoint is shared
+with another, which has consequences:
+@itemize @bullet
+@item
+@strong{A client that moves reaches another thread.}  The kernel picks a
+socket by the four-tuple of the datagram, so after a migration, or a NAT
+rebinding, the same connection's packets go to whichever thread the new
+four-tuple hashes to.  That endpoint does not know the connection ID, so
+the packet never reaches the connection: the endpoint answers with a
+stateless reset, which the client takes for a reset of its connection only
+if that endpoint's reset key is the owner's (below), and otherwise ignores,
+and the connection stalls.  The application must send each datagram to the endpoint that owns its
+connection ID.  A QUIC-LB connection ID (@ref{Endpoint}) makes that
+possible: give each thread its own server id, and either decode it with
+@code{gq_quiclb_decode_server_id} in a thread that reads every datagram and
+hands it on, or in a @code{SO_ATTACH_REUSEPORT_EBPF} program that chooses
+the socket in the kernel.  The library does not provide either.
+@item
+@strong{Token keys are the endpoint's own.}  Each serving endpoint makes
+random keys for Retry and NEW_TOKEN tokens, and @code{gq_endpoint_config}
+has no way to give it others.  A token one thread issues is not accepted by
+another, which treats it as no token and asks for a Retry: a client that
+comes back from a new port to a thread other than the one that issued its
+token pays one more round trip, and nothing fails.
+@item
+@strong{Tickets and the replay cache.}  The endpoint's ticket keys and
+replay cache are its own too.  To resume sessions and take 0-RTT data across
+threads, give every endpoint the same ticket keys and the same replay check
+through the TLS configuration (@code{ticket_keys}, @code{replay_check}).
+Neither the ticket key ring nor the replay cache is thread safe, so a ring
+or a cache shared between endpoints needs a lock of the application's.  A
+cache per thread admits a replay once on each thread.
+@item
+@strong{The reset key.}  Set @code{reset_key} to the same value on every
+thread and across restarts, so that a thread shown a packet for a connection
+another owns answers with the token the client expects.  Do that only with
+connection IDs that say which server they belong to
+(@ref{Application responsibilities}).
+@end itemize
 
 @node Roadmap
 @chapter Roadmap

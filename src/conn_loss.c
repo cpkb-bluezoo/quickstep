@@ -46,12 +46,25 @@ cc_init (gq_conn *c)
 {
   uint32_t size = c->pmtu_cur ? c->pmtu_cur : CC_MAX_DATAGRAM;
 
-  cong_init (&c->cc, c->cfg.congestion_control == GQ_CC_NEWRENO
-                     ? GQ_CC_NEWRENO : GQ_CC_CUBIC, size);
+  uint64_t seed = 0;
+
+  /* BBR draws the timing of its bandwidth probes from this; a connection that
+     cannot get a random number gets the same sequence every time, which
+     only costs the spread between connections.  */
+  if (c->cfg.congestion_control == GQ_CC_BBR
+      && gq_random (&seed, sizeof seed) != GQ_OK)
+    seed = c->now;
+  cong_init_seeded (&c->cc, c->cfg.congestion_control == GQ_CC_NEWRENO
+                            ? GQ_CC_NEWRENO
+                            : c->cfg.congestion_control == GQ_CC_BBR
+                            ? GQ_CC_BBR : GQ_CC_CUBIC, size, seed);
   /* RFC 9002 section 7.7: bursts are limited to the initial window.  */
   pacer_init (&c->pace, c->cc.cwnd, size);
   c->send_blocked = 1;
   c->pace_deadline = c->pace_wait_us = 0;
+  drate_init (&c->dr);
+  memset (&c->rate_b, 0, sizeof c->rate_b);
+  c->have_rs = 0;
   /* A new path starts the reports over.  */
   c->ql.cc_state = NULL;
   c->ql.met.valid = 0;
@@ -66,7 +79,7 @@ conn_pacing_rate (const gq_conn *c)
 {
   if (!c->have_rtt)
     return 0;
-  return pacer_rate (c->cc.cwnd, c->cc.ssthresh, c->srtt);
+  return cong_pacing_rate (&c->cc, c->srtt);
 }
 
 void
@@ -91,6 +104,10 @@ sp_sent_add (gq_conn *c, int sp, const sent_pkt *p)
   s->sent[s->n_sent++] = *p;
   if (p->in_flight)
     {
+      s->sent[s->n_sent - 1].tx = drate_on_sent (&c->dr, p->time_us, p->size,
+                                                 c->bytes_in_flight);
+      cong_on_sent (&c->cc, p->time_us, p->size, c->bytes_in_flight,
+                    drate_is_app_limited (&c->dr));
       pacer_on_sent (&c->pace, p->size, p->time_us, conn_pacing_rate (c),
                      c->bytes_in_flight == 0);
       c->bytes_in_flight += p->size;
@@ -260,6 +277,12 @@ requeue_frames (gq_conn *c, int sp, sent_pkt *p)
           if (c->token_keys)
             c->new_token_pending = 1;
           break;
+        case SF_ACK_FREQUENCY:
+          /* Asked again, with a new sequence number, unless a later frame
+             has gone since (section 8.2).  */
+          if (f->a + 1 == c->af_next_seq)
+            c->af_pending = 1;
+          break;
         default:
           break;
         }
@@ -317,6 +340,19 @@ frames_acked (gq_conn *c, int sp, const sent_pkt *p)
         case SF_HANDSHAKE_DONE:
           c->handshake_done_acked = 1;
           conn_maybe_confirm (c);
+          break;
+        case SF_ACK_FREQUENCY:
+          /* The peer has it, so it is the delay the peer now applies; what
+             is in flight is no longer more than that when this was the
+             last frame sent.  */
+          if (!c->af_have_acked || f->a > c->af_acked_seq)
+            {
+              c->af_have_acked = 1;
+              c->af_acked_seq = f->a;
+              c->peer_max_ack_delay_us = f->b;
+              if (f->a + 1 == c->af_next_seq)
+                c->af_inflight_us = 0;
+            }
           break;
         default:
           break;
@@ -439,7 +475,10 @@ process_ack (gq_conn *c, int sp, const gq_frame *f, uint64_t now)
       if (x.got[i].ack_eliciting)
         ae = 1;
     }
-  if (have_largest && ae)
+  /* The acknowledgement of a packet sent before a move to another address
+     measures the path left behind (RFC 9000 section 9.4).  */
+  if (have_largest && ae
+      && !(sp == SP_APP && f->u.ack.largest < c->path_first_pn))
     {
       uint64_t delay = 0;
 
@@ -451,8 +490,8 @@ process_ack (gq_conn *c, int sp, const gq_frame *f, uint64_t now)
              to subtract, not a small one that wrapped.  */
           delay = f->u.ack.delay > (UINT64_MAX >> e) ? UINT64_MAX
                                                       : f->u.ack.delay << e;
-          if (c->handshake_confirmed && delay > c->peer_max_ack_delay_us)
-            delay = c->peer_max_ack_delay_us;
+          if (c->handshake_confirmed && delay > conn_peer_ack_delay (c))
+            delay = conn_peer_ack_delay (c);
         }
       update_rtt (c, now > largest_time ? now - largest_time : 0, delay);
       cong_on_rtt_sample (&c->cc, c->latest_rtt);
@@ -464,8 +503,12 @@ process_ack (gq_conn *c, int sp, const gq_frame *f, uint64_t now)
       if (p->pmtu_probe)
         conn_pmtu_acked (c, p->size, p->pmtu_probe);
       if (p->in_flight)
-        cong_on_ack (&c->cc, p->time_us, p->size, c->send_blocked, now,
-                     c->srtt);
+        {
+          cong_on_ack (&c->cc, p->time_us, p->size, c->send_blocked, now,
+                       c->srtt);
+          drate_on_acked (&c->dr, &c->rate_b, &p->tx, p->time_us, p->size,
+                          now);
+        }
       /* Something sent among the lost got through: not persistent.  */
       if (c->pc_active && p->time_us >= c->pc_first_us)
         c->pc_active = 0;
@@ -483,6 +526,12 @@ process_ack (gq_conn *c, int sp, const gq_frame *f, uint64_t now)
   for (; i < x.n; i++)
     free_sent_frames (&x.got[i]);
   free (x.got);
+  if (drate_sample (&c->dr, &c->rate_b, c->have_rtt ? c->min_rtt : 0,
+                    c->bytes_in_flight, &c->last_rs))
+    {
+      c->have_rs = 1;
+      cong_on_rate_sample (&c->cc, &c->last_rs, now, c->bytes_in_flight);
+    }
   /* The backoff holds until the server's address is known to be validated:
      a client cannot tell from an Initial acknowledgement (RFC 9002
      appendix A.7).  */
@@ -537,6 +586,9 @@ loss_detect (gq_conn *c, int sp, uint64_t now)
           if (p->in_flight)
             {
               c->bytes_in_flight -= p->size;
+              drate_on_lost (&c->dr, p->size);
+              cong_on_lost (&c->cc, p->size, &p->tx, now,
+                            c->bytes_in_flight);
               any_lost = 1;
               newest_lost = p->time_us;
               /* Persistent congestion counts only what was sent once
@@ -584,7 +636,7 @@ loss_detect (gq_conn *c, int sp, uint64_t now)
           && c->pc_last_us - c->pc_first_us
              >= K_PERSISTENT_CONGESTION_THRESHOLD * conn_pto_base (c, SP_APP))
         {
-          cong_on_persistent (&c->cc);
+          cong_on_persistent (&c->cc, c->bytes_in_flight);
           c->pc_active = 0;
           ql_cc_state (c, "persistent_congestion");
         }

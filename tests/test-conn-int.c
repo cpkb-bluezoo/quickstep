@@ -1308,7 +1308,7 @@ test_stream_and_credit_violations (void)
 
   /* Frames that are not valid, or not allowed here.  */
   violation_raw ("12""d000000000000001", GQ_QERR_FRAME_ENCODING);	/* 2^60+1 */
-  violation_raw ("1f", GQ_QERR_FRAME_ENCODING);			/* Unknown.  */
+  violation_raw ("20", GQ_QERR_FRAME_ENCODING);			/* Unknown.  */
   violation_raw ("0600""40ff", GQ_QERR_FRAME_ENCODING);	/* Cut off.  */
   violation_raw ("0e0000""ff", GQ_QERR_FRAME_ENCODING);
   violation_raw ("4001", GQ_QERR_FRAME_ENCODING);	/* Non-minimal PING.  */
@@ -2015,6 +2015,1254 @@ test_spin_bit_rules (void)
   spin_ping (cli, srv, p->net.now, &np, 1);
   CHECK_EQ (srv->migrations, 1);
   CHECK_EQ (srv->spin_val, 0);
+  pair_free (p);
+}
+
+/* Only the port of an address differs: "EXT-0" and "EXT-0b" are one host.  */
+static int
+test_same_host (void *user, const gq_addr *a, const gq_addr *b)
+{
+  (void) user;
+  return a->len >= 5 && b->len >= 5 && memcmp (a->data, b->data, 5) == 0;
+}
+
+/* A client whose address changes only in its port (a NAT rebinding) is
+   likely on the same path: its round trip time and congestion window are
+   kept, as RFC 9000 section 9.4 says, when the application can tell a host
+   from a port; for another host, or for want of the hook, they start again.  */
+static void
+test_port_only_keeps_state (void)
+{
+  int variant;
+
+  for (variant = 0; variant < 3; variant++)
+    {
+      gq_conn_config cc, sc;
+      struct pair *p;
+      gq_conn *cli, *srv;
+      gq_path np;
+      uint64_t srtt, cwnd;
+      gq_frame f;
+
+      memset (&cc, 0, sizeof cc);
+      memset (&sc, 0, sizeof sc);
+      if (variant != 2)
+        sc.same_host = test_same_host;
+      p = pair_new_paths (&cc, &sc, 64);
+      settle (p);
+      start_transfer (p, 300000);
+      CHECK (run (&p->net, transfer_done, 30000000));
+      run (&p->net, NULL, 300000);
+      cli = p->cli.c;
+      srv = p->srv.c;
+      CHECK (srv->have_rtt);
+      srtt = srv->srtt;
+      cwnd = srv->cc.cwnd;
+      CHECK (srtt != CONN_INITIAL_RTT (srv));
+      CHECK (cwnd > 12 * 1200);
+      np.local = p->net.S;
+      /* Variant 0: the same host, another port.  1: another host.  2: the
+         same host, but no hook to say so.  */
+      np.remote = variant == 1 ? p->net.m[1].ext : p->net.m[3].ext;
+      memset (&f, 0, sizeof f);
+      f.type = GQ_FRAME_PING;
+      forge (cli, srv, p->net.now, &np, &f, 1, 0);
+      CHECK_EQ (srv->migrations, 1);
+      if (variant == 0)
+        {
+          CHECK (srv->have_rtt);
+          CHECK_EQ (srv->srtt, srtt);
+          CHECK_EQ (srv->cc.cwnd, cwnd);
+        }
+      else
+        {
+          CHECK (!srv->have_rtt);
+          CHECK_EQ (srv->srtt, CONN_INITIAL_RTT (srv));
+          CHECK (srv->cc.cwnd < cwnd);
+        }
+      pair_free (p);
+    }
+}
+
+/* An ACK from FROM to TO for [LO, HI], appearing to come from PATH.  */
+static void
+ack_on_path (gq_conn *from, gq_conn *to, uint64_t now, const gq_path *path,
+             uint64_t lo, uint64_t hi)
+{
+  gq_frame f;
+  gq_ack_range r;
+  uint8_t enc[32];
+  size_t w = 0;
+
+  r.lo = lo;
+  r.hi = hi;
+  CHECK_EQ (gq_ack_ranges_encode (&r, 1, enc, sizeof enc, &w), GQ_OK);
+  memset (&f, 0, sizeof f);
+  f.type = GQ_FRAME_ACK;
+  f.u.ack.largest = hi;
+  f.u.ack.ranges.data = enc;
+  f.u.ack.ranges.len = w;
+  forge (from, to, now, path, &f, 1, 0);
+}
+
+/* RFC 9000 section 9.4: what was sent on the old path says nothing of the new
+   one.  When the server moves to another address with data in flight, that
+   data stops holding space in the new window, and the acknowledgement of it
+   neither measures a round trip time nor opens the window.  A move of the
+   port alone, with the hook that says so, keeps the path and so its
+   window.  */
+static void
+test_old_path_leaves_state (void)
+{
+  int variant;
+
+  for (variant = 0; variant < 2; variant++)
+    {
+      gq_conn_config cc, sc;
+      struct pair *p;
+      gq_conn *cli, *srv;
+      gq_path np;
+      gq_frame f;
+      uint64_t inflight, old_pn, cwnd;
+
+      memset (&cc, 0, sizeof cc);
+      memset (&sc, 0, sizeof sc);
+      sc.same_host = test_same_host;
+      p = pair_new_paths (&cc, &sc, 66);
+      settle (p);
+      p->net.latency = 20000;
+      start_transfer (p, 600000);
+      run (&p->net, NULL, 150000);
+      cli = p->cli.c;
+      srv = p->srv.c;
+      inflight = srv->bytes_in_flight;
+      old_pn = srv->sp[SP_APP].next_pn;
+      CHECK (inflight > 6000);
+      CHECK (old_pn > 8);
+      np.local = p->net.S;
+      /* Variant 0: another host.  1: the same host, another port.  */
+      np.remote = variant == 0 ? p->net.m[1].ext : p->net.m[3].ext;
+      memset (&f, 0, sizeof f);
+      f.type = GQ_FRAME_PING;
+      forge (cli, srv, p->net.now, &np, &f, 1, 0);
+      CHECK_EQ (srv->migrations, 1);
+      if (variant == 0)
+        {
+          /* Nothing sent since the move is in flight, so the window is the
+             whole of the new path's.  */
+          CHECK_EQ (srv->bytes_in_flight, 0);
+          cwnd = srv->cc.cwnd;
+          CHECK (!srv->have_rtt);
+          /* The old packets are acknowledged: no sample, no growth, and the
+             count of bytes in flight does not go below nothing.  */
+          ack_on_path (cli, srv, p->net.now + 1000, &np, old_pn - 3,
+                       old_pn - 1);
+          CHECK (!srv->have_rtt);
+          CHECK_EQ (srv->cc.cwnd, cwnd);
+          CHECK_EQ (srv->bytes_in_flight, 0);
+        }
+      else
+        {
+          CHECK (srv->have_rtt);
+          CHECK_EQ (srv->bytes_in_flight, inflight);
+        }
+      pair_free (p);
+    }
+}
+
+/* How many packets in K's packet_sent events carry STREAM_DATA_BLOCKED, and
+   how many of those carry no STREAM frame.  */
+static void
+blocked_packets (const struct qsink *k, size_t *all, size_t *alone)
+{
+  size_t i, f;
+
+  *all = *alone = 0;
+  for (i = 0; i < k->n; i++)
+    {
+      qline q;
+      int blocked = 0, has_stream = 0;
+
+      if (strcmp (k->e[i].name, "quic:packet_sent")
+          || !qline_parse (k->e[i].fields, strlen (k->e[i].fields), &q))
+        continue;
+      for (f = 0; f < q.n; f++)
+        {
+          const char *dot;
+
+          if (strncmp (q.key[f], "frames.", 7) != 0)
+            continue;
+          dot = strchr (q.key[f] + 7, '.');
+          if (!dot || strcmp (dot, ".frame_type"))
+            continue;
+          if (!strcmp (q.val[f], "stream_data_blocked"))
+            blocked = 1;
+          else if (!strcmp (q.val[f], "stream"))
+            has_stream = 1;
+        }
+      qline_free (&q);
+      if (blocked)
+        {
+          (*all)++;
+          if (!has_stream)
+            (*alone)++;
+        }
+    }
+}
+
+/* A sender held up by a stream's limit says so (STREAM_DATA_BLOCKED), and
+   the hint belongs in the packet that reaches the limit, not in one of its
+   own: a path whose queue counts packets sees the small ones displace data.  */
+static void
+test_blocked_hint_rides_with_data (void)
+{
+  gq_conn_config cc;
+  struct pair *p;
+  size_t all, alone;
+
+  memset (&cc, 0, sizeof cc);
+  cc.initial_max_stream_data = 6000;
+  cc.max_stream_data_ceiling = 6000;
+  p = pair_new (&cc, &cc, 0, 67);
+  p->qlog_sink[0].keep = p->qlog_sink[1].keep = 1;
+  CHECK (run (&p->net, both_connected, 30000000));
+  start_transfer (p, 150000);
+  CHECK (run (&p->net, transfer_done, 30000000));
+  blocked_packets (&p->qlog_sink[1], &all, &alone);
+  /* Every window of 6000 bytes ends in a hint.  Where the packet that
+     reaches the limit is full, as it is when the credit comes in whole
+     packets, there is no room and the hint goes alone; otherwise it goes
+     with the data.  */
+  CHECK (all >= 10);
+  CHECK (all - alone >= 5);
+  pair_free (p);
+}
+
+static int g_path_asked, g_path_allow;
+
+static int
+test_path_allowed (void *user, const gq_path *path)
+{
+  (void) user;
+  (void) path;
+  g_path_asked++;
+  return g_path_allow;
+}
+
+/* A server that keeps lists of the addresses it serves can refuse to follow
+   a client that moves to one that is not on them: nothing is sent there,
+   its PATH_CHALLENGE is not answered, and the connection stays where it
+   was.  Asked once in a while, not for every packet.  */
+static void
+test_path_allowed_veto (void)
+{
+  gq_conn_config cfg;
+  struct pair *p;
+  gq_conn *cli, *srv;
+  gq_path np;
+  gq_frame f;
+  int i, before;
+
+  memset (&cfg, 0, sizeof cfg);
+  p = pair_new_paths (&cfg, &cfg, 65);
+  settle (p);
+  cli = p->cli.c;
+  srv = p->srv.c;
+  srv->ev.path_allowed = test_path_allowed;
+  np.local = p->net.S;
+  np.remote = p->net.m[3].ext;
+  before = srv->cur_path;
+  g_path_asked = 0;
+  g_path_allow = 0;
+  memset (&f, 0, sizeof f);
+  f.type = GQ_FRAME_PING;
+  for (i = 0; i < 5; i++)
+    forge (cli, srv, p->net.now, &np, &f, 1, 0);
+  CHECK_EQ (srv->migrations, 0);
+  CHECK_EQ (srv->cur_path, before);
+  CHECK_EQ (g_path_asked, 1);
+  CHECK (!srv->paths[1].used && !srv->paths[2].used);
+  /* Its challenge is ignored as well.  */
+  memset (&f, 0, sizeof f);
+  f.type = GQ_FRAME_PATH_CHALLENGE;
+  memcpy (f.u.path_challenge.data, "12345678", 8);
+  forge (cli, srv, p->net.now, &np, &f, 1, 0);
+  CHECK (!srv->paths[1].used && !srv->paths[2].used);
+  CHECK_EQ (srv->migrations, 0);
+  /* A path that is allowed is followed as before.  */
+  g_path_allow = 1;
+  np.remote = p->net.m[1].ext;
+  memset (&f, 0, sizeof f);
+  f.type = GQ_FRAME_PING;
+  forge (cli, srv, p->net.now, &np, &f, 1, 0);
+  CHECK_EQ (srv->migrations, 1);
+  pair_free (p);
+}
+
+
+/* ---- ACK_FREQUENCY and IMMEDIATE_ACK ---- */
+
+static void ecn_ping (gq_conn *from, gq_conn *to, uint64_t now,
+                      const gq_path *path, int ecn);
+
+/* An ack-eliciting packet from the client with packet number PN, carrying
+   EXTRA first when there is one.  Numbers go back to what the client would
+   send next afterwards.  */
+static void
+af_packet (struct pair *p, uint64_t pn, const gq_frame *extra)
+{
+  gq_frame f[2];
+  size_t n = 0;
+  uint64_t keep = p->cli.c->sp[SP_APP].next_pn;
+  space *cs = &p->cli.c->sp[SP_APP];
+
+  memset (f, 0, sizeof f);
+  if (extra)
+    f[n++] = *extra;
+  f[n++].type = GQ_FRAME_PING;
+  cs->next_pn = pn;
+  forge (p->cli.c, p->srv.c, p->net.now, NULL, f, n, 0);
+  if (cs->next_pn < keep)
+    cs->next_pn = keep;
+}
+
+static gq_frame
+af_frame (uint64_t seq, uint64_t threshold, uint64_t delay_us,
+          uint64_t reorder)
+{
+  gq_frame f;
+
+  memset (&f, 0, sizeof f);
+  f.type = GQ_FRAME_ACK_FREQUENCY;
+  f.u.ack_frequency.seq = seq;
+  f.u.ack_frequency.ack_eliciting_threshold = threshold;
+  f.u.ack_frequency.max_ack_delay = delay_us;
+  f.u.ack_frequency.reordering_threshold = reorder;
+  return f;
+}
+
+/* A settled pair with nothing left to acknowledge, and the number of the
+   next packet the client would send.  */
+static struct pair *
+af_pair (const gq_conn_config *cc, const gq_conn_config *sc, uint64_t *next)
+{
+  gq_conn_config quiet;
+  struct pair *p;
+
+  /* The client asks nothing of the server by itself here; what it sends is
+     the test's.  */
+  memset (&quiet, 0, sizeof quiet);
+  if (cc)
+    quiet = *cc;
+  quiet.no_ack_frequency = 1;
+  p = settled_pair (&quiet, sc);
+  run (&p->net, NULL, 300000);
+  CHECK (!p->srv.c->sp[SP_APP].ack_pending);
+  *next = p->cli.c->sp[SP_APP].next_pn;
+  return p;
+}
+
+/* Let the server send the acknowledgement it has decided on.  */
+static void
+af_flush (struct pair *p)
+{
+  run (&p->net, NULL, 1000);
+}
+
+static void
+test_ack_frequency_defaults (void)
+{
+  uint64_t b;
+  struct pair *p = af_pair (NULL, NULL, &b);
+  space *s = &p->srv.c->sp[SP_APP];
+
+  /* One packet waits for up to 25 milliseconds; the second does not.  */
+  af_packet (p, b, NULL);
+  CHECK (!s->ack_now);
+  CHECK_EQ (s->ack_deadline, p->net.now + 25000);
+  af_packet (p, b + 1, NULL);
+  CHECK (s->ack_now);
+  af_flush (p);
+  CHECK (!s->ack_pending);
+  /* A gap is told at once, as before.  */
+  af_packet (p, b + 3, NULL);
+  CHECK (s->ack_now);
+  pair_free (p);
+}
+
+static void
+test_ack_frequency_threshold (void)
+{
+  uint64_t b;
+  struct pair *p = af_pair (NULL, NULL, &b);
+  space *s = &p->srv.c->sp[SP_APP];
+  gq_frame f = af_frame (1, 3, 50000, 1);
+
+  /* More than three packets, and a delay of 50 milliseconds.  */
+  af_packet (p, b, &f);
+  CHECK_EQ (p->srv.closed, 0);
+  CHECK (!s->ack_now);
+  CHECK_EQ (s->ack_deadline, p->net.now + 50000);
+  af_packet (p, b + 1, NULL);
+  af_packet (p, b + 2, NULL);
+  CHECK (!s->ack_now);
+  af_packet (p, b + 3, NULL);
+  CHECK (s->ack_now);
+  af_flush (p);
+  /* Zero asks for an acknowledgement of every packet.  */
+  f = af_frame (2, 0, 50000, 1);
+  af_packet (p, b + 4, &f);
+  CHECK (s->ack_now);
+  pair_free (p);
+}
+
+static void
+test_ack_frequency_reordering (void)
+{
+  uint64_t b;
+  struct pair *p = af_pair (NULL, NULL, &b);
+  space *s = &p->srv.c->sp[SP_APP];
+  gq_frame f = af_frame (1, 100, 50000, 0);
+
+  /* A threshold of 0: out of order is no reason to tell the peer.  */
+  af_packet (p, b, &f);
+  af_packet (p, b + 2, NULL);
+  CHECK (!s->ack_now);
+  af_packet (p, b + 1, NULL);
+  CHECK (!s->ack_now);
+  pair_free (p);
+
+  /* The example of the draft, section 6.2, threshold 3: packets 0 1 3 4 5 8
+     9 10, where F is 1, the packet that carried the frame and was
+     acknowledged.  Told at 5, 9 and 10, not at 3, 4 and 8.  */
+  p = af_pair (NULL, NULL, &b);
+  s = &p->srv.c->sp[SP_APP];
+  f = af_frame (1, 100, 25000, 3);
+  af_packet (p, b, &f);
+  run (&p->net, NULL, 100000);
+  CHECK (!s->ack_pending);
+  CHECK (s->have_ack_sent && s->largest_ack_sent == b);
+  af_packet (p, b + 2, NULL);
+  CHECK (!s->ack_now);
+  af_packet (p, b + 3, NULL);
+  CHECK (!s->ack_now);
+  af_packet (p, b + 4, NULL);
+  CHECK (s->ack_now);
+  af_flush (p);
+  CHECK_EQ (s->largest_ack_sent, b + 4);
+  af_packet (p, b + 7, NULL);
+  CHECK (!s->ack_now);
+  af_packet (p, b + 8, NULL);
+  CHECK (s->ack_now);
+  af_flush (p);
+  af_packet (p, b + 9, NULL);
+  CHECK (s->ack_now);
+  af_flush (p);
+  /* A packet that has fallen that far behind the last acknowledgement.  */
+  af_packet (p, b + 5, NULL);
+  CHECK (s->ack_now);
+  pair_free (p);
+}
+
+static void
+test_immediate_ack (void)
+{
+  uint64_t b;
+  struct pair *p = af_pair (NULL, NULL, &b);
+  space *s = &p->srv.c->sp[SP_APP];
+  gq_frame f = af_frame (1, 100, 50000, 1);
+  gq_frame im;
+
+  af_packet (p, b, &f);
+  CHECK (!s->ack_now);
+  memset (&im, 0, sizeof im);
+  im.type = GQ_FRAME_IMMEDIATE_ACK;
+  af_packet (p, b + 1, &im);
+  CHECK (s->ack_now);
+  af_flush (p);
+  /* Once, not for the packets after it.  */
+  af_packet (p, b + 2, NULL);
+  CHECK (!s->ack_now);
+  pair_free (p);
+}
+
+static void
+test_ack_frequency_sequence (void)
+{
+  uint64_t b;
+  struct pair *p = af_pair (NULL, NULL, &b);
+  space *s = &p->srv.c->sp[SP_APP];
+  gq_frame f = af_frame (5, 100, 50000, 1);
+
+  af_packet (p, b, &f);
+  /* An older frame says nothing, even a newer packet carrying it.  */
+  f = af_frame (3, 0, 50000, 1);
+  af_packet (p, b + 1, &f);
+  CHECK (!s->ack_now);
+  CHECK_EQ (p->srv.closed, 0);
+  f = af_frame (5, 0, 50000, 1);
+  af_packet (p, b + 2, &f);
+  CHECK (!s->ack_now);
+  f = af_frame (6, 0, 50000, 1);
+  af_packet (p, b + 3, &f);
+  CHECK (s->ack_now);
+  pair_free (p);
+}
+
+static void
+test_ack_frequency_ce (void)
+{
+  uint64_t b;
+  struct pair *p = af_pair (NULL, NULL, &b);
+  space *s = &p->srv.c->sp[SP_APP];
+  gq_frame f = af_frame (1, 3, 50000, 1);
+
+  af_packet (p, b, &f);
+  /* The move to CE is told at once; a run of them is not.  */
+  ecn_ping (p->cli.c, p->srv.c, p->net.now, NULL, GQ_ECN_CE);
+  CHECK (s->ack_now);
+  af_flush (p);
+  ecn_ping (p->cli.c, p->srv.c, p->net.now, NULL, GQ_ECN_CE);
+  CHECK (!s->ack_now);
+  ecn_ping (p->cli.c, p->srv.c, p->net.now, NULL, GQ_ECN_ECT0);
+  ecn_ping (p->cli.c, p->srv.c, p->net.now, NULL, GQ_ECN_CE);
+  CHECK (s->ack_now);
+  pair_free (p);
+}
+
+/* What a delay may be asked for, and what is advertised.  */
+static void
+test_ack_frequency_limits (void)
+{
+  static const struct { uint64_t min_cfg, delay; int ok; } t[] = {
+    { 0, 1000, 1 }, { 0, 999, 0 }, { 0, 16383999, 1 }, { 0, 16384000, 0 },
+    { 5000, 5000, 1 }, { 5000, 4999, 0 }
+  };
+  size_t i;
+
+  for (i = 0; i < sizeof t / sizeof t[0]; i++)
+    {
+      gq_conn_config sc;
+      uint64_t b;
+      struct pair *p;
+      gq_frame f = af_frame (1, 1, t[i].delay, 1);
+
+      memset (&sc, 0, sizeof sc);
+      sc.min_ack_delay_us = t[i].min_cfg;
+      p = af_pair (NULL, &sc, &b);
+      /* What the client was told.  */
+      CHECK (gq_tp_has (&p->cli.c->peer_tp, GQ_TP_MIN_ACK_DELAY));
+      CHECK_EQ (p->cli.c->peer_tp.min_ack_delay,
+                t[i].min_cfg ? t[i].min_cfg : 1000);
+      af_packet (p, b, &f);
+      if (t[i].ok)
+        CHECK_EQ (p->srv.closed, 0);
+      else
+        {
+          CHECK_EQ (p->srv.closed, 1);
+          CHECK_EQ (p->srv.ci.source, GQ_CLOSE_LOCAL);
+          CHECK_EQ (p->srv.ci.error, GQ_QERR_PROTOCOL_VIOLATION);
+        }
+      pair_free (p);
+    }
+}
+
+/* Left out, nothing is advertised and the frames count for nothing.  */
+static void
+test_ack_frequency_off (void)
+{
+  gq_conn_config sc;
+  uint64_t b;
+  struct pair *p;
+  space *s;
+  gq_frame f = af_frame (1, 100, 5, 1);
+
+  memset (&sc, 0, sizeof sc);
+  sc.no_ack_frequency = 1;
+  p = af_pair (NULL, &sc, &b);
+  s = &p->srv.c->sp[SP_APP];
+  CHECK (!gq_tp_has (&p->cli.c->peer_tp, GQ_TP_MIN_ACK_DELAY));
+  af_packet (p, b, &f);
+  CHECK_EQ (p->srv.closed, 0);
+  af_packet (p, b + 1, NULL);
+  CHECK (s->ack_now);
+  pair_free (p);
+}
+
+
+/* ---- Asking for fewer acknowledgements ---- */
+
+/* How many frames of the unknown type with wire type BYTES the PACKET_EVENT
+   events of K hold.  */
+static size_t
+qsink_unknown_frames (const struct qsink *k, const char *packet_event,
+                      unsigned bytes)
+{
+  size_t i, f, n = 0;
+  char want[16];
+
+  snprintf (want, sizeof want, "%u", bytes);
+  for (i = 0; i < k->n; i++)
+    {
+      qline q;
+
+      if (strcmp (k->e[i].name, packet_event)
+          || !qline_parse (k->e[i].fields, strlen (k->e[i].fields), &q))
+        continue;
+      for (f = 0; f < q.n; f++)
+        {
+          const char *dot;
+          char key[96];
+
+          if (strncmp (q.key[f], "frames.", 7) != 0
+              || strcmp (q.val[f], "unknown"))
+            continue;
+          dot = strchr (q.key[f] + 7, '.');
+          if (!dot || strcmp (dot, ".frame_type"))
+            continue;
+          snprintf (key, sizeof key, "%.*s.frame_type_bytes",
+                    (int) (dot - q.key[f]), q.key[f]);
+          if (qline_get (&q, key) && !strcmp (qline_get (&q, key), want))
+            n++;
+        }
+      qline_free (&q);
+    }
+  return n;
+}
+
+/* A pair with the qlog kept, connected and settled.  */
+static struct pair *
+af_logged_pair (const gq_conn_config *cc, const gq_conn_config *sc,
+                unsigned loss, uint32_t seed)
+{
+  struct pair *p = pair_new (cc, sc, loss, seed);
+
+  p->qlog_sink[0].keep = p->qlog_sink[1].keep = 1;
+  CHECK (run (&p->net, both_connected, 30000000));
+  run (&p->net, NULL, 3000000);
+  return p;
+}
+
+static void
+test_ack_frequency_sent (void)
+{
+  struct pair *p = af_logged_pair (NULL, NULL, 0, 1);
+  gq_conn *cli = p->cli.c, *srv = p->srv.c;
+  uint64_t was_in;
+
+  start_transfer (p, 1000000);
+  CHECK (run (&p->net, transfer_done, 30000000));
+  run (&p->net, NULL, 300000);
+  /* The server sent a window's worth, and asked the client to acknowledge
+     rarely: a few frames, each with the next sequence number.  */
+  CHECK (srv->af_sent_any);
+  CHECK (srv->af_next_seq >= 1 && srv->af_next_seq <= 12);
+  CHECK_EQ (qsink_unknown_frames (&p->qlog_sink[1], "quic:packet_sent", 0xaf),
+            srv->af_next_seq);
+  CHECK (cli->ackf_have_seq);
+  CHECK_EQ (cli->ackf_seq + 1, srv->af_next_seq);
+  CHECK (cli->ackf_threshold > 1);
+  CHECK_EQ (cli->ackf_reorder, 3);
+  CHECK (cli->ackf_delay_us >= 1000 && cli->ackf_delay_us <= 16383999);
+  /* Acknowledged, so the delay is the one the peer applies and nothing is
+     left in flight.  */
+  CHECK_EQ (srv->af_inflight_us, 0);
+  CHECK_EQ (srv->peer_max_ack_delay_us, srv->af_delay_us);
+  was_in = srv->peer_max_ack_delay_us;
+  CHECK (was_in >= 1000);
+  pair_free (p);
+}
+
+/* Fewer packets come back: that is the point.  */
+static void
+test_ack_frequency_saves_acks (void)
+{
+  uint64_t sent[2];
+  int off;
+
+  for (off = 0; off < 2; off++)
+    {
+      gq_conn_config cc;
+      struct pair *p;
+
+      memset (&cc, 0, sizeof cc);
+      cc.no_ack_frequency = off;
+      p = pair_new (&cc, &cc, 0, 1);
+      CHECK (run (&p->net, both_connected, 30000000));
+      run (&p->net, NULL, 3000000);
+      start_transfer (p, 2000000);
+      CHECK (run (&p->net, transfer_done, 30000000));
+      run (&p->net, NULL, 300000);
+      sent[off] = p->cli.c->st.packets_sent;
+      pair_free (p);
+    }
+  /* With it, the client acknowledged less than three quarters as often.  */
+  CHECK (sent[0] * 4 < sent[1] * 3);
+}
+
+/* Nothing is sent to a peer that did not say it takes the frames.  */
+static void
+test_ack_frequency_unadvertised (void)
+{
+  int who;
+
+  for (who = 0; who < 2; who++)
+    {
+      gq_conn_config cc, sc;
+      struct pair *p;
+
+      memset (&cc, 0, sizeof cc);
+      memset (&sc, 0, sizeof sc);
+      if (who == 0)
+        cc.no_ack_frequency = 1;
+      else
+        sc.no_ack_frequency = 1;
+      p = af_logged_pair (&cc, &sc, 0, 1);
+      start_transfer (p, 500000);
+      CHECK (run (&p->net, transfer_done, 30000000));
+      CHECK_EQ (p->cli.c->af_next_seq, 0);
+      CHECK_EQ (p->srv.c->af_next_seq, 0);
+      CHECK_EQ (qsink_unknown_frames (&p->qlog_sink[0], "quic:packet_sent",
+                                      0xaf), 0);
+      CHECK_EQ (qsink_unknown_frames (&p->qlog_sink[1], "quic:packet_sent",
+                                      0xaf), 0);
+      pair_free (p);
+    }
+}
+
+/* Until the frame is known to have arrived, the probe timeout allows for the
+   longer delay that was asked for, and for as long as is asked for once it
+   has (section 7).  */
+static void
+test_ack_frequency_pto (void)
+{
+  struct pair *p = af_logged_pair (NULL, NULL, 0, 1);
+  gq_conn *srv = p->srv.c;
+  uint64_t before = srv->af_next_seq, pto0;
+
+  /* A long round trip as the connection sees it.  */
+  srv->srtt = 200000;
+  srv->rttvar = 1000;
+  pto0 = conn_pto_base (srv, SP_APP);
+  srv->af_pending = 1;
+  run (&p->net, NULL, 1);
+  CHECK_EQ (srv->af_next_seq, before + 1);
+  CHECK_EQ (srv->af_inflight_us, 200000);
+  CHECK (conn_peer_ack_delay (srv) >= 200000);
+  CHECK (conn_pto_base (srv, SP_APP) >= pto0);
+  CHECK (conn_pto_base (srv, SP_APP) >= 200000 + 200000);
+  run (&p->net, NULL, 300000);
+  CHECK_EQ (srv->af_inflight_us, 0);
+  CHECK_EQ (srv->peer_max_ack_delay_us, 200000);
+  pair_free (p);
+}
+
+/* A frame that is lost is asked again, with the next sequence number.  */
+static void
+test_ack_frequency_lost (void)
+{
+  struct pair *p = af_logged_pair (NULL, NULL, 0, 1);
+  gq_conn *cli = p->cli.c, *srv = p->srv.c;
+  uint64_t before = srv->af_next_seq;
+
+  srv->af_pending = 1;
+  p->net.loss_pct = 100;
+  run (&p->net, NULL, 1000);
+  CHECK_EQ (srv->af_next_seq, before + 1);
+  CHECK (srv->af_inflight_us != 0);
+  p->net.loss_pct = 0;
+  run (&p->net, NULL, 5000000);
+  CHECK (srv->af_next_seq >= before + 2);
+  CHECK (!srv->af_pending);
+  CHECK_EQ (srv->af_inflight_us, 0);
+  CHECK (cli->ackf_have_seq);
+  CHECK_EQ (cli->ackf_seq + 1, srv->af_next_seq);
+  pair_free (p);
+}
+
+/* A new path is asked again (section 8.4).  */
+static void
+test_ack_frequency_migration (void)
+{
+  gq_conn_config cc, sc;
+  struct pair *p;
+  gq_conn *cli, *srv;
+  gq_path np;
+  gq_frame f;
+  uint64_t before;
+
+  memset (&cc, 0, sizeof cc);
+  memset (&sc, 0, sizeof sc);
+  p = pair_new_paths (&cc, &sc, 64);
+  settle (p);
+  start_transfer (p, 300000);
+  CHECK (run (&p->net, transfer_done, 30000000));
+  run (&p->net, NULL, 300000);
+  cli = p->cli.c;
+  srv = p->srv.c;
+  CHECK (srv->af_sent_any);
+  before = srv->af_next_seq;
+  np.local = p->net.S;
+  np.remote = p->net.m[1].ext;
+  memset (&f, 0, sizeof f);
+  f.type = GQ_FRAME_PING;
+  forge (cli, srv, p->net.now, &np, &f, 1, 0);
+  CHECK_EQ (srv->migrations, 1);
+  CHECK (srv->af_pending);
+  start_transfer (p, 300000);
+  run (&p->net, NULL, 3000000);
+  CHECK (srv->af_next_seq > before);
+  CHECK (!srv->af_pending);
+  pair_free (p);
+}
+
+/* A probe asks for an acknowledgement at once.  */
+static void
+test_immediate_ack_in_probes (void)
+{
+  struct pair *p = af_logged_pair (NULL, NULL, 0, 1);
+
+  CHECK_EQ (qsink_unknown_frames (&p->qlog_sink[0], "quic:packet_sent", 0x1f),
+            0);
+  p->net.loss_pct = 100;
+  start_transfer (p, 1000);
+  run (&p->net, NULL, 3000000);
+  CHECK (p->cli.c->pto_count > 0);
+  CHECK (qsink_unknown_frames (&p->qlog_sink[0], "quic:packet_sent", 0x1f)
+         >= 1);
+  pair_free (p);
+}
+
+/* And a packet that has been out for more than a round trip and the delay
+   asked for, before the probe timeout, which is longer.  */
+static void
+test_immediate_ack_after_silence (void)
+{
+  struct pair *p = af_logged_pair (NULL, NULL, 0, 1);
+  gq_conn *cli = p->cli.c;
+  uint64_t t;
+
+  /* The client has asked something of the server.  */
+  start_transfer (p, 1000000);
+  CHECK (run (&p->net, transfer_done, 30000000));
+  run (&p->net, NULL, 300000);
+  CHECK (cli->af_sent_any);
+  CHECK_EQ (cli->imm_pending, 0);
+  CHECK_EQ (cli->pto_count, 0);
+  p->net.loss_pct = 100;
+  start_transfer (p, 1000);
+  run (&p->net, NULL, 1);
+  t = conn_imm_deadline (cli);
+  CHECK (t != 0);
+  CHECK (t < p->net.now + conn_pto_base (cli, SP_APP));
+  run (&p->net, NULL, t - p->net.now + 100);
+  CHECK (cli->imm_time != 0);
+  CHECK_EQ (cli->pto_count, 0);
+  CHECK (qsink_unknown_frames (&p->qlog_sink[0], "quic:packet_sent", 0x1f)
+         >= 1);
+  pair_free (p);
+}
+
+
+/* ---- Delivery rate samples ---- */
+
+struct rate_watch
+{
+  struct pair *p;
+  double max_rate;		/* Bytes per microsecond.  */
+  unsigned samples, app_limited, no_rate;
+  uint64_t first_gt_link;
+};
+
+/* Look at what the server's last acknowledgement made of the path, whenever
+   it sends.  */
+static void
+rate_tap (struct net *n, int from, const gq_path *to, void *user)
+{
+  struct rate_watch *w = user;
+  gq_conn *srv = w->p->srv.c;
+
+  (void) n;
+  (void) to;
+  if (from != 1 || !srv->have_rs)
+    return;
+  w->samples++;
+  if (srv->last_rs.app_limited)
+    w->app_limited++;
+  else if (!srv->last_rs.have_rate)
+    w->no_rate++;
+  else if (srv->last_rs.delivery_rate > w->max_rate)
+    w->max_rate = srv->last_rs.delivery_rate;
+}
+
+/* A download over a link of 10 Mbit/s, 40 ms and 60 KB of queue: what the
+   samples that are not application-limited make of it is the link's rate,
+   not a multiple of it, and the sender is not credited with more than it
+   delivered.  */
+static void
+test_delivery_rate_samples (void)
+{
+  struct rate_watch w;
+  struct pair *p;
+  gq_conn *srv;
+
+  memset (&w, 0, sizeof w);
+  p = pair_new (NULL, NULL, 0, 1);
+  w.p = p;
+  p->net.latency = 20000;
+  p->net.link_rate[1] = 1250000;
+  p->net.queue_limit[1] = 60000;
+  p->net.tap = rate_tap;
+  p->net.tap_user = &w;
+  CHECK (run (&p->net, both_connected, 30000000));
+  start_transfer (p, 3000000);
+  CHECK (run (&p->net, transfer_done, 60000000));
+  srv = p->srv.c;
+  CHECK (w.samples > 100);
+  /* 1.25 bytes a microsecond, give or take what acknowledgements bunched
+     into a round trip allow.  */
+  CHECK (w.max_rate > 1.25 * 0.85);
+  CHECK (w.max_rate < 1.25 * 1.10);
+  /* Everything sent was delivered or lost, and the record knows it.  */
+  CHECK (srv->dr.delivered >= 3000000);
+  CHECK (srv->dr.delivered <= 3000000 + 200000);
+  CHECK (p->net.queue_drops > 0 && srv->dr.lost > 0);
+  pair_free (p);
+}
+
+
+/* ---- BBR on a bottleneck link ---- */
+
+struct link_result
+{
+  uint64_t time_us;		/* To deliver all of it.  */
+  unsigned drops;
+  uint64_t delivered, lost;
+  int state, full_bw, saw_probe_rtt, saw_up;
+  double max_bw;
+  uint64_t min_rtt;
+};
+
+struct link_watch
+{
+  struct pair *p;
+  int saw_probe_rtt, saw_up;
+};
+
+static void
+link_tap (struct net *n, int from, const gq_path *to, void *user)
+{
+  struct link_watch *w = user;
+
+  (void) n;
+  (void) to;
+  if (from != 1)
+    return;
+  if (w->p->srv.c->cc.bbr.state == BBR_PROBE_RTT)
+    w->saw_probe_rtt = 1;
+  if (w->p->srv.c->cc.bbr.state == BBR_PROBE_BW_UP)
+    w->saw_up = 1;
+}
+
+/* ALGO sends BYTES over a link of 10 Mbit/s and 40 ms, with QUEUE bytes of
+   queue, and LOSS percent of what is sent lost besides.  */
+static void
+bottleneck (int algo, size_t bytes, uint64_t queue, unsigned loss,
+            struct link_result *r)
+{
+  gq_conn_config cfg;
+  struct pair *p;
+  struct link_watch w;
+  gq_conn *srv;
+  uint64_t t0;
+
+  memset (&cfg, 0, sizeof cfg);
+  memset (&w, 0, sizeof w);
+  cfg.congestion_control = algo;
+  p = pair_new (&cfg, &cfg, 0, 1);
+  w.p = p;
+  p->net.latency = 20000;
+  p->net.link_rate[1] = 1250000;
+  p->net.queue_limit[1] = queue;
+  p->net.tap = link_tap;
+  p->net.tap_user = &w;
+  CHECK (run (&p->net, both_connected, 30000000));
+  p->net.loss_pct = loss;
+  t0 = p->net.now;
+  start_transfer (p, bytes);
+  CHECK (run (&p->net, transfer_done, 300000000));
+  srv = p->srv.c;
+  memset (r, 0, sizeof *r);
+  r->time_us = p->net.now - t0;
+  r->drops = p->net.queue_drops;
+  r->delivered = srv->dr.delivered;
+  r->lost = srv->dr.lost;
+  r->state = srv->cc.bbr.state;
+  r->full_bw = srv->cc.bbr.full_bw_reached;
+  r->saw_probe_rtt = w.saw_probe_rtt;
+  r->saw_up = w.saw_up;
+  r->max_bw = srv->cc.bbr.max_bw;
+  r->min_rtt = srv->cc.bbr.min_rtt_us;
+  pair_free (p);
+}
+
+/* The same transfer by CUBIC and by BBR.  The link takes 1.25 bytes a
+   microsecond, so a transfer of N bytes cannot take less than N / 1.25.  */
+static void
+test_bbr_bottleneck (void)
+{
+  struct link_result cubic, bbr_r;
+
+  /* A queue of two bandwidth-delay products: CUBIC fills it and loses, BBR
+     keeps what it has in flight near the product and loses nothing.  Both
+     use the link.  */
+  bottleneck (GQ_CC_CUBIC, 6000000, 120000, 0, &cubic);
+  bottleneck (GQ_CC_BBR, 6000000, 120000, 0, &bbr_r);
+  CHECK (cubic.drops > 20);
+  CHECK_EQ (bbr_r.drops, 0);
+  CHECK_EQ (bbr_r.lost, 0);
+  CHECK (bbr_r.time_us < 4800000 * 115 / 100);
+  CHECK (bbr_r.time_us < cubic.time_us * 105 / 100);
+  /* What it learned of the path: its rate, to within a few percent, and its
+     delay, which is the 40 ms of the link and a little for the datagram.  */
+  CHECK (bbr_r.full_bw);
+  CHECK (bbr_r.max_bw > 1.25 * 0.97 && bbr_r.max_bw < 1.25 * 1.03);
+  CHECK (bbr_r.min_rtt >= 40000 && bbr_r.min_rtt < 42000);
+  CHECK (bbr_r.saw_up);
+
+  /* A queue shorter than the product: nobody avoids loss.  BBR is not made
+     to wait for it, nor is it far from what CUBIC does.  */
+  bottleneck (GQ_CC_CUBIC, 6000000, 20000, 0, &cubic);
+  bottleneck (GQ_CC_BBR, 6000000, 20000, 0, &bbr_r);
+  CHECK (bbr_r.time_us < 4800000 * 130 / 100);
+  CHECK (bbr_r.time_us < cubic.time_us * 115 / 100);
+
+  /* One datagram in a hundred lost on the way: CUBIC takes each as
+     congestion and crawls, and BBR, which saw no rise in delay, does not.  */
+  bottleneck (GQ_CC_CUBIC, 3000000, 120000, 1, &cubic);
+  bottleneck (GQ_CC_BBR, 3000000, 120000, 1, &bbr_r);
+  CHECK (bbr_r.time_us * 2 < cubic.time_us);
+  CHECK (bbr_r.time_us < 2400000 * 150 / 100);
+}
+
+/* Long enough for the round trip time not to have been renewed for ten
+   seconds: ProbeRTT, which costs a little and loses nothing.  */
+static void
+test_bbr_probe_rtt (void)
+{
+  struct link_result r;
+
+  bottleneck (GQ_CC_BBR, 18000000, 120000, 0, &r);
+  CHECK (r.saw_probe_rtt);
+  CHECK_EQ (r.drops, 0);
+  CHECK (r.time_us < 14400000 * 112 / 100);
+  CHECK (r.min_rtt >= 40000 && r.min_rtt < 42000);
+}
+
+/* ---- A token for the new address ---- */
+
+/* The host part of the simulated addresses: their first five bytes, the
+   rest being the port ("EXT-0" and "EXT-0b" are one host).  */
+static size_t
+host5_of (void *user, const uint8_t *addr, size_t len, uint8_t *out)
+{
+  size_t n = len < 5 ? len : 5;
+
+  (void) user;
+  memcpy (out, addr, n);
+  return n;
+}
+
+/* Make the server follow the client to PATH and validate it, by a packet
+   from there and the answer to the challenge the server sends.  */
+static void
+migrate_and_validate (struct pair *p, const gq_path *np)
+{
+  gq_frame f;
+  gq_conn *srv = p->srv.c;
+  int i;
+  unsigned k;
+
+  memset (&f, 0, sizeof f);
+  f.type = GQ_FRAME_PING;
+  forge (p->cli.c, srv, p->net.now, np, &f, 1, 0);
+  run (&p->net, NULL, 20000);	/* The server sends its challenge.  */
+  for (i = 0; i < MAX_PATHS; i++)
+    if (srv->paths[i].used
+        && srv->paths[i].p.remote.len == np->remote.len
+        && !memcmp (srv->paths[i].p.remote.data, np->remote.data,
+                    np->remote.len))
+      for (k = 0; k < srv->paths[i].n_chal; k++)
+        {
+          memset (&f, 0, sizeof f);
+          f.type = GQ_FRAME_PATH_RESPONSE;
+          memcpy (f.u.path_challenge.data, srv->paths[i].chal[k], 8);
+          forge (p->cli.c, srv, p->net.now, np, &f, 1, 0);
+        }
+}
+
+/* RFC 9000 section 9.3: after verifying a new client address the server
+   sends new address validation tokens, which are for that address (or
+   host).  Not when only the port changed and tokens are bound to the host:
+   the ones the client has are still good.  */
+static void
+test_token_after_migration (void)
+{
+  gq_conn_config cfg;
+  struct pair *p;
+  gq_conn *srv;
+  gq_token_keys keys;
+  gq_path np;
+  uint8_t host[64];
+  size_t hl;
+
+  memset (&cfg, 0, sizeof cfg);
+  cfg.host_of = host5_of;
+  p = pair_new_paths (&cfg, &cfg, 66);
+  settle (p);
+  srv = p->srv.c;
+  CHECK_EQ (gq_token_keys_init (&keys), GQ_OK);
+  /* As if admitted with keys, from the host it is on now.  */
+  srv->token_keys = &keys;
+  hl = host5_of (NULL, srv->paths[srv->cur_path].p.remote.data,
+                 srv->paths[srv->cur_path].p.remote.len, host);
+  memcpy (srv->addr, host, hl);
+  srv->addr_len = hl;
+  srv->new_token_pending = 0;
+
+  /* A new port of the same host: nothing to send.  */
+  np.local = p->net.S;
+  np.remote = p->net.m[3].ext;
+  migrate_and_validate (p, &np);
+  CHECK_EQ (srv->migrations, 1);
+  CHECK_EQ (srv->path_validations, 1);
+  CHECK_EQ (srv->new_token_pending, 0);
+  CHECK_EQ (srv->addr_len, hl);
+  CHECK (!memcmp (srv->addr, host, hl));
+
+  /* Another host: a token for it, whose binding is that host.  */
+  np.remote = p->net.m[1].ext;
+  migrate_and_validate (p, &np);
+  CHECK_EQ (srv->migrations, 2);
+  CHECK_EQ (srv->path_validations, 2);
+  CHECK_EQ (srv->new_token_pending, 1);
+  hl = host5_of (NULL, np.remote.data, np.remote.len, host);
+  CHECK_EQ (srv->addr_len, hl);
+  CHECK (!memcmp (srv->addr, host, hl));
+  pair_free (p);
+}
+
+/* ---- Keep-alive ---- */
+
+/* A client that is waiting for a response is kept alive by a PING at half
+   the idle timeout, so a slow response is not cut off; without a stream open
+   (or with the option off) the connection is closed when it has been idle
+   for the timeout, as always.  */
+static void
+keepalive_run (int open_stream, int no_keepalive, int *closed_by_idle,
+               uint64_t *pings)
+{
+  gq_conn_config cfg;
+  struct pair *p;
+  uint64_t id;
+  struct sbuf *s;
+
+  memset (&cfg, 0, sizeof cfg);
+  cfg.idle_timeout_ms = 2000;
+  cfg.no_keepalive = no_keepalive;
+  p = pair_new (&cfg, &cfg, 0, 75);
+  CHECK (run (&p->net, both_connected, 30000000));
+  if (open_stream)
+    {
+      CHECK_EQ (gq_conn_stream_open (p->cli.c, 1, &id), GQ_OK);
+      s = sb_get (&p->cli, id);
+      s->out_total = 10;
+      s->out_fin = 1;
+    }
+  /* The server never answers; five idle timeouts go by.  */
+  run (&p->net, NULL, 10000000);
+  *closed_by_idle = p->cli.closed && p->cli.ci.source == GQ_CLOSE_IDLE;
+  *pings = p->cli.c->st.packets_sent;
+  if (!*closed_by_idle)
+    CHECK_EQ (p->cli.closed + p->srv.closed, 0);
+  pair_free (p);
+}
+
+static void
+test_keepalive (void)
+{
+  int idle;
+  uint64_t sent;
+
+  keepalive_run (1, 0, &idle, &sent);
+  CHECK (!idle);
+  keepalive_run (1, 1, &idle, &sent);
+  CHECK (idle);
+  keepalive_run (0, 0, &idle, &sent);
+  CHECK (idle);
+}
+
+/* ---- Keys are replaced on their own ---- */
+
+/* A transfer in one direction replaces the keys of both ends every so many
+   packets, with nobody asking, and carries on.  */
+static void
+test_key_update_interval (void)
+{
+  gq_conn_config cfg;
+  struct pair *p;
+  struct sbuf *s;
+  gq_conn_stats st;
+
+  memset (&cfg, 0, sizeof cfg);
+  cfg.key_update_packets = 40;
+  p = pair_new (&cfg, &cfg, 0, 76);
+  CHECK (run (&p->net, both_connected, 30000000));
+  s = start_transfer (p, 400000);
+  CHECK (run (&p->net, transfer_done, 60000000));
+  CHECK_EQ (s->n, 400000);
+  run (&p->net, NULL, 500000);
+  gq_conn_get_stats (p->srv.c, &st);
+  CHECK (st.key_updates >= 3);
+  CHECK_EQ (p->cli.bad + p->srv.bad, 0);
+  CHECK_EQ (p->cli.closed + p->srv.closed, 0);
+  pair_free (p);
+}
+
+/* An endpoint that only acknowledges, as a server receiving an upload does,
+   gets no acknowledgement of anything it sent in its current keys, and the
+   update waits for one (RFC 9001 section 6.1): it must ask for one with a
+   PING, or it would run into the limit on what a key may protect and end
+   the connection.  */
+static void
+test_key_update_for_an_acking_endpoint (void)
+{
+  gq_conn_config cfg;
+  struct pair *p;
+  struct sbuf *s;
+  gq_conn *srv;
+  uint64_t id;
+
+  memset (&cfg, 0, sizeof cfg);
+  p = pair_new (&cfg, &cfg, 0, 77);
+  CHECK (run (&p->net, both_connected, 30000000));
+  run (&p->net, NULL, 500000);
+  srv = p->srv.c;
+  CHECK_EQ (srv->key_updates, 0);
+  /* The server has sent packets in this phase, the packets of an upload's
+     acknowledgements, and none of them has been acknowledged.  */
+  srv->sp[SP_APP].next_pn += ((uint64_t) 1 << 22) + 5;
+  srv->w_first_pn = srv->sp[SP_APP].next_pn - ((uint64_t) 1 << 22) - 3;
+  srv->w_phase_acked = 0;
+  CHECK_EQ (gq_conn_stream_open (p->cli.c, 1, &id), GQ_OK);
+  s = sb_get (&p->cli, id);
+  s->out_total = 30000;
+  s->out_fin = 1;
+  run (&p->net, NULL, 2000000);
+  CHECK_EQ (srv->key_updates, 1);
+  CHECK_EQ (p->cli.c->r_phase, srv->w_phase);
+  CHECK_EQ (p->cli.closed + p->srv.closed, 0);
+  CHECK_EQ (p->cli.bad + p->srv.bad, 0);
   pair_free (p);
 }
 
@@ -3045,6 +4293,388 @@ test_pmtu_probe_loss_is_not_congestion (void)
   pair_free (p);
 }
 
+/* A probe is a full-size packet of padding, which a connection that is over
+   in a few round trips pays for and never gains from.  The search waits a
+   second after the handshake is confirmed, so a short exchange sends no
+   probe, and a connection that lasts goes on to the larger size.  */
+static void
+test_pmtu_waits_a_second (void)
+{
+  struct pmtu_obs obs;
+  gq_conn_config cfg;
+  struct pair *p;
+  struct sbuf *s;
+  gq_conn_stats st;
+  uint64_t id;
+  int e;
+
+  memset (&cfg, 0, sizeof cfg);
+  cfg.max_udp_payload = 1452;
+  p = pair_new (&cfg, &cfg, 0, 73);
+  p->net.latency = 20000;
+  memset (&obs, 0, sizeof obs);
+  p->net.snoop = pmtu_snoop;
+  p->net.snoop_user = &obs;
+  p->srv.respond = 5000;
+  CHECK (run (&p->net, both_connected, 30000000));
+  CHECK_EQ (gq_conn_stream_open (p->cli.c, 1, &id), GQ_OK);
+  s = sb_get (&p->cli, id);
+  s->out_total = 10;
+  s->out_fin = 1;
+  CHECK (wait_for_stream (p, s, 5000, 120000000));
+  run (&p->net, NULL, 500000);
+  for (e = 0; e < 2; e++)
+    {
+      gq_conn_get_stats (e ? p->srv.c : p->cli.c, &st);
+      CHECK_EQ (obs.max[e], 1200);
+      CHECK (!st.pmtu_done);
+    }
+  /* Left alone for a while, the connection searches.  */
+  run (&p->net, NULL, 2000000);
+  for (e = 0; e < 2; e++)
+    {
+      gq_conn_get_stats (e ? p->srv.c : p->cli.c, &st);
+      CHECK (st.pmtu_done);
+      CHECK_EQ (st.max_datagram_size, 1452);
+    }
+  CHECK_EQ (p->cli.bad + p->srv.bad, 0);
+  CHECK_EQ (p->cli.closed + p->srv.closed, 0);
+  pair_free (p);
+}
+
+/* The local interface refuses a datagram (EMSGSIZE) and the application says
+   so: the probe of that size is ruled out at once, not tried three times and
+   waited for each time, and the search finishes just under the limit.  */
+static void
+test_send_too_big_probe (void)
+{
+  gq_conn_config cfg;
+  struct pair *p;
+  gq_conn_stats st;
+  int e;
+
+  memset (&cfg, 0, sizeof cfg);
+  cfg.max_udp_payload = 1452;
+  p = pair_new (&cfg, &cfg, 0, 78);
+  p->net.local_mtu = 1300;
+  p->net.latency = 20000;
+  CHECK (run (&p->net, both_connected, 30000000));
+  run (&p->net, NULL, 4000000);
+  /* One refusal of the ceiling by each end, and no second try.  */
+  CHECK_EQ (p->net.emsgsize_first, 1452);
+  CHECK_EQ (p->net.emsgsize_first_n, 2);
+  for (e = 0; e < 2; e++)
+    {
+      gq_conn_get_stats (e ? p->srv.c : p->cli.c, &st);
+      CHECK (st.pmtu_done);
+      CHECK (st.max_datagram_size <= 1300 && st.max_datagram_size >= 1284);
+    }
+  CHECK_EQ (p->cli.bad + p->srv.bad, 0);
+  CHECK_EQ (p->cli.closed + p->srv.closed, 0);
+  pair_free (p);
+}
+
+/* The interface's limit falls below the size in use: the first refusal takes
+   the connection back to 1200 and it searches below, so a transfer is not
+   held up by a stretch of datagrams that cannot be sent.  */
+static void
+test_send_too_big_shrinks (void)
+{
+  gq_conn_config cfg;
+  struct pair *p;
+  struct sbuf *s;
+  gq_conn_stats st;
+  uint64_t id;
+
+  memset (&cfg, 0, sizeof cfg);
+  cfg.max_udp_payload = 1452;
+  p = pair_new (&cfg, &cfg, 0, 79);
+  p->net.latency = 20000;
+  p->srv.respond = 300000;
+  CHECK (run (&p->net, both_connected, 30000000));
+  run (&p->net, NULL, 4000000);
+  gq_conn_get_stats (p->srv.c, &st);
+  CHECK_EQ (st.max_datagram_size, 1452);
+  p->net.local_mtu = 1300;
+  CHECK_EQ (gq_conn_stream_open (p->cli.c, 1, &id), GQ_OK);
+  s = sb_get (&p->cli, id);
+  s->out_total = 10;
+  s->out_fin = 1;
+  CHECK (wait_for_stream (p, s, 300000, 20000000));
+  CHECK (p->net.emsgsize_hits <= 4);
+  run (&p->net, NULL, 4000000);
+  gq_conn_get_stats (p->srv.c, &st);
+  CHECK (st.max_datagram_size <= 1300);
+  CHECK_EQ (p->cli.bad + p->srv.bad, 0);
+  CHECK_EQ (p->cli.closed + p->srv.closed, 0);
+  pair_free (p);
+}
+
+/* ---- DATAGRAM data that is dropped is logged ---- */
+
+/* quic:datagram_dropped (qlog quic-events draft 14, section 5.17): data
+   refused before it is sent (too large for the peer, or the queue is full)
+   says so, with the number of bytes and the reason, and so does data that
+   arrives with nobody to give it to.  What is taken is not logged as
+   dropped.  */
+static void
+test_qlog_datagram_dropped (void)
+{
+  gq_conn_config on;
+  struct qsink ck, sk;
+  struct pair *p;
+  uint8_t buf[1300];
+  uint64_t id;
+  size_t max, i;
+  qline q;
+
+  memset (&ck, 0, sizeof ck);
+  memset (&sk, 0, sizeof sk);
+  ck.who = "cli";
+  sk.who = "srv";
+  ck.keep = sk.keep = 1;
+  memset (&on, 0, sizeof on);
+  on.max_datagram_frame_size = 1200;
+  on.datagram_queue = 3000;
+  on.qlog = qsink_cb;
+  on.qlog_user = &ck;
+  {
+    gq_conn_config son = on;
+
+    son.qlog_user = &sk;
+    p = pair_new (&on, &son, 0, 80);
+  }
+  CHECK (run (&p->net, both_connected, 30000000));
+  run (&p->net, NULL, 500000);
+  memset (buf, 7, sizeof buf);
+  max = gq_conn_datagram_max (p->cli.c);
+  CHECK (max > 1000);
+  CHECK_EQ (qsink_count (&ck, "quic:datagram_dropped"), 0);
+
+  /* Too large for the peer.  */
+  CHECK_EQ (gq_conn_datagram_send (p->cli.c, buf, max + 1, &id), GQ_ERR_RANGE);
+  CHECK_EQ (qsink_count (&ck, "quic:datagram_dropped"), 1);
+  CHECK (qsink_nth (&ck, "quic:datagram_dropped", 0, &q));
+  CHECK (qline_is (&q, "direction", "sending"));
+  CHECK (qline_is (&q, "trigger", "too_large"));
+  CHECK (qline_is_u (&q, "raw.length", max + 1));
+  qline_free (&q);
+
+  /* A full queue: three of 1000 bytes fit in 3000, the fourth does not.
+     Nothing is sent meanwhile, as nothing runs.  */
+  for (i = 0; i < 3; i++)
+    CHECK_EQ (gq_conn_datagram_send (p->cli.c, buf, 1000, &id), GQ_OK);
+  CHECK_EQ (gq_conn_datagram_send (p->cli.c, buf, 1000, &id), GQ_ERR_BUFSIZE);
+  CHECK_EQ (qsink_count (&ck, "quic:datagram_dropped"), 2);
+  CHECK (qsink_nth (&ck, "quic:datagram_dropped", 1, &q));
+  CHECK (qline_is (&q, "direction", "sending"));
+  CHECK (qline_is (&q, "trigger", "buffer_full"));
+  CHECK (qline_is_u (&q, "raw.length", 1000));
+  qline_free (&q);
+
+  /* The server has nobody to give them to.  */
+  p->srv.c->ev.datagram = NULL;
+  run (&p->net, NULL, 500000);
+  CHECK_EQ (qsink_count (&sk, "quic:datagram_dropped"), 3);
+  CHECK (qsink_nth (&sk, "quic:datagram_dropped", 0, &q));
+  CHECK (qline_is (&q, "direction", "receiving"));
+  CHECK (qline_is (&q, "trigger", "no_handler"));
+  CHECK (qline_is_u (&q, "raw.length", 1000));
+  qline_free (&q);
+  CHECK_EQ (qsink_count (&ck, "quic:datagram_dropped"), 2);
+  CHECK_EQ (p->cli.bad + p->srv.bad, 0);
+  CHECK_EQ (ck.bad_line + ck.bad_event + sk.bad_line + sk.bad_event, 0);
+  pair_free (p);
+  qsink_free (&ck);
+  qsink_free (&sk);
+}
+
+/* ---- A writer waiting on a stream ---- */
+
+/* A writer that has filled a stream's send buffer waits for
+   stream_writable.  It is not left waiting when the stream is stopped by
+   the peer, or the connection ends: it learns of that from stream_stopped
+   or closed, writes then fail and there is no room.  Credit the peer has
+   not given only means the buffer stays full, which is the backpressure:
+   the buffer is bounded by send_buffer.  */
+static void
+test_writer_released (void)
+{
+  gq_conn_config cfg;
+  struct pair *p;
+  struct sbuf *s;
+  uint8_t buf[1000];
+  uint64_t id, id2;
+  long w;
+  size_t total = 0;
+  int i;
+
+  memset (&cfg, 0, sizeof cfg);
+  cfg.send_buffer = 8000;
+  cfg.initial_max_data = 3000;
+  cfg.initial_max_stream_data = 2000;	/* The peer grants very little.  */
+  memset (buf, 5, sizeof buf);
+  p = pair_new (&cfg, &cfg, 0, 84);
+  CHECK (run (&p->net, both_connected, 30000000));
+  CHECK_EQ (gq_conn_stream_open (p->cli.c, 1, &id), GQ_OK);
+  s = sb_get (&p->cli, id);
+  /* The server's end exists once something has arrived; it then reads no
+     more, and the credit it gave does not move.  */
+  CHECK_EQ (gq_conn_stream_write (p->cli.c, id, buf, 100), 100);
+  run (&p->net, NULL, 200000);
+  CHECK_EQ (gq_conn_stream_hold (p->srv.c, id, 1), GQ_OK);
+  for (i = 0; i < 20; i++)
+    {
+      w = gq_conn_stream_write (p->cli.c, id, buf, sizeof buf);
+      CHECK (w >= 0);
+      total += (size_t) w;
+      if ((size_t) w < sizeof buf)
+        break;
+    }
+  /* Bounded by the buffer, not by what the peer will take.  */
+  CHECK (total <= 8000 + 1000);
+  CHECK_EQ (gq_conn_stream_room (p->cli.c, id), 0);
+  /* The peer takes what it granted, 2000 bytes, and the room that gives is
+     announced once; the rest stays buffered.  */
+  run (&p->net, NULL, 1000000);
+  CHECK_EQ (s->writable, 1);
+  w = gq_conn_stream_room (p->cli.c, id);
+  CHECK (w > 0 && w <= 2000);
+  CHECK_EQ (gq_conn_stream_write (p->cli.c, id, buf, 3000), w);
+  CHECK_EQ (gq_conn_stream_room (p->cli.c, id), 0);
+  /* Nothing more is acknowledged, so nothing wakes the writer again.  */
+  run (&p->net, NULL, 2000000);
+  CHECK_EQ (gq_conn_stream_room (p->cli.c, id), 0);
+  CHECK_EQ (s->writable, 1);
+
+  /* The peer stops reading: the writer is told, and cannot write.  */
+  CHECK_EQ (gq_conn_stream_stop_sending (p->srv.c, id, 77), GQ_OK);
+  run (&p->net, NULL, 1000000);
+  CHECK (s->stopped && s->err == 77);
+  CHECK_EQ (gq_conn_stream_room (p->cli.c, id), 0);
+  CHECK (gq_conn_stream_write (p->cli.c, id, buf, 10) < 0);
+
+  /* A writer waiting on another stream when the connection ends.  */
+  CHECK_EQ (gq_conn_stream_open (p->cli.c, 1, &id2), GQ_OK);
+  for (i = 0; i < 20; i++)
+    if (gq_conn_stream_write (p->cli.c, id2, buf, sizeof buf) < (long) sizeof buf)
+      break;
+  CHECK_EQ (gq_conn_close (p->srv.c, p->net.now, 1, 5, "bye"), GQ_OK);
+  run (&p->net, NULL, 2000000);
+  CHECK (p->cli.closed >= 1);
+  CHECK (gq_conn_stream_write (p->cli.c, id2, buf, 10) < 0);
+  CHECK_EQ (gq_conn_stream_room (p->cli.c, id2), 0);
+  pair_free (p);
+}
+
+/* ---- The certificate chain of the peer ---- */
+
+/* Whether CHAIN is the one certificate of ID.  */
+static int
+chain_is (const gq_slice *chain, size_t n, const struct ident *id)
+{
+  return n == 1 && chain[0].len == id->der_len
+         && memcmp (chain[0].data, id->der, id->der_len) == 0;
+}
+
+/* What each end can see of the other's certificates: the client the
+   server's always, the server the client's when it asked for one and the
+   client sent it, and nothing before the handshake is done.  */
+static void
+test_peer_chain (void)
+{
+  gq_conn_config cfg;
+  struct pair *p;
+  const gq_slice *chain = NULL;
+  size_t n = 0;
+
+  memset (&cfg, 0, sizeof cfg);
+  /* A required client certificate.  */
+  g_client_ident = &fx_cli_ec;
+  g_client_auth = GQ_CLIENT_AUTH_REQUIRED;
+  p = pair_new (&cfg, &cfg, 0, 81);
+  CHECK_EQ (gq_conn_get_peer_chain (p->srv.c, &chain, &n), GQ_ERR_UNAVAILABLE);
+  CHECK (run (&p->net, both_connected, 30000000));
+  CHECK_EQ (gq_conn_get_peer_chain (p->srv.c, &chain, &n), GQ_OK);
+  CHECK (chain_is (chain, n, &fx_cli_ec));
+  CHECK_EQ (gq_conn_get_peer_chain (p->cli.c, &chain, &n), GQ_OK);
+  CHECK (chain_is (chain, n, &fx_ec));
+  /* Still there when the connection has been going a while.  */
+  run (&p->net, NULL, 500000);
+  CHECK_EQ (gq_conn_get_peer_chain (p->srv.c, &chain, &n), GQ_OK);
+  CHECK (chain_is (chain, n, &fx_cli_ec));
+  CHECK_EQ (p->cli.bad + p->srv.bad, 0);
+  pair_free (p);
+
+  /* Asked for and not sent: nothing to see, and the connection is fine.  */
+  g_client_ident = NULL;
+  g_client_auth = GQ_CLIENT_AUTH_OPTIONAL;
+  p = pair_new (&cfg, &cfg, 0, 82);
+  CHECK (run (&p->net, both_connected, 30000000));
+  CHECK_EQ (gq_conn_get_peer_chain (p->srv.c, &chain, &n), GQ_ERR_UNAVAILABLE);
+  CHECK_EQ (gq_conn_get_peer_chain (p->cli.c, &chain, &n), GQ_OK);
+  pair_free (p);
+
+  /* Not asked for.  */
+  g_client_ident = &fx_cli_ec;
+  g_client_auth = 0;
+  p = pair_new (&cfg, &cfg, 0, 83);
+  CHECK (run (&p->net, both_connected, 30000000));
+  CHECK_EQ (gq_conn_get_peer_chain (p->srv.c, &chain, &n), GQ_ERR_UNAVAILABLE);
+  pair_free (p);
+  g_client_ident = NULL;
+}
+
+/* ---- Receive window tuning (RFC 9000 section 4.2) ---- */
+
+/* How long, on the simulated clock, a client takes to fetch BYTES from a
+   server over a path with a round trip of 100 milliseconds and room for all
+   there is to send, with receive windows tuned up to CEILING or not at
+   all.  */
+static uint64_t
+fetch_time (uint64_t ceiling, size_t bytes)
+{
+  gq_conn_config cfg;
+  struct pair *p;
+  struct sbuf *s;
+  uint64_t id, t0, t;
+
+  memset (&cfg, 0, sizeof cfg);
+  cfg.max_udp_payload = 1452;
+  cfg.max_data_ceiling = cfg.max_stream_data_ceiling = ceiling;
+  /* The sender's buffer bounds what is in flight too: not the limit here.  */
+  cfg.send_buffer = 32u << 20;
+  p = pair_new (&cfg, &cfg, 0, 74);
+  p->net.latency = 50000;
+  p->srv.respond = bytes;
+  CHECK (run (&p->net, both_connected, 30000000));
+  CHECK_EQ (gq_conn_stream_open (p->cli.c, 1, &id), GQ_OK);
+  s = sb_get (&p->cli, id);
+  s->out_total = 10;
+  s->out_fin = 1;
+  t0 = p->net.now;
+  CHECK (wait_for_stream (p, s, bytes, 600000000));
+  t = p->net.now - t0;
+  CHECK_EQ (s->n, bytes);
+  CHECK_EQ (p->cli.bad + p->srv.bad, 0);
+  CHECK_EQ (p->cli.closed + p->srv.closed, 0);
+  pair_free (p);
+  return t;
+}
+
+/* Credit that is raised by a fixed window holds a transfer to that window
+   per round trip, whatever the path allows (256 KiB a stream, 1 MiB the
+   connection, by default).  A window that grows with the use made of it
+   lets the same transfer finish in a fraction of the time.  */
+static void
+test_window_tuning (void)
+{
+  uint64_t fixed = fetch_time (1, 12u << 20);	/* Below the initial: off.  */
+  uint64_t tuned = fetch_time (0, 12u << 20);	/* The default ceilings.  */
+
+  CHECK (tuned * 2 < fixed);
+}
+
 /* The congestion controller and the pacer count in the size of the
    datagrams in use.  */
 static void
@@ -3157,6 +4787,8 @@ test_pmtu_new_path_is_smaller (void)
   p = pair_new_paths (&cfg, &cfg, 72);
   p->net.m[3].mtu = 1300;
   settle (p);
+  /* The search starts a second after the handshake is confirmed.  */
+  run (&p->net, NULL, 2000000);
   gq_conn_get_stats (p->srv.c, &st);
   CHECK_EQ (st.max_datagram_size, 1452);
   s = start_transfer (p, 3000000);
@@ -4072,6 +5704,38 @@ main (void)
   test_qlog_clock_going_back ();
   test_spin_bit_selection ();
   test_spin_bit_rules ();
+  test_port_only_keeps_state ();
+  test_old_path_leaves_state ();
+  test_blocked_hint_rides_with_data ();
+  test_path_allowed_veto ();
+  test_ack_frequency_defaults ();
+  test_ack_frequency_threshold ();
+  test_ack_frequency_reordering ();
+  test_immediate_ack ();
+  test_ack_frequency_sequence ();
+  test_ack_frequency_ce ();
+  test_ack_frequency_limits ();
+  test_ack_frequency_off ();
+  test_ack_frequency_sent ();
+  test_ack_frequency_saves_acks ();
+  test_ack_frequency_unadvertised ();
+  test_ack_frequency_pto ();
+  test_ack_frequency_lost ();
+  test_ack_frequency_migration ();
+  test_immediate_ack_in_probes ();
+  test_immediate_ack_after_silence ();
+  test_delivery_rate_samples ();
+  test_bbr_bottleneck ();
+  test_bbr_probe_rtt ();
+  test_token_after_migration ();
+  test_keepalive ();
+  test_key_update_interval ();
+  test_send_too_big_probe ();
+  test_send_too_big_shrinks ();
+  test_qlog_datagram_dropped ();
+  test_peer_chain ();
+  test_writer_released ();
+  test_key_update_for_an_acking_endpoint ();
   test_spin_bit ();
   test_spin_bit_disabled ();
   test_spin_bit_qlog ();
@@ -4094,6 +5758,8 @@ main (void)
   test_pmtu_default_ceiling ();
   test_pmtu_black_hole ();
   test_pmtu_raise_timer ();
+  test_pmtu_waits_a_second ();
+  test_window_tuning ();
   test_pmtu_new_path_is_smaller ();
   test_pmtu_size_is_kept_per_path ();
   test_pmtu_qlog ();

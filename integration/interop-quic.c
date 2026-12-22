@@ -394,6 +394,26 @@ to_addr (const struct sockaddr_storage *ss, gq_addr *a)
   memcpy (a->data + 4, &sin->sin_port, 2);
 }
 
+/* The host part of an address made by to_addr: all but the port.  */
+static size_t
+host_of (void *user, const uint8_t *addr, size_t len, uint8_t *out)
+{
+  (void) user;
+  if (len != 6)
+    return 0;
+  memcpy (out, addr, len - 2);
+  return len - 2;
+}
+
+/* Whether two addresses made by to_addr are one host: all but the port.  */
+static int
+same_host (void *user, const gq_addr *a, const gq_addr *b)
+{
+  (void) user;
+  return a->len == b->len && a->len > 2
+         && memcmp (a->data, b->data, a->len - 2) == 0;
+}
+
 static void
 from_addr (const gq_addr *a, struct sockaddr_storage *ss, socklen_t *len)
 {
@@ -498,9 +518,13 @@ flush_out (struct app *a)
           dest = a->peer;
           dl = a->plen;
         }
-      if (sendto (fd, buf, len, 0, (struct sockaddr *) &dest, dl) < 0
-          && errno != EAGAIN && errno != ENOBUFS)
-        break;
+      if (sendto (fd, buf, len, 0, (struct sockaddr *) &dest, dl) < 0)
+        {
+          if (errno == EMSGSIZE)
+            gq_conn_send_too_big (a->c, now_us (), len);
+          else if (errno != EAGAIN && errno != ENOBUFS)
+            break;
+        }
     }
 }
 
@@ -704,8 +728,11 @@ serve (struct app *tmpl, struct cfgs *g, int timeout_s, int max_conns)
   sv.tmpl = tmpl;
   memset (&ec, 0, sizeof ec);
   ec.conn = tmpl->cfg;
+  ec.conn.same_host = same_host;
+  ec.conn.host_of = host_of;
   ec.server = &g->sc;
   ec.admit.require_retry = tmpl->retry;
+  ec.admit.host_of = host_of;
   ec.tickets = tmpl->early;
   ec.early_data = tmpl->early;
   memset (&ee, 0, sizeof ee);

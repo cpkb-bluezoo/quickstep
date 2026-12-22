@@ -219,6 +219,7 @@ write_key_update (gq_conn *c, int remote)
   c->w_phase ^= 1;
   c->w_first_pn = s->next_pn;
   c->w_phase_acked = 0;
+  c->phase_ping = c->phase_ping_sent = 0;
   c->key_updates++;
   memset (next_secret, 0, sizeof next_secret);
   c->ql.w_phase++;
@@ -421,6 +422,34 @@ cid_retire (gq_conn *c, uint64_t seq)
   return 0;
 }
 
+/* An ACK_FREQUENCY frame (draft-ietf-quic-ack-frequency-14, section 4): what
+   the peer asks of our acknowledgements.  One that is not later than the
+   last is ignored; a delay that is too long, or shorter than the minimum we
+   told the peer, is an error.  */
+static int
+on_ack_frequency (gq_conn *c, const gq_frame *f)
+{
+  uint64_t min_us = c->cfg.min_ack_delay_us ? c->cfg.min_ack_delay_us : 1000;
+  uint64_t d = f->u.ack_frequency.max_ack_delay;
+
+  if (c->cfg.no_ack_frequency)
+    return 0;
+  if (c->ackf_have_seq && f->u.ack_frequency.seq <= c->ackf_seq)
+    return 0;
+  if (d >= (UINT64_C (1) << 14) * 1000 || d < min_us)
+    {
+      conn_fail (c, GQ_QERR_PROTOCOL_VIOLATION,
+                 "ACK_FREQUENCY with an invalid max ack delay");
+      return 1;
+    }
+  c->ackf_have_seq = 1;
+  c->ackf_seq = f->u.ack_frequency.seq;
+  c->ackf_threshold = f->u.ack_frequency.ack_eliciting_threshold;
+  c->ackf_delay_us = d;
+  c->ackf_reorder = f->u.ack_frequency.reordering_threshold;
+  return 0;
+}
+
 static int
 on_frame (void *user, const gq_frame *f)
 {
@@ -454,7 +483,9 @@ on_frame (void *user, const gq_frame *f)
       && (f->type == GQ_FRAME_ACK || f->type == GQ_FRAME_CRYPTO
           || f->type == GQ_FRAME_NEW_TOKEN
           || f->type == GQ_FRAME_PATH_RESPONSE
-          || f->type == GQ_FRAME_HANDSHAKE_DONE))
+          || f->type == GQ_FRAME_HANDSHAKE_DONE
+          || f->type == GQ_FRAME_ACK_FREQUENCY
+          || f->type == GQ_FRAME_IMMEDIATE_ACK))
     {
       conn_fail (c, GQ_QERR_PROTOCOL_VIOLATION, "frame not allowed in 0-RTT");
       return 1;
@@ -523,7 +554,13 @@ on_frame (void *user, const gq_frame *f)
         }
       if (c->ev.new_token)
         c->ev.new_token (c->ev.user, f->u.new_token.token.data,
-                         f->u.new_token.token.len);
+                         f->u.new_token.token.len, c->version);
+      return 0;
+    case GQ_FRAME_ACK_FREQUENCY:
+      return on_ack_frequency (c, f);
+    case GQ_FRAME_IMMEDIATE_ACK:
+      if (!c->cfg.no_ack_frequency)
+        c->immediate_ack = 1;
       return 0;
     case GQ_FRAME_HANDSHAKE_DONE:
       if (c->role == GQ_ROLE_SERVER)
@@ -590,11 +627,16 @@ on_frame (void *user, const gq_frame *f)
           return 1;
         }
       c->datagrams_received++;
+      if (c->ev.datagram == NULL)
+        {
+          ql_datagram_data_dropped (c, "receiving", "no_handler",
+                                    f->u.datagram.data.len);
+          return 0;
+        }
       ql_datagram_moved (c, "transport", "application",
                          f->u.datagram.data.len);
-      if (c->ev.datagram)
-        c->ev.datagram (c->ev.user, f->u.datagram.data.data,
-                        f->u.datagram.data.len);
+      c->ev.datagram (c->ev.user, f->u.datagram.data.data,
+                      f->u.datagram.data.len);
       return c->state >= GQ_CONN_CLOSING;
     default:
       return stream_handle_frame (c, f);
@@ -647,6 +689,32 @@ ecn_slot (int ecn)
   return ecn == GQ_ECN_ECT0 ? 0 : ecn == GQ_ECN_ECT1 ? 1 : 2;
 }
 
+/* Whether the packets received so far call for an acknowledgement because
+   of how far out of order they are, for a Reordering Threshold R over 1
+   (draft-ietf-quic-ack-frequency-14, section 6.2): the smallest packet still
+   missing that no ACK of ours has reported, or PN itself being that far
+   behind what we last acknowledged.  */
+static int
+reorder_hit (const space *s, uint64_t pn, uint64_t r)
+{
+  uint64_t lo = 0, m;
+  size_t i;
+
+  if (s->have_ack_sent)
+    {
+      if (pn <= s->largest_ack_sent && s->largest_ack_sent - pn >= r)
+        return 1;
+      lo = s->largest_ack_sent >= r ? s->largest_ack_sent - r + 1 : 0;
+    }
+  for (i = 0; i + 1 < s->recv.n; i++)
+    {
+      m = s->recv.r[i].hi > lo ? s->recv.r[i].hi : lo;
+      if (m < s->recv.r[i + 1].lo)
+        return s->have_ae && s->largest_ae >= m && s->largest_ae - m >= r;
+    }
+  return 0;
+}
+
 static void
 note_received (gq_conn *c, int sp, uint64_t pn, int ae, uint64_t now)
 {
@@ -664,6 +732,7 @@ note_received (gq_conn *c, int sp, uint64_t pn, int ae, uint64_t now)
     }
   c->st.packets_received++;
   c->idle_send_reset = 0;
+  c->keepalive_sent = c->keepalive_pending = 0;
   conn_recompute_idle (c, now);
   /* RFC 9000 section 13.4.1: count the codepoint of each packet processed,
      per space, for the ACK frames.  Not-ECT has no count.  */
@@ -681,12 +750,35 @@ note_received (gq_conn *c, int sp, uint64_t pn, int ae, uint64_t now)
     return;
   s->ack_pending = 1;
   s->ae_since_ack++;
-  /* A packet marked CE is acknowledged at once, so the peer hears of the
-     congestion as soon as it can (section 13.2.1).  */
-  if (sp != SP_APP || gap || s->ae_since_ack >= 2 || c->rx_ecn == GQ_ECN_CE)
-    s->ack_now = 1;
-  else if (s->ack_deadline == 0)
-    s->ack_deadline = now + 25000;
+  if (!s->have_ae || pn > s->largest_ae)
+    {
+      s->largest_ae = pn;
+      s->have_ae = 1;
+    }
+  if (sp != SP_APP)
+    {
+      s->ack_now = 1;
+      return;
+    }
+  {
+    /* The peer's wishes (ACK_FREQUENCY); the defaults are the rules of RFC
+       9000 section 13.2.1: an ACK for every second packet, at once for one
+       out of order or marked CE, and in at most 25 milliseconds.  */
+    uint64_t t = c->ackf_threshold, r = c->ackf_reorder;
+    int ce = c->rx_ecn == GQ_ECN_CE;
+    int immediate = c->immediate_ack;
+    int ooo = r == 0 ? 0 : r == 1 ? gap : reorder_hit (s, pn, r);
+    /* Past a threshold of 1 only the move to CE is told at once, so a run
+       of marks is not answered one by one (section 6.3).  */
+    int ce_now = t <= 1 ? ce : ce && !c->rx_prev_ce;
+
+    c->immediate_ack = 0;
+    c->rx_prev_ce = (uint8_t) ce;
+    if (immediate || ooo || ce_now || s->ae_since_ack > t)
+      s->ack_now = 1;
+    else if (s->ack_deadline == 0)
+      s->ack_deadline = now + c->ackf_delay_us;
+  }
 }
 
 static int

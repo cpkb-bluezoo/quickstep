@@ -46,6 +46,8 @@ gq_tp_has (const gq_transport_params *tp, unsigned id)
     return (tp->present >> id) & 1;
   if (id == GQ_TP_MAX_DATAGRAM_FRAME_SIZE)
     return tp->present_hi & 1;
+  if (id == GQ_TP_MIN_ACK_DELAY)
+    return (tp->present_hi >> 1) & 1;
   return 0;
 }
 
@@ -56,6 +58,8 @@ gq_tp_set_present (gq_transport_params *tp, unsigned id)
     tp->present |= UINT32_C (1) << id;
   else if (id == GQ_TP_MAX_DATAGRAM_FRAME_SIZE)
     tp->present_hi |= 1;
+  else if (id == GQ_TP_MIN_ACK_DELAY)
+    tp->present_hi |= 2;
 }
 
 int
@@ -156,7 +160,8 @@ on_param (void *user, uint64_t id, gq_slice v)
       break;
     }
   /* Each known parameter may appear at most once.  */
-  if ((id < 32 || id == GQ_TP_MAX_DATAGRAM_FRAME_SIZE)
+  if ((id < 32 || id == GQ_TP_MAX_DATAGRAM_FRAME_SIZE
+       || id == GQ_TP_MIN_ACK_DELAY)
       && gq_tp_has (tp, (unsigned) id))
     goto bad;
   if (server_only && d->sender != GQ_ROLE_SERVER)
@@ -233,6 +238,8 @@ on_param (void *user, uint64_t id, gq_slice v)
       num = &tp->active_connection_id_limit; break;
     case GQ_TP_MAX_DATAGRAM_FRAME_SIZE:
       num = &tp->max_datagram_frame_size; break;
+    case GQ_TP_MIN_ACK_DELAY:
+      num = &tp->min_ack_delay; break;
 
     default:
       return 0;			/* Unknown or GREASE: ignore.  */
@@ -290,6 +297,11 @@ gq_tp_decode (const uint8_t *buf, size_t len, enum gq_role sender,
   d.error = 0;
   r = gq_tp_foreach (buf, len, on_param, &d);
   if (r == GQ_ERR_HANDLER && d.error)
+    r = GQ_ERR_ENCODING;
+  /* min_ack_delay, in microseconds, may not be more than max_ack_delay, in
+     milliseconds (draft-ietf-quic-ack-frequency-14, section 3).  */
+  if (r == GQ_OK && gq_tp_has (tp, GQ_TP_MIN_ACK_DELAY)
+      && tp->min_ack_delay > tp->max_ack_delay * 1000)
     r = GQ_ERR_ENCODING;
   return r;
 }
@@ -459,6 +471,9 @@ gq_tp_encode (const gq_transport_params *tp, enum gq_role sender,
           break;
         }
     }
+  /* Past the ids the loop covers, in ascending order.  */
+  if (gq_tp_has (tp, GQ_TP_MIN_ACK_DELAY))
+    TRY (put_num (&w, GQ_TP_MIN_ACK_DELAY, tp->min_ack_delay));
   *written = w.off;
   return GQ_OK;
 }

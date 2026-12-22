@@ -225,6 +225,11 @@ typedef struct gq_tls_sink
      the configured trust store; return 0 to accept the chain.  */
   int (*verify_peer) (void *user, const gq_slice *chain, size_t n,
                       const char *server_name);
+  /* The chain the peer presented, once it has been accepted (by the trust
+     store or by verify_peer): leaf first, N certificates.  Valid for the
+     duration of the call, so copy what is kept.  Not called for a peer
+     that sent none, nor for a resumed session.  */
+  void (*peer_chain) (void *user, const gq_slice *chain, size_t n);
   int (*ticket) (void *user, const gq_tls_ticket *ticket);
   /* Client: the server accepted (1) or rejected (0) the early data we
      offered.  Called when it is known (EncryptedExtensions, or a

@@ -29,6 +29,8 @@
 #define DEFAULT_IDLE_MS 30000
 #define DEFAULT_MAX_DATA (1u << 20)
 #define DEFAULT_STREAM_DATA (256u << 10)
+#define DEFAULT_MAX_DATA_CEILING (16u << 20)
+#define DEFAULT_STREAM_DATA_CEILING (8u << 20)
 #define DEFAULT_STREAMS 100
 #define CRYPTO_BUFFER (1u << 17)
 
@@ -63,7 +65,7 @@ conn_pto_base (const gq_conn *c, int sp)
     v = K_GRANULARITY;
   v += c->srtt;
   if (sp == SP_APP)
-    v += c->peer_max_ack_delay_us;
+    v += conn_peer_ack_delay (c);
   return v;
 }
 
@@ -73,6 +75,14 @@ static uint64_t
 ms_to_us (uint64_t ms)
 {
   return ms > UINT64_MAX / 1000 ? UINT64_MAX : ms * 1000;
+}
+
+/* The idle timeout as it is kept: at least three probe timeouts, so a lossy
+   path does not kill us.  */
+static uint64_t
+idle_span (const gq_conn *c)
+{
+  return umax (c->idle_timeout_us, 3 * conn_pto_base (c, SP_APP));
 }
 
 void
@@ -85,9 +95,169 @@ conn_recompute_idle (gq_conn *c, uint64_t now)
       c->idle_deadline = 0;
       return;
     }
-  /* At least three probe timeouts, so a lossy path does not kill us.  */
-  t = umax (t, 3 * conn_pto_base (c, SP_APP));
+  t = idle_span (c);
   c->idle_deadline = t > UINT64_MAX - now ? UINT64_MAX : now + t;
+}
+
+/* A client with a bidirectional stream open is waiting for something, and
+   keeps the connection alive (RFC 9000 section 10.1.2): when half the idle
+   timeout has gone by without a packet from the peer it sends a PING, which
+   the peer must acknowledge.  A server never does, so that a peer cannot
+   hold its connections open merely by acknowledging.  */
+static int
+keepalive_wanted (const gq_conn *c)
+{
+  size_t i;
+
+  if (c->role != GQ_ROLE_CLIENT || c->cfg.no_keepalive
+      || c->state != GQ_CONN_ESTABLISHED || c->idle_deadline == 0
+      || c->keepalive_sent || c->keepalive_pending)
+    return 0;
+  for (i = 0; i < c->n_streams; i++)
+    if (!(c->streams[i]->id & 2))
+      return 1;
+  return 0;
+}
+
+/* When it is time, or 0.  */
+uint64_t
+conn_keepalive_deadline (const gq_conn *c)
+{
+  if (!keepalive_wanted (c))
+    return 0;
+  return c->idle_deadline - idle_span (c) / 2;
+}
+
+void
+conn_keepalive_on_timeout (gq_conn *c, uint64_t now)
+{
+  uint64_t t = conn_keepalive_deadline (c);
+
+  if (t && now >= t)
+    c->keepalive_pending = 1;
+}
+
+/* ---- Asking the peer how to acknowledge (ACK_FREQUENCY) ---- */
+
+/* The peer takes ACK_FREQUENCY and IMMEDIATE_ACK, and we are to use them
+   (draft-ietf-quic-ack-frequency-14, section 3: min_ack_delay is how the
+   peer says so).  Never before the handshake is confirmed.  */
+int
+conn_af_peer_ok (const gq_conn *c)
+{
+  return !c->cfg.no_ack_frequency && c->have_peer_tp
+         && c->handshake_confirmed && c->state == GQ_CONN_ESTABLISHED
+         && gq_tp_has (&c->peer_tp, GQ_TP_MIN_ACK_DELAY);
+}
+
+/* How long the peer may hold an acknowledgement back: the delay it is known
+   to apply, or the one asked for in a frame that may yet arrive, whichever
+   is longer (section 7).  */
+uint64_t
+conn_peer_ack_delay (const gq_conn *c)
+{
+  return c->af_inflight_us > c->peer_max_ack_delay_us
+         ? c->af_inflight_us : c->peer_max_ack_delay_us;
+}
+
+/* What to ask for (section 8): a delay of up to one smoothed round trip, not
+   below the peer's minimum; a threshold of a quarter of the window in
+   packets, so that acknowledgements still come four times a window; and a
+   reordering threshold equal to the packet threshold of loss detection
+   (RFC 9002 section 6.1.1).  */
+void
+conn_af_values (const gq_conn *c, uint64_t *thr, uint64_t *delay,
+                uint64_t *reorder)
+{
+  uint64_t mss = conn_max_datagram (c), t, d;
+  uint64_t min = c->peer_tp.min_ack_delay;
+  uint64_t max = (UINT64_C (1) << 14) * 1000 - 1;
+
+  t = mss ? c->cc.cwnd / (4 * mss) : 1;
+  if (t < 1)
+    t = 1;
+  if (t > 65535)
+    t = 65535;
+  d = c->srtt;
+  if (d > max)
+    d = max;
+  if (d < min)
+    d = min;
+  *thr = t;
+  *delay = d;
+  *reorder = K_PACKET_THRESHOLD;
+}
+
+static int
+changed_twofold (uint64_t was, uint64_t now)
+{
+  return now >= 2 * was || 2 * now <= was;
+}
+
+/* A frame is to go: one is owed (the last was lost, or the path is new), or
+   what we would ask for is well away from what we asked, and not more than
+   once a round trip (section 8.2).  */
+int
+conn_af_wanted (const gq_conn *c)
+{
+  uint64_t t, d, r, was_t, was_d, was_r;
+
+  if (!conn_af_peer_ok (c) || !c->have_rtt)
+    return 0;
+  if (c->af_pending)
+    return 1;
+  if (c->af_sent_any && c->now < c->af_last_time + c->srtt)
+    return 0;
+  conn_af_values (c, &t, &d, &r);
+  was_t = c->af_sent_any ? c->af_thr : 1;
+  was_d = c->af_sent_any ? c->af_delay_us : 25000;
+  was_r = c->af_sent_any ? c->af_reorder : 1;
+  return r != was_r || changed_twofold (was_t, t)
+         || changed_twofold (was_d, d);
+}
+
+/* IMMEDIATE_ACK, when what we asked for is in force and the oldest
+   ack-eliciting packet still out has been so for more than a round trip and
+   the delay asked for (section 8.3): the peer may be holding its
+   acknowledgement for a threshold that is never reached.  Measured from that
+   packet, not from the last ACK, which would send it for every packet of a
+   fast stream.  */
+static const sent_pkt *
+imm_oldest (const gq_conn *c)
+{
+  const space *s = &c->sp[SP_APP];
+  size_t i;
+
+  for (i = 0; i < s->n_sent; i++)
+    if (s->sent[i].ack_eliciting && s->sent[i].in_flight)
+      return &s->sent[i];
+  return NULL;
+}
+
+uint64_t
+conn_imm_deadline (const gq_conn *c)
+{
+  const sent_pkt *o;
+
+  if (!conn_af_peer_ok (c) || !c->af_sent_any || c->imm_pending
+      || c->sp[SP_APP].discarded)
+    return 0;
+  o = imm_oldest (c);
+  if (o == NULL || (c->imm_time && o->time_us <= c->imm_time))
+    return 0;
+  return o->time_us + c->srtt + conn_peer_ack_delay (c);
+}
+
+void
+conn_imm_on_timeout (gq_conn *c, uint64_t now)
+{
+  uint64_t t = conn_imm_deadline (c);
+
+  if (t && now >= t)
+    {
+      c->imm_pending = 1;
+      c->imm_time = imm_oldest (c)->time_us;
+    }
 }
 
 /* ---- Connection IDs ---- */
@@ -627,6 +797,11 @@ local_params (gq_conn *c, gq_transport_params *tp)
       tp->max_datagram_frame_size = g->max_datagram_frame_size;
       gq_tp_set_present (tp, GQ_TP_MAX_DATAGRAM_FRAME_SIZE);
     }
+  if (!g->no_ack_frequency)
+    {
+      tp->min_ack_delay = g->min_ack_delay_us ? g->min_ack_delay_us : 1000;
+      gq_tp_set_present (tp, GQ_TP_MIN_ACK_DELAY);
+    }
   if (g->disable_active_migration)
     gq_tp_set_present (tp, GQ_TP_DISABLE_ACTIVE_MIGRATION);
   if (c->role == GQ_ROLE_SERVER)
@@ -1016,6 +1191,47 @@ sink_verify (void *user, const gq_slice *chain, size_t n, const char *name)
   return c->ev.verify_peer (c->ev.user, chain, n, name);
 }
 
+/* Keep a copy of the peer's chain: the array of slices and the bytes they
+   point to, in one allocation.  A chain that cannot be kept is not an
+   error here; it is just not there to be asked for.  */
+static void
+sink_peer_chain (void *user, const gq_slice *chain, size_t n)
+{
+  gq_conn *c = user;
+  size_t i, total = n * sizeof *chain;
+  gq_slice *copy;
+  uint8_t *at;
+
+  if (n == 0 || c->peer_chain)
+    return;
+  for (i = 0; i < n; i++)
+    total += chain[i].len;
+  if ((copy = malloc (total)) == NULL)
+    return;
+  at = (uint8_t *) (copy + n);
+  for (i = 0; i < n; i++)
+    {
+      memcpy (at, chain[i].data, chain[i].len);
+      copy[i].data = at;
+      copy[i].len = chain[i].len;
+      at += chain[i].len;
+    }
+  c->peer_chain = copy;
+  c->peer_chain_n = n;
+}
+
+int
+gq_conn_get_peer_chain (const gq_conn *c, const gq_slice **chain, size_t *n)
+{
+  if (c == NULL || c->peer_chain == NULL)
+    return GQ_ERR_UNAVAILABLE;
+  if (chain)
+    *chain = c->peer_chain;
+  if (n)
+    *n = c->peer_chain_n;
+  return GQ_OK;
+}
+
 static void
 make_sink (gq_conn *c, gq_tls_sink *k)
 {
@@ -1027,6 +1243,7 @@ make_sink (gq_conn *c, gq_tls_sink *k)
   k->ticket = sink_ticket;
   k->early_data = sink_early_data;
   k->complete = sink_complete;
+  k->peer_chain = sink_peer_chain;
   k->alert = sink_alert;
   /* Only a client verifies a certificate chain here.  */
   if (c->role == GQ_ROLE_CLIENT && c->ev.verify_peer)
@@ -1044,6 +1261,12 @@ fill_defaults (gq_conn_config *g)
     g->initial_max_data = DEFAULT_MAX_DATA;
   if (g->initial_max_stream_data == 0)
     g->initial_max_stream_data = DEFAULT_STREAM_DATA;
+  if (g->key_update_packets == 0 || g->key_update_packets > KEY_UPDATE_PACKETS)
+    g->key_update_packets = KEY_UPDATE_PACKETS;
+  if (g->max_data_ceiling == 0)
+    g->max_data_ceiling = DEFAULT_MAX_DATA_CEILING;
+  if (g->max_stream_data_ceiling == 0)
+    g->max_stream_data_ceiling = DEFAULT_STREAM_DATA_CEILING;
   if (g->initial_max_streams_bidi == 0)
     g->initial_max_streams_bidi = DEFAULT_STREAMS;
   if (g->initial_max_streams_uni == 0)
@@ -1054,6 +1277,10 @@ fill_defaults (gq_conn_config *g)
     g->initial_max_data = ((uint64_t) 1 << 62) - 1;
   if (g->initial_max_stream_data > ((uint64_t) 1 << 62) - 1)
     g->initial_max_stream_data = ((uint64_t) 1 << 62) - 1;
+  if (g->max_data_ceiling > ((uint64_t) 1 << 62) - 1)
+    g->max_data_ceiling = ((uint64_t) 1 << 62) - 1;
+  if (g->max_stream_data_ceiling > ((uint64_t) 1 << 62) - 1)
+    g->max_stream_data_ceiling = ((uint64_t) 1 << 62) - 1;
   if (g->initial_max_streams_bidi > (uint64_t) 1 << 60)
     g->initial_max_streams_bidi = (uint64_t) 1 << 60;
   if (g->initial_max_streams_uni > (uint64_t) 1 << 60)
@@ -1142,6 +1369,9 @@ conn_alloc (enum gq_role role, const gq_conn_config *config,
   c->srtt = CONN_INITIAL_RTT (c);
   c->rttvar = CONN_INITIAL_RTT (c) / 2;
   c->peer_max_ack_delay_us = 25000;
+  c->ackf_threshold = 1;
+  c->ackf_delay_us = 25000;
+  c->ackf_reorder = 1;
   c->peer_ack_delay_exp = 3;
   c->idle_timeout_us = ms_to_us (c->cfg.idle_timeout_ms);
   c->max_data_local = c->max_data_sent = c->cfg.initial_max_data;
@@ -1483,6 +1713,7 @@ gq_conn_free (gq_conn *c)
   if (c == NULL)
     return;
   gq_tls_free (c->tls);
+  free (c->peer_chain);
   gq_ticket_keys_free (c->ticket_v2);
   conn_held_free (c);
   datagrams_free (c);
@@ -1710,6 +1941,8 @@ gq_conn_timeout (const gq_conn *c)
   EARLIER (conn_loss_deadline (c));
   EARLIER (conn_path_deadline (c));
   EARLIER (conn_pmtu_deadline (c));
+  EARLIER (conn_keepalive_deadline (c));
+  EARLIER (conn_imm_deadline (c));
   EARLIER (c->pace_deadline);
 #undef EARLIER
   return t;
@@ -1763,5 +1996,7 @@ gq_conn_on_timeout (gq_conn *c, uint64_t now_us)
   on_loss_timeout (c, now_us);
   conn_path_on_timeout (c, now_us);
   conn_pmtu_on_timeout (c, now_us);
+  conn_keepalive_on_timeout (c, now_us);
+  conn_imm_on_timeout (c, now_us);
   ql_after (c);
 }

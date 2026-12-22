@@ -168,6 +168,9 @@ typedef struct gq_rstream
   uint64_t stop_err;
   uint8_t final_known, fin_delivered, reset, discard, hold;
   uint8_t stop_pending;
+  uint8_t win_raised;		/* The window has been slid at least once.  */
+  uint64_t win;			/* The window now (0: the initial one).  */
+  uint64_t win_raised_at;	/* When it was last slid (microseconds).  */
 } gq_rstream;
 
 /* MAX_DATA is the initial credit granted to the peer.  */
@@ -195,6 +198,24 @@ void gq_rstream_stop_lost (gq_rstream *s);
    since the last grant, raise the limit to off + WINDOW.  Returns 1 with
    the value to send in MAX_STREAM_DATA when there is one to announce.  */
 int gq_rstream_take_update (gq_rstream *s, uint64_t window, uint64_t *max);
+
+/* The window tuned to the round trip (RFC 9000 section 4.2).  A receiver
+   that has to slide its window again within two round trips of the last
+   time was itself what held the peer back, so the window is doubled, up to
+   CEILING.  RAISED says whether it was ever slid, RAISED_AT when, NOW the
+   time and RECENT the "two round trips".  A window is never made smaller,
+   so a ceiling below it leaves it be.  */
+uint64_t gq_window_tune (uint64_t window, uint64_t ceiling, int raised,
+                         uint64_t raised_at, uint64_t now, uint64_t recent);
+
+/* The window of the stream now, given the INITIAL one.  */
+uint64_t gq_rstream_window (const gq_rstream *s, uint64_t initial);
+
+/* As gq_rstream_take_update, with a window that is tuned: it starts at
+   INITIAL and grows as gq_window_tune says, up to CEILING (at most INITIAL:
+   it does not grow).  NOW and RECENT are in microseconds.  */
+int gq_rstream_take_tuned (gq_rstream *s, uint64_t initial, uint64_t ceiling,
+                           uint64_t now, uint64_t recent, uint64_t *max);
 void gq_rstream_update_lost (gq_rstream *s, uint64_t max);
 
 /* Withhold credit: while HOLD is non-zero no new limit is announced, so the

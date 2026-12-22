@@ -33,12 +33,16 @@
 #include <quickstep/tls.h>
 #include <quickstep/conn.h>
 #include "cc.h"
+#include "rate.h"
 #include "qlog.h"
 
 enum { SP_INITIAL, SP_HANDSHAKE, SP_APP, N_SPACES };
 
 /* RFC 9002 constants, in microseconds.  */
 #define K_GRANULARITY 1000u
+/* Packets sent in one key phase before an update, at the most: well short of
+   the confidentiality limit of 2^23 for AES-GCM (RFC 9001 section 6.6).  */
+#define KEY_UPDATE_PACKETS ((uint64_t) 1 << 22)
 #define K_INITIAL_RTT 333000u
 /* The round trip time before the first sample: the configured one, or this.  */
 #define CONN_INITIAL_RTT(c) \
@@ -63,7 +67,8 @@ enum sf_type
   SF_CRYPTO = 1, SF_STREAM, SF_RESET_STREAM, SF_STOP_SENDING, SF_MAX_DATA,
   SF_MAX_STREAM_DATA, SF_MAX_STREAMS, SF_DATA_BLOCKED,
   SF_STREAM_DATA_BLOCKED, SF_NEW_CID, SF_RETIRE_CID, SF_HANDSHAKE_DONE,
-  SF_ACK, SF_PATH_RESPONSE, SF_NEW_TOKEN, SF_PATH_CHALLENGE, SF_DATAGRAM
+  SF_ACK, SF_PATH_RESPONSE, SF_NEW_TOKEN, SF_PATH_CHALLENGE, SF_DATAGRAM,
+  SF_ACK_FREQUENCY
 };
 
 typedef struct sent_frame
@@ -104,6 +109,8 @@ typedef struct sent_pkt
   uint32_t ecn_gen;		/* Sent marked ECT(0), in this test: else 0.  */
   uint32_t nframes;
   sent_frame *frames;
+  tx_state tx;			/* The delivery record when it left (in flight
+				   packets only).  */
 } sent_pkt;
 
 /* ACK frames sent and not yet acknowledged, per space (RFC 9000 section
@@ -125,6 +132,10 @@ typedef struct space
   uint8_t ack_now;		/* ...without waiting.  */
   unsigned ae_since_ack;	/* Ack-eliciting packets not yet acked.  */
   uint64_t ack_deadline;	/* 0: none.  */
+  uint64_t largest_ae;		/* Largest ack-eliciting packet received.  */
+  uint8_t have_ae;
+  uint64_t largest_ack_sent;	/* Largest packet an ACK frame of ours named.  */
+  uint8_t have_ack_sent;
   gq_sstream cs;		/* CRYPTO send half.  */
   gq_rstream cr;		/* CRYPTO receive half.  */
   sent_pkt *sent;		/* Ordered by pn.  */
@@ -249,6 +260,8 @@ struct gq_conn
   size_t tp_len;
   gq_transport_params peer_tp;
   int have_peer_tp;
+  gq_slice *peer_chain;		/* The peer's certificates, one block.  */
+  size_t peer_chain_n;
   int tls_started;
 
   space sp[N_SPACES];
@@ -306,6 +319,8 @@ struct gq_conn
   uint8_t pmtu_state, pmtu_probe_out, pmtu_fails;
   uint32_t pmtu_cur, pmtu_lo, pmtu_hi, pmtu_probe_size;
   uint32_t pmtu_gen;		/* Counts the searches; a probe carries it.  */
+  uint64_t pmtu_start_at;	/* When the first probe may go (0: not yet
+				   asked).  */
   uint64_t packets_buffered;	/* Held for want of keys, in all.  */
   gq_preferred_address offer;	/* Server: what it told the client, with the
 				   connection ID (sequence 1) and token.  */
@@ -348,6 +363,34 @@ struct gq_conn
   uint64_t close_deadline;
   uint64_t last_close_sent;
   uint8_t idle_send_reset;
+  uint8_t phase_ping;		/* A PING is wanted for a key update to be
+				   acknowledged.  */
+  uint8_t phase_ping_sent;	/* One went out in this key phase.  */
+  uint8_t keepalive_pending;	/* A keep-alive PING is wanted.  */
+  /* What the peer asked of our acknowledgements (ACK_FREQUENCY): after more
+     than ackf_threshold ack-eliciting packets, or ackf_delay_us, and a gap
+     in the packet numbers of ackf_reorder or more.  */
+  uint64_t ackf_threshold;
+  uint64_t ackf_delay_us;
+  uint64_t ackf_reorder;
+  uint64_t ackf_seq;		/* Of the last frame taken.  */
+  uint8_t ackf_have_seq;
+  uint8_t immediate_ack;	/* IMMEDIATE_ACK came in this packet.  */
+  uint8_t rx_prev_ce;		/* The last ack-eliciting packet was CE.  */
+  /* What we ask of the peer's acknowledgements (ACK_FREQUENCY): the
+     sequence number of the next frame, what the last one asked, and when.
+     af_inflight_us is the delay asked for in a frame not yet known to have
+     arrived, which the probe timeout has to allow for as well as the delay
+     the peer is known to apply (peer_max_ack_delay_us).  */
+  uint64_t af_next_seq;
+  uint64_t af_thr, af_delay_us, af_reorder, af_last_time;
+  uint64_t af_inflight_us;
+  uint64_t af_acked_seq;
+  uint8_t af_sent_any, af_have_acked;
+  uint8_t af_pending;		/* A frame is to go: lost, or a new path.  */
+  uint8_t imm_pending;		/* An IMMEDIATE_ACK is to go.  */
+  uint64_t imm_time;		/* The packet the last one was for.  */
+  uint8_t keepalive_sent;	/* One went out since we last heard.  */
   uint64_t last_sent_ae;
   uint64_t peer_max_ack_delay_us;
   unsigned peer_ack_delay_exp;
@@ -363,6 +406,12 @@ struct gq_conn
      (not of data, or of the peer's flow control), so the window is in use
      and may grow when data is acknowledged (RFC 9002 section 7.8).  */
   uint8_t send_blocked;
+  /* Delivery rate sampling (rate.h), and the sample the last acknowledgement
+     gave.  */
+  drate dr;
+  rate_batch rate_b;
+  rate_sample last_rs;
+  uint8_t have_rs;
   /* Stream data is held back until then for lack of pacing credit; 0: not
      held back.  PACE_WAIT_US is how long, noted while a datagram is built.  */
   uint64_t pace_deadline, pace_wait_us;
@@ -372,6 +421,10 @@ struct gq_conn
   uint64_t max_data_peer, data_sent;	/* What we may send / have sent.  */
   uint64_t blocked_sent_at;
   uint64_t max_data_local, max_data_sent;
+  /* The receive window of the connection (0: the initial one), whether and
+     when it was last slid: tuned to the round trip, like a stream's.  */
+  uint64_t rwin, rwin_raised_at;
+  uint8_t rwin_raised;
   uint64_t data_recv_total, data_consumed;
   uint64_t max_streams_peer[2];		/* [bidi], [uni]: we may open.  */
   uint64_t next_local_stream[2];	/* Next index to open.  */
@@ -392,10 +445,17 @@ struct gq_conn
   uint64_t datagrams_sent, datagrams_received, datagrams_dropped;
   pathinfo paths[MAX_PATHS];
   int cur_path, prev_path;	/* Indices, -1: none.  */
+  /* The first 1-RTT packet number sent since the last move to another
+     address: what was sent before went by another path, and says nothing of
+     this one (RFC 9000 section 9.4).  */
+  uint64_t path_first_pn;
   int tx_path;			/* Where the datagram being built goes.  */
   gq_path bad_path[2];		/* Recently failed candidates,  */
   uint64_t bad_until[2];	/* ignored until then.  */
   unsigned bad_next;
+  gq_path veto_path[2];		/* Addresses the application refused to follow, */
+  uint64_t veto_until[2];	/* not asked about again until then.  */
+  unsigned veto_next;
   gq_path rx;			/* Where the datagram being processed came from.  */
   int rx_known;
   int rx_pinned;		/* This datagram set the (empty) current path.  */
@@ -468,6 +528,8 @@ void conn_server_initial_abort (gq_conn *c);
 int conn_server_start (gq_conn *c, const uint8_t *odcid, size_t odcid_len,
                        const uint8_t *client_scid, size_t client_scid_len);
 void conn_recompute_idle (gq_conn *c, uint64_t now);
+uint64_t conn_keepalive_deadline (const gq_conn *c);
+void conn_keepalive_on_timeout (gq_conn *c, uint64_t now);
 void conn_wake (gq_conn *c);
 void conn_peer_token (gq_conn *c, const uint8_t *token);
 void conn_cid_retired (gq_conn *c, const gq_cid *cid);
@@ -484,6 +546,13 @@ void conn_maybe_confirm (gq_conn *c);
 void conn_cid_peer_using (gq_conn *c, const uint8_t *cid, size_t len);
 void conn_notify_connected (gq_conn *c, const gq_tls_info *info);
 size_t conn_max_datagram (const gq_conn *c);
+uint64_t conn_peer_ack_delay (const gq_conn *c);
+int conn_af_wanted (const gq_conn *c);
+void conn_af_values (const gq_conn *c, uint64_t *thr, uint64_t *delay,
+                     uint64_t *reorder);
+int conn_af_peer_ok (const gq_conn *c);
+uint64_t conn_imm_deadline (const gq_conn *c);
+void conn_imm_on_timeout (gq_conn *c, uint64_t now);
 
 /* conn_qlog.c: the qlog events (see qlog.h).  */
 const char *ql_tuple (gq_conn *c, int idx);
@@ -539,6 +608,8 @@ void ql_frames_add_padding (char *buf, size_t cap, size_t *len, unsigned *n,
 void ql_datagram (gq_conn *c, int ev, uint32_t id, size_t len, int ecn);
 void ql_rx_datagram (gq_conn *c, size_t len);
 void ql_datagram_dropped (gq_conn *c, size_t len);
+void ql_datagram_data_dropped (gq_conn *c, const char *direction,
+                               const char *trigger, size_t len);
 void ql_packet_sent (gq_conn *c, const qlog_hdr *h, size_t raw_len,
                      size_t payload_len, const char *frames,
                      size_t frames_len, uint32_t dgram_id,

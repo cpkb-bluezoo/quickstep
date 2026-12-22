@@ -95,10 +95,14 @@ gq_conn_datagram_send (gq_conn *c, const uint8_t *data, size_t len,
       || gq_conn_datagram_max (c) == 0)
     return GQ_ERR_UNAVAILABLE;
   if (len > gq_conn_datagram_max (c))
-    return GQ_ERR_RANGE;
+    {
+      ql_datagram_data_dropped (c, "sending", "too_large", len);
+      return GQ_ERR_RANGE;
+    }
   if (c->dq_bytes + len > c->cfg.datagram_queue)
     {
       c->datagrams_dropped++;
+      ql_datagram_data_dropped (c, "sending", "buffer_full", len);
       return GQ_ERR_BUFSIZE;
     }
   if (c->dq_head + c->dq_n == c->dq_cap)

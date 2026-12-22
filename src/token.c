@@ -28,6 +28,7 @@
 
 #define NONCE_LEN GQ_AEAD_NONCE_LEN
 #define PT_MAX (1 + 8 + 1 + GQ_MAX_CID_LEN + 1 + GQ_MAX_CID_LEN)
+#define AAD_MAX 128		/* An address, and the 4 bytes of version.  */
 
 int
 gq_token_keys_init (gq_token_keys *k)
@@ -56,16 +57,35 @@ gq_token_keys_wipe (gq_token_keys *k)
   gq_wipe (k, sizeof *k);
 }
 
+/* What the token is bound to besides its key: the address and the QUIC
+   version (RFC 9369 section 5), so that a token is not good for a connection
+   of another version.  Returns the length, or 0 if ADDR is too long.  */
+static size_t
+bound_data (uint8_t *out, size_t cap, uint32_t version, const uint8_t *addr,
+            size_t addr_len)
+{
+  if (addr_len + 4 > cap)
+    return 0;
+  memcpy (out, addr, addr_len);
+  out[addr_len] = (uint8_t) (version >> 24);
+  out[addr_len + 1] = (uint8_t) (version >> 16);
+  out[addr_len + 2] = (uint8_t) (version >> 8);
+  out[addr_len + 3] = (uint8_t) version;
+  return addr_len + 4;
+}
+
 int
 gq_token_make (const gq_token_keys *k, enum gq_token_kind kind,
-               const uint8_t *addr, size_t addr_len, const gq_cid *odcid,
+               uint32_t version, const uint8_t *addr, size_t addr_len, const gq_cid *odcid,
                const gq_cid *scid, uint64_t now_s, uint8_t *out, size_t *len)
 {
-  uint8_t pt[PT_MAX];
-  size_t n = 0, i;
+  uint8_t pt[PT_MAX], aad[AAD_MAX];
+  size_t n = 0, i, al;
   int r;
 
   if (kind != GQ_TOKEN_RETRY && kind != GQ_TOKEN_NEW_TOKEN)
+    return GQ_ERR_INVAL;
+  if ((al = bound_data (aad, sizeof aad, version, addr, addr_len)) == 0)
     return GQ_ERR_INVAL;
   if (kind == GQ_TOKEN_RETRY && (odcid == NULL || scid == NULL))
     return GQ_ERR_INVAL;
@@ -93,7 +113,7 @@ gq_token_make (const gq_token_keys *k, enum gq_token_kind kind,
   if (gq_random (out, NONCE_LEN) != GQ_OK)
     return GQ_ERR_CRYPTO;
   r = gq_aead_seal (GQ_AEAD_AES_256_GCM, k->key[0], GQ_TOKEN_KEY_LEN, out,
-                    addr, addr_len, pt, n, out + NONCE_LEN,
+                    aad, al, pt, n, out + NONCE_LEN,
                     n + GQ_AEAD_TAG_LEN);
   if (r != GQ_OK)
     return r;
@@ -133,15 +153,19 @@ parse (const uint8_t *pt, size_t n, gq_token_info *info)
 }
 
 int
-gq_token_check (const gq_token_keys *k, const uint8_t *addr, size_t addr_len,
+gq_token_check (const gq_token_keys *k, uint32_t version,
+                const uint8_t *addr, size_t addr_len,
                 const uint8_t *token, size_t len, uint64_t now_s,
                 uint32_t retry_lifetime_s, uint32_t new_lifetime_s,
                 gq_token_info *info)
 {
-  uint8_t pt[PT_MAX];
-  size_t n, i;
+  uint8_t pt[PT_MAX], aad[AAD_MAX];
+  size_t n, i, al;
   int r = GQ_ERR_CRYPTO;
   uint32_t life;
+
+  if ((al = bound_data (aad, sizeof aad, version, addr, addr_len)) == 0)
+    return GQ_ERR_CRYPTO;
 
   if (len < NONCE_LEN + GQ_AEAD_TAG_LEN + 1
       || len - NONCE_LEN - GQ_AEAD_TAG_LEN > PT_MAX)
@@ -150,7 +174,7 @@ gq_token_check (const gq_token_keys *k, const uint8_t *addr, size_t addr_len,
   for (i = 0; i < (size_t) (k->have_prev ? 2 : 1); i++)
     {
       r = gq_aead_open (GQ_AEAD_AES_256_GCM, k->key[i], GQ_TOKEN_KEY_LEN,
-                        token, addr, addr_len, token + NONCE_LEN,
+                        token, aad, al, token + NONCE_LEN,
                         len - NONCE_LEN, pt, n);
       if (r == GQ_OK)
         break;

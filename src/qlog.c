@@ -402,6 +402,7 @@ static const struct
   [QE_FRAMES_PROCESSED] = { "quic:frames_processed", GQ_QLOG_EXTRA },
   [QE_STREAM_DATA_MOVED] = { "quic:stream_data_moved", GQ_QLOG_BASE },
   [QE_DATAGRAM_DATA_MOVED] = { "quic:datagram_data_moved", GQ_QLOG_BASE },
+  [QE_DATAGRAM_DROPPED] = { "quic:datagram_dropped", GQ_QLOG_BASE },
   [QE_CONNECTION_DATA_BLOCKED_UPDATED]
     = { "quic:connection_data_blocked_updated", GQ_QLOG_EXTRA },
   [QE_STREAM_DATA_BLOCKED_UPDATED]
@@ -673,6 +674,14 @@ qlog_frame (qkv *w, const gq_frame *f, unsigned ack_delay_exp, size_t raw_max)
     case GQ_FRAME_DATAGRAM:
       qkv_str (w, "frame_type", "datagram");
       raw_data (w, f->u.datagram.data.data, f->u.datagram.data.len, raw_max);
+      break;
+    case GQ_FRAME_ACK_FREQUENCY:
+    case GQ_FRAME_IMMEDIATE_ACK:
+      /* Not in the qlog schema: the type on the wire, as for any frame
+         it does not know.  */
+      qkv_str (w, "frame_type", "unknown");
+      qkv_u64 (w, "frame_type_bytes",
+               f->type == GQ_FRAME_ACK_FREQUENCY ? 0xaf : 0x1f);
       break;
     default:
       qkv_str (w, "frame_type", "unknown");

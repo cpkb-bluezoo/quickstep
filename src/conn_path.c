@@ -230,13 +230,34 @@ retire_seq (gq_conn *c, uint64_t seq)
       c->p[i].retire = 1;
 }
 
+/* Whether the move from the path OLD to N changes no more than a port, at
+   either end: likely the same path (a NAT rebinding), and so no reason to
+   forget what the old one taught (RFC 9000 section 9.4).  The library
+   cannot tell a port from the rest of an address, so the application does.  */
+static int
+addr_same_host (const gq_conn *c, const gq_addr *a, const gq_addr *b)
+{
+  if (a->len == b->len && memcmp (a->data, b->data, a->len) == 0)
+    return 1;
+  return c->cfg.same_host && a->len && b->len
+         && c->cfg.same_host (c->cfg.same_host_user, a, b);
+}
+
+static int
+port_only_change (const gq_conn *c, int old, const pathinfo *n)
+{
+  return old >= 0 && c->paths[old].used
+         && addr_same_host (c, &c->paths[old].p.local, &n->p.local)
+         && addr_same_host (c, &c->paths[old].p.remote, &n->p.remote);
+}
+
 /* ANNOUNCE is 0 when the preferred-address PING has moved sending here
    before the path has validated: the peer must see no further traffic on
    the old path, and the migration is reported when validation succeeds.  */
 static void
 switch_to (gq_conn *c, int idx, int announce)
 {
-  int old = c->cur_path;
+  int old = c->cur_path, same_path;
   pathinfo *n = &c->paths[idx];
 
   if (idx == old)
@@ -247,6 +268,7 @@ switch_to (gq_conn *c, int idx, int announce)
       c->paths[old].dcid = c->dcid;
       c->paths[old].dcid_seq = c->dcid_seq;
     }
+  same_path = port_only_change (c, old, n);
   c->prev_path = old >= 0 && validated_eff (c, old) ? old : -1;
   c->cur_path = idx;
   conn_pmtu_switch (c, old, idx);
@@ -256,13 +278,35 @@ switch_to (gq_conn *c, int idx, int announce)
       c->dcid_seq = n->dcid_seq;
     }
   /* A new path: forget what we knew about the old one's capacity
-     (RFC 9000 section 9.4).  */
-  cc_init (c);
+     (RFC 9000 section 9.4), unless only a port changed.  */
+  if (!same_path)
+    {
+      space *s = &c->sp[SP_APP];
+      size_t i;
+
+      cc_init (c);
+      c->have_rtt = 0;
+      c->srtt = CONN_INITIAL_RTT (c);
+      c->rttvar = CONN_INITIAL_RTT (c) / 2;
+      /* What is still in flight went by the path we leave: it no longer
+         holds space in the window, and its acknowledgement or loss is no
+         measure of the new path (RFC 9000 section 9.4).  It is still
+         tracked, and its frames sent again if it is lost.  */
+      c->path_first_pn = s->next_pn;
+      for (i = 0; i < s->n_sent; i++)
+        if (s->sent[i].in_flight)
+          {
+            c->bytes_in_flight -= s->sent[i].size;
+            s->sent[i].in_flight = 0;
+          }
+      c->pc_active = 0;
+    }
   conn_spin_reset (c);
   conn_ecn_restart (c);
-  c->have_rtt = 0;
-  c->srtt = CONN_INITIAL_RTT (c);
-  c->rttvar = CONN_INITIAL_RTT (c) / 2;
+  /* What was asked of the peer's acknowledgements was for the old path
+     (draft-ietf-quic-ack-frequency-14, section 8.4).  */
+  if (c->af_sent_any)
+    c->af_pending = 1;
   if (!announce)
     {
       n->moved_quiet = 1;
@@ -288,6 +332,48 @@ conn_path_commit (gq_conn *c, int idx)
   switch_to (c, idx, 0);
 }
 
+/* RFC 9000 section 9.3: after verifying a new client address the server
+   sends new address validation tokens.  The tokens it has given are bound to
+   the address of the connection's start (or its host part), so when the
+   address that has now been verified is another, the binding moves to it and
+   a new one is sent.  Nothing is sent for a change that leaves the binding
+   as it was: only the port, when host_of says what the host is.  */
+static void
+rebind_token (gq_conn *c, const pathinfo *e)
+{
+  uint8_t bind[sizeof c->addr];
+  size_t n = e->p.remote.len;
+
+  if (c->role != GQ_ROLE_SERVER || c->token_keys == NULL || c->addr_len == 0
+      || !c->handshake_confirmed)
+    return;
+  if (c->cfg.host_of)
+    {
+      n = c->cfg.host_of (c->cfg.host_of_user, e->p.remote.data,
+                          e->p.remote.len, bind);
+      if (n > sizeof bind)
+        n = 0;
+    }
+  else if (n <= sizeof bind)
+    memcpy (bind, e->p.remote.data, n);
+  else
+    n = 0;
+  if (n == 0)
+    {
+      /* Not told what the host is: bound to the whole address.  */
+      n = e->p.remote.len;
+      if (n > sizeof bind)
+        return;
+      memcpy (bind, e->p.remote.data, n);
+    }
+  if (n == c->addr_len && memcmp (bind, c->addr, n) == 0)
+    return;
+  memcpy (c->addr, bind, n);
+  c->addr_len = n;
+  c->new_token_pending = 1;
+  conn_wake (c);
+}
+
 static void
 validated (gq_conn *c, int idx)
 {
@@ -298,6 +384,7 @@ validated (gq_conn *c, int idx)
   e->need_challenge = 0;
   e->chal_deadline = 0;
   c->path_validations++;
+  rebind_token (c, e);
   if (idx != c->cur_path)
     ql_migration (c, "probing_successful", idx);
   if (c->ev.path_validated)
@@ -333,6 +420,27 @@ recently_failed (const gq_conn *c, const gq_path *p, uint64_t now)
   for (i = 0; i < 2; i++)
     if (c->bad_until[i] > now && path_eq (&c->bad_path[i], p))
       return 1;
+  return 0;
+}
+
+/* Whether the application lets the connection follow the peer to the path
+   P, which is not one it knows.  A refusal is remembered for a while, so
+   that a stream of packets from there does not ask again for each.  */
+static int
+path_allowed (gq_conn *c, const gq_path *p, uint64_t now)
+{
+  unsigned i;
+
+  if (c->ev.path_allowed == NULL)
+    return 1;
+  for (i = 0; i < 2; i++)
+    if (c->veto_until[i] > now && path_eq (&c->veto_path[i], p))
+      return 0;
+  if (c->ev.path_allowed (c->ev.user, p))
+    return 1;
+  c->veto_path[c->veto_next % 2] = *p;
+  c->veto_until[c->veto_next % 2] = now + BAD_PATH_COOLDOWN;
+  c->veto_next++;
   return 0;
 }
 
@@ -527,6 +635,8 @@ conn_path_after_packet (gq_conn *c, uint64_t now, int nonprobing, int highest)
     return;
   if (idx < 0)
     {
+      if (!path_allowed (c, &c->rx, now))
+        return;
       idx = path_add (c, &c->rx, 0, 0, -1);
       if (idx < 0)
         return;
@@ -552,6 +662,8 @@ conn_path_on_challenge (gq_conn *c, const uint8_t *data)
 
   if (idx < 0)
     {
+      if (!path_allowed (c, &c->rx, c->now))
+        return;
       idx = path_add (c, &c->rx, 0, 0, -1);
       if (idx < 0)
         return;

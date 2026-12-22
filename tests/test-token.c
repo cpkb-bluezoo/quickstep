@@ -25,6 +25,7 @@
 
 #include <quickstep/status.h>
 #include <quickstep/crypto.h>
+#include <quickstep/packet.h>
 #include <quickstep/token.h>
 
 #include "tst-util.h"
@@ -42,6 +43,9 @@ mkcid (uint8_t len, uint8_t seed)
   return c;
 }
 
+#define V1 GQ_VERSION_1
+#define V2 GQ_VERSION_2
+
 int
 main (void)
 {
@@ -55,21 +59,40 @@ main (void)
   gq_crypto_init ();
   CHECK_EQ (gq_token_keys_init (&k), GQ_OK);
 
+  /* A token is good for the version it was made for and no other (RFC 9369
+     section 5), whichever kind it is.  */
+  CHECK_EQ (gq_token_make (&k, GQ_TOKEN_NEW_TOKEN, V1, addr, 6, NULL, NULL,
+                           1000, tok, &len), GQ_OK);
+  CHECK_EQ (gq_token_check (&k, V1, addr, 6, tok, len, 1005, 10, 86400, &in),
+            GQ_OK);
+  CHECK_EQ (gq_token_check (&k, V2, addr, 6, tok, len, 1005, 10, 86400, &in),
+            GQ_ERR_CRYPTO);
+  CHECK_EQ (gq_token_make (&k, GQ_TOKEN_NEW_TOKEN, V2, addr, 6, NULL, NULL,
+                           1000, tok, &len), GQ_OK);
+  CHECK_EQ (gq_token_check (&k, V2, addr, 6, tok, len, 1005, 10, 86400, &in),
+            GQ_OK);
+  CHECK_EQ (gq_token_check (&k, V1, addr, 6, tok, len, 1005, 10, 86400, &in),
+            GQ_ERR_CRYPTO);
+  CHECK_EQ (gq_token_make (&k, GQ_TOKEN_RETRY, V2, addr, 6, &od, &sc, 1000,
+                           tok, &len), GQ_OK);
+  CHECK_EQ (gq_token_check (&k, V1, addr, 6, tok, len, 1005, 10, 86400, &in),
+            GQ_ERR_CRYPTO);
+
   /* Retry token round trip.  */
-  CHECK_EQ (gq_token_make (&k, GQ_TOKEN_RETRY, addr, 6, &od, &sc, 1000, tok,
+  CHECK_EQ (gq_token_make (&k, GQ_TOKEN_RETRY, V1, addr, 6, &od, &sc, 1000, tok,
                            &len), GQ_OK);
   CHECK (len <= GQ_TOKEN_MAX);
-  CHECK_EQ (gq_token_check (&k, addr, 6, tok, len, 1005, 10, 86400, &in),
+  CHECK_EQ (gq_token_check (&k, V1, addr, 6, tok, len, 1005, 10, 86400, &in),
             GQ_OK);
   CHECK (in.kind == GQ_TOKEN_RETRY && in.issued == 1000);
   CHECK (in.odcid.len == 8 && !memcmp (in.odcid.data, od.data, 8));
   CHECK (in.scid.len == 20 && !memcmp (in.scid.data, sc.data, 20));
   /* Wrong address, expired, from the future.  */
-  CHECK_EQ (gq_token_check (&k, other, 6, tok, len, 1005, 10, 86400, &in),
+  CHECK_EQ (gq_token_check (&k, V1, other, 6, tok, len, 1005, 10, 86400, &in),
             GQ_ERR_CRYPTO);
-  CHECK_EQ (gq_token_check (&k, addr, 6, tok, len, 1011, 10, 86400, &in),
+  CHECK_EQ (gq_token_check (&k, V1, addr, 6, tok, len, 1011, 10, 86400, &in),
             GQ_ERR_RANGE);
-  CHECK_EQ (gq_token_check (&k, addr, 6, tok, len, 999, 10, 86400, &in),
+  CHECK_EQ (gq_token_check (&k, V1, addr, 6, tok, len, 999, 10, 86400, &in),
             GQ_ERR_RANGE);
   /* Every single-bit change is rejected, and so is every truncation.  */
   for (i = 0; i < len * 8; i++)
@@ -78,38 +101,38 @@ main (void)
 
       memcpy (t2, tok, len);
       t2[i / 8] ^= (uint8_t) (1 << (i % 8));
-      CHECK_EQ (gq_token_check (&k, addr, 6, t2, len, 1005, 10, 86400, &in),
+      CHECK_EQ (gq_token_check (&k, V1, addr, 6, t2, len, 1005, 10, 86400, &in),
                 GQ_ERR_CRYPTO);
     }
   for (i = 0; i < len; i++)
-    CHECK (gq_token_check (&k, addr, 6, tok, i, 1005, 10, 86400, &in) != GQ_OK);
+    CHECK (gq_token_check (&k, V1, addr, 6, tok, i, 1005, 10, 86400, &in) != GQ_OK);
 
   /* NEW_TOKEN tokens use their own lifetime.  */
-  CHECK_EQ (gq_token_make (&k, GQ_TOKEN_NEW_TOKEN, addr, 6, NULL, NULL, 50, tok,
+  CHECK_EQ (gq_token_make (&k, GQ_TOKEN_NEW_TOKEN, V1, addr, 6, NULL, NULL, 50, tok,
                            &len), GQ_OK);
-  CHECK_EQ (gq_token_check (&k, addr, 6, tok, len, 50 + 3600, 10, 86400, &in),
+  CHECK_EQ (gq_token_check (&k, V1, addr, 6, tok, len, 50 + 3600, 10, 86400, &in),
             GQ_OK);
   CHECK (in.kind == GQ_TOKEN_NEW_TOKEN && in.odcid.len == 0);
-  CHECK_EQ (gq_token_check (&k, addr, 6, tok, len, 50 + 90000, 10, 86400,
+  CHECK_EQ (gq_token_check (&k, V1, addr, 6, tok, len, 50 + 90000, 10, 86400,
                             &in), GQ_ERR_RANGE);
 
   /* One rotation keeps old tokens valid; two do not.  */
   CHECK_EQ (gq_token_keys_rotate (&k), GQ_OK);
-  CHECK_EQ (gq_token_check (&k, addr, 6, tok, len, 60, 10, 86400, &in),
+  CHECK_EQ (gq_token_check (&k, V1, addr, 6, tok, len, 60, 10, 86400, &in),
             GQ_OK);
   CHECK_EQ (gq_token_keys_rotate (&k), GQ_OK);
-  CHECK_EQ (gq_token_check (&k, addr, 6, tok, len, 60, 10, 86400, &in),
+  CHECK_EQ (gq_token_check (&k, V1, addr, 6, tok, len, 60, 10, 86400, &in),
             GQ_ERR_CRYPTO);
   /* Tokens differ even for identical inputs (random nonce).  */
   {
     uint8_t a[GQ_TOKEN_MAX], b[GQ_TOKEN_MAX];
     size_t la, lb;
 
-    gq_token_make (&k, GQ_TOKEN_NEW_TOKEN, addr, 6, NULL, NULL, 1, a, &la);
-    gq_token_make (&k, GQ_TOKEN_NEW_TOKEN, addr, 6, NULL, NULL, 1, b, &lb);
+    gq_token_make (&k, GQ_TOKEN_NEW_TOKEN, V1, addr, 6, NULL, NULL, 1, a, &la);
+    gq_token_make (&k, GQ_TOKEN_NEW_TOKEN, V1, addr, 6, NULL, NULL, 1, b, &lb);
     CHECK (la == lb && memcmp (a, b, la) != 0);
   }
-  CHECK_EQ (gq_token_make (&k, GQ_TOKEN_RETRY, addr, 6, NULL, NULL, 1, tok,
+  CHECK_EQ (gq_token_make (&k, GQ_TOKEN_RETRY, V1, addr, 6, NULL, NULL, 1, tok,
                            &len), GQ_ERR_INVAL);
   /* A connection ID is at most 20 bytes, and a Retry token needs both: a
      longer length would read past the array and overflow the plaintext, and
@@ -118,17 +141,17 @@ main (void)
     gq_cid bad = mkcid (20, 7);
 
     bad.len = 21;
-    CHECK_EQ (gq_token_make (&k, GQ_TOKEN_RETRY, addr, 6, &bad, &sc, 1, tok,
+    CHECK_EQ (gq_token_make (&k, GQ_TOKEN_RETRY, V1, addr, 6, &bad, &sc, 1, tok,
                              &len), GQ_ERR_INVAL);
-    CHECK_EQ (gq_token_make (&k, GQ_TOKEN_RETRY, addr, 6, &od, &bad, 1, tok,
+    CHECK_EQ (gq_token_make (&k, GQ_TOKEN_RETRY, V1, addr, 6, &od, &bad, 1, tok,
                              &len), GQ_ERR_INVAL);
     bad.len = 255;
-    CHECK_EQ (gq_token_make (&k, GQ_TOKEN_RETRY, addr, 6, &bad, &sc, 1, tok,
+    CHECK_EQ (gq_token_make (&k, GQ_TOKEN_RETRY, V1, addr, 6, &bad, &sc, 1, tok,
                              &len), GQ_ERR_INVAL);
     bad.len = 0;
-    CHECK_EQ (gq_token_make (&k, GQ_TOKEN_RETRY, addr, 6, &bad, &sc, 1, tok,
+    CHECK_EQ (gq_token_make (&k, GQ_TOKEN_RETRY, V1, addr, 6, &bad, &sc, 1, tok,
                              &len), GQ_ERR_INVAL);
-    CHECK_EQ (gq_token_make (&k, GQ_TOKEN_RETRY, addr, 6, &od, &bad, 1, tok,
+    CHECK_EQ (gq_token_make (&k, GQ_TOKEN_RETRY, V1, addr, 6, &od, &bad, 1, tok,
                              &len), GQ_ERR_INVAL);
   }
   gq_token_keys_wipe (&k);

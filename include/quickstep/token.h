@@ -80,11 +80,17 @@ typedef struct gq_token_info
   gq_cid scid;			/* Retry: the ID the server chose.  */
 } gq_token_info;
 
-/* Build a token into OUT (GQ_TOKEN_MAX bytes) and set *LEN.  ODCID and
+/* A token is good only for the QUIC version it was made for (RFC 9369
+   section 5: a token is specific to the version of the connection that
+   provided it, and a server must not accept one from another), which for a
+   connection that changed version by compatible negotiation is the version
+   it ended with.  VERSION is that version in both calls.
+
+   Build a token into OUT (GQ_TOKEN_MAX bytes) and set *LEN.  ODCID and
    SCID matter only for GQ_TOKEN_RETRY and may be NULL otherwise.  NOW_S
    is wall-clock seconds.  */
 int gq_token_make (const gq_token_keys *k, enum gq_token_kind kind,
-                   const uint8_t *addr, size_t addr_len,
+                   uint32_t version, const uint8_t *addr, size_t addr_len,
                    const gq_cid *odcid, const gq_cid *scid, uint64_t now_s,
                    uint8_t *out, size_t *len);
 
@@ -92,8 +98,9 @@ int gq_token_make (const gq_token_keys *k, enum gq_token_kind kind,
    INFO; GQ_ERR_CRYPTO if it is not a token of ours for this address (or is
    malformed); GQ_ERR_RANGE if it is genuine but older than LIFETIME_S for
    its kind (RETRY_LIFETIME_S, NEW_LIFETIME_S).  */
-int gq_token_check (const gq_token_keys *k, const uint8_t *addr,
-                    size_t addr_len, const uint8_t *token, size_t len,
+int gq_token_check (const gq_token_keys *k, uint32_t version,
+                    const uint8_t *addr, size_t addr_len,
+                    const uint8_t *token, size_t len,
                     uint64_t now_s, uint32_t retry_lifetime_s,
                     uint32_t new_lifetime_s, gq_token_info *info);
 
