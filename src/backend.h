@@ -328,9 +328,7 @@ void gqb_trust_free (gqb_trust *t);
    GQ_ERR_CERT if they cannot be read.  */
 int gqb_trust_add_system (gqb_trust *t, size_t *count);
 
-/* Add PEM-encoded CA certificates from a file or memory.  GQ_ERR_CERT if
-   none can be read.  */
-int gqb_trust_add_pem_file (gqb_trust *t, const char *path);
+/* Add PEM-encoded CA certificates.  GQ_ERR_CERT if none can be read.  */
 int gqb_trust_add_pem (gqb_trust *t, const void *pem, size_t len);
 
 /* Add one DER certificate as a trust anchor, which need not be self-signed.

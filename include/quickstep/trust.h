@@ -74,8 +74,8 @@ void gq_trust_free (gq_trust *trust);
    non-NULL) receives the number added.  */
 int gq_trust_add_system (gq_trust *trust, size_t *count);
 
-/* Add PEM-encoded CA certificates from a file or memory.  */
-int gq_trust_add_pem_file (gq_trust *trust, const char *path);
+/* Add PEM-encoded CA certificates.  The library reads no files: the caller
+   reads them and hands over the bytes.  */
 int gq_trust_add_pem (gq_trust *trust, const void *pem, size_t len);
 
 /* Add one DER-encoded certificate as a trust anchor.  It need not be self-

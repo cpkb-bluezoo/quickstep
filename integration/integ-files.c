@@ -16,9 +16,10 @@
    License along with this program.  If not, see
    <https://www.gnu.org/licenses/>.  */
 
-/* What the unit tests leave out because it reads the file system: loading
-   a private key from a file, and loading the host's own trust store (whose
-   contents vary from host to host, so only that it loads is checked).  */
+/* What the unit tests leave out because it reads the file system: the
+   interop programs' own loaders (the library reads no files; the programs
+   read them and hand it the bytes), and loading the host's own trust store
+   (whose contents vary from host to host, so only that it loads is checked).  */
 
 #ifdef HAVE_CONFIG_H
 # include <config.h>
@@ -32,6 +33,7 @@
 #include <quickstep/trust.h>
 
 #include "../tests/tst-util.h"
+#include "interop-util.h"
 
 #ifndef HAVE_GNUTLS
 
@@ -56,7 +58,7 @@ test_key_file (void)
 
   CHECK_EQ (tst_make_cert (&c, TST_ECDSA256, "file test", "example.test", NULL,
                            -3600, 86400, GNUTLS_DIG_SHA256), 0);
-  CHECK_EQ (gq_privkey_from_pem_file (&k, "/nonexistent/key.pem"),
+  CHECK_EQ (integ_privkey_from_pem_file (&k, "/nonexistent/key.pem"),
             GQ_ERR_INVAL);
   fd = mkstemp (path);
   CHECK (fd >= 0);
@@ -67,7 +69,7 @@ test_key_file (void)
                                                    &pem), 0);
       CHECK_EQ ((size_t) write (fd, pem.data, pem.size), (size_t) pem.size);
       close (fd);
-      CHECK_EQ (gq_privkey_from_pem_file (&k, path), GQ_OK);
+      CHECK_EQ (integ_privkey_from_pem_file (&k, path), GQ_OK);
       CHECK (gq_privkey_supports (k, GQ_SIG_ECDSA_SECP256R1_SHA256));
       gq_privkey_free (k);
       gnutls_free (pem.data);

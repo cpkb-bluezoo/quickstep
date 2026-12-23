@@ -1444,7 +1444,7 @@ run_server (struct run *r, const char *cert, const char *key)
   gq_privkey *pk;
 
   if (load_chain (cert, &chain, &n_chain) != 0
-      || gq_privkey_from_pem_file (&pk, key) != GQ_OK)
+      || integ_privkey_from_pem_file (&pk, key) != GQ_OK)
     {
       fprintf (stderr, "cannot load %s and %s\n", cert, key);
       return 1;
@@ -1856,7 +1856,7 @@ run_client (struct run *r, const char *ca)
       fprintf (stderr, "no REQUESTS\n");
       return 1;
     }
-  if (gq_trust_new (&trust) != GQ_OK || gq_trust_add_pem_file (trust, ca) != GQ_OK)
+  if (gq_trust_new (&trust) != GQ_OK || integ_trust_add_pem_file (trust, ca) != GQ_OK)
     {
       fprintf (stderr, "cannot load %s\n", ca);
       return 1;

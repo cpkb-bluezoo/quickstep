@@ -81,14 +81,6 @@ gq_trust_add_system (gq_trust *t, size_t *count)
 }
 
 int
-gq_trust_add_pem_file (gq_trust *t, const char *path)
-{
-  if (t == NULL || path == NULL)
-    return GQ_ERR_INVAL;
-  return gqb_trust_add_pem_file (t->b, path);
-}
-
-int
 gq_trust_add_pem (gq_trust *t, const void *pem, size_t len)
 {
   if (t == NULL || pem == NULL || len > (unsigned) -1)
@@ -152,13 +144,6 @@ int
 gq_trust_add_system (gq_trust *t, size_t *count)
 {
   (void) t; (void) count;
-  return GQ_ERR_UNAVAILABLE;
-}
-
-int
-gq_trust_add_pem_file (gq_trust *t, const char *path)
-{
-  (void) t; (void) path;
   return GQ_ERR_UNAVAILABLE;
 }
 

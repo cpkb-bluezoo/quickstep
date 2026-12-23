@@ -889,7 +889,7 @@ main (int argc, char **argv)
           return 1;
         }
       if (load_chain (cert, &g.chain, &g.n_chain) != 0
-          || gq_privkey_from_pem_file (&g.key, key) != GQ_OK)
+          || integ_privkey_from_pem_file (&g.key, key) != GQ_OK)
         {
           fprintf (stderr, "cannot load credentials\n");
           return 1;
@@ -938,7 +938,7 @@ main (int argc, char **argv)
           return 1;
         }
       if (gq_trust_new (&g.trust) != GQ_OK
-          || gq_trust_add_pem_file (g.trust, ca) != GQ_OK)
+          || integ_trust_add_pem_file (g.trust, ca) != GQ_OK)
         {
           fprintf (stderr, "cannot load CA\n");
           return 1;

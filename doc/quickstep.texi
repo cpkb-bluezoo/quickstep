@@ -430,7 +430,12 @@ Engines (TLS, DTLS, and the QUIC connection) follow the reactive style
 of Gumdrop's @code{HandshakeEngine} and Hopf's @code{TlsEngine}: feed
 input in, receive events out through a sink structure of callbacks, with
 explicit state enumerations.  The caller pumps them.  No engine performs
-I/O.
+I/O, and the library opens no file: a private key
+(@code{gq_privkey_from_pem}), a trust anchor (@code{gq_trust_add_pem},
+@code{gq_trust_add_der}) and a ticket or token key are bytes the caller
+read, or made, and handed over.  The interop programs in @file{integration/}
+read their own files; @code{gq_privkey_from_pem_file} and
+@code{gq_trust_add_pem_file} no longer exist.
 
 @node Time
 @section Time: supplied by the caller

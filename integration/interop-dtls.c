@@ -647,7 +647,7 @@ main (int argc, char **argv)
 
   if (o.ca)
     {
-      if (gq_trust_new (&trust) != GQ_OK || gq_trust_add_pem_file (trust, o.ca))
+      if (gq_trust_new (&trust) != GQ_OK || integ_trust_add_pem_file (trust, o.ca))
         {
           fprintf (stderr, "cannot load CA %s\n", o.ca);
           return 1;
@@ -656,7 +656,7 @@ main (int argc, char **argv)
   if (o.cert && o.key)
     {
       if (load_chain (o.cert, &chain, &chain_n) != 0
-          || gq_privkey_from_pem_file (&key, o.key) != GQ_OK)
+          || integ_privkey_from_pem_file (&key, o.key) != GQ_OK)
         {
           fprintf (stderr, "cannot load certificate/key\n");
           return 1;

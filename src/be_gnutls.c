@@ -362,14 +362,6 @@ gqb_trust_add_system (gqb_trust *t, size_t *count)
 }
 
 int
-gqb_trust_add_pem_file (gqb_trust *t, const char *path)
-{
-  return gnutls_x509_trust_list_add_trust_file (t->list, path, NULL,
-                                                GNUTLS_X509_FMT_PEM, 0, 0)
-    < 0 ? GQ_ERR_CERT : GQ_OK;
-}
-
-int
 gqb_trust_add_pem (gqb_trust *t, const void *pem, size_t len)
 {
   gnutls_datum_t d;

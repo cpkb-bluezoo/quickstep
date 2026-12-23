@@ -30,7 +30,11 @@
 #include <gnutls/gnutls.h>
 #include <gnutls/x509.h>
 
+#include <quickstep/crypto.h>
 #include <quickstep/frame.h>
+#include <quickstep/sign.h>
+#include <quickstep/status.h>
+#include <quickstep/trust.h>
 
 /* The time, as the library takes it: nanoseconds since the Unix epoch.  These
    programs are applications, and the application is what reads the clock.  */
@@ -49,8 +53,81 @@ integ_now_ns (void)
 #define INTEG_NS_OF_US(us) ((us) * UINT64_C (1000))
 #define INTEG_US_OF_NS(ns) ((ns) / UINT64_C (1000))
 
+/* The library reads no files: a key or a trust anchor is handed to it as
+   bytes.  These programs are the application, so they read the files.  A
+   file of more than 1 MiB is not a key or a list of CA certificates.
+   *BUF is malloc'd; the caller wipes it if it holds a key.  */
+static inline int
+integ_read_file (const char *path, char **buf, size_t *len)
+{
+  FILE *f;
+  char *b = NULL, *nb;
+  size_t cap = 0, n = 0, got;
+
+  if (path == NULL || (f = fopen (path, "rb")) == NULL)
+    return GQ_ERR_INVAL;
+  for (;;)
+    {
+      if (n == cap)
+        {
+          cap = cap ? cap * 2 : 4096;
+          if (cap > (1u << 20) || (nb = realloc (b, cap)) == NULL)
+            {
+              int r = cap > (1u << 20) ? GQ_ERR_RANGE : GQ_ERR_NOMEM;
+
+              free (b);
+              fclose (f);
+              return r;
+            }
+          b = nb;
+        }
+      got = fread (b + n, 1, cap - n, f);
+      if (got == 0)
+        break;
+      n += got;
+    }
+  fclose (f);
+  if (n == 0)
+    {
+      free (b);
+      return GQ_ERR_INVAL;
+    }
+  *buf = b;
+  *len = n;
+  return GQ_OK;
+}
+
+static inline int
+integ_privkey_from_pem_file (gq_privkey **out, const char *path)
+{
+  char *buf;
+  size_t len;
+  int r = integ_read_file (path, &buf, &len);
+
+  if (r != GQ_OK)
+    return r;
+  r = gq_privkey_from_pem (out, buf, len);
+  gq_wipe (buf, len);
+  free (buf);
+  return r;
+}
+
+static inline int
+integ_trust_add_pem_file (gq_trust *t, const char *path)
+{
+  char *buf;
+  size_t len;
+  int r = integ_read_file (path, &buf, &len);
+
+  if (r != GQ_OK)
+    return r;
+  r = gq_trust_add_pem (t, buf, len);
+  free (buf);
+  return r;
+}
+
 /* PEM certificate file to DER slices.  */
-static int
+static inline int
 load_chain (const char *path, gq_slice **out, size_t *n)
 {
   gnutls_datum_t pem;

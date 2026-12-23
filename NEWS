@@ -2,6 +2,12 @@ quickstep NEWS - history of user-visible changes.
 
 * Noteworthy changes in the next release
 
+** The library reads no files: gq_privkey_from_pem_file and gq_trust_add_pem_file
+are gone.  Read the file and call gq_privkey_from_pem or gq_trust_add_pem (the
+key wants wiping with gq_wipe afterwards), which were always there.  The
+interop programs have their own loaders.  gq_trust_add_system still asks the
+crypto library for the operating system's trust store.
+
 ** QUIC takes the time in the same nanoseconds as the TLS and DTLS engines.
 Every gq_conn_* and gq_endpoint_* call that took now_us takes now_ns, nanoseconds
 since the Unix epoch on a clock that does not go backwards, as does

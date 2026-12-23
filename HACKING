@@ -76,7 +76,8 @@ runs and make check never touches:
   interop-quic.sh     QUIC against quiche (QUICHE_DIR names its programs)
   quic-interop-runner/smoke.sh
                       the quic-interop-runner endpoint against itself
-  integ-files         key loading from a file, the system trust store
+  integ-files         the programs' own key loading from a file, the system
+                      trust store
   integ-stderr        nothing is written to stderr when memory cannot be
                       locked
 

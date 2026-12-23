@@ -81,7 +81,6 @@ int gq_pubkey_verify (const gq_pubkey *key, unsigned scheme,
 /* Load an unencrypted PEM private key (PKCS#8, or traditional RSA/EC
    format).  RSA keys under 2048 bits are rejected.  */
 int gq_privkey_from_pem (gq_privkey **out, const void *pem, size_t len);
-int gq_privkey_from_pem_file (gq_privkey **out, const char *path);
 void gq_privkey_free (gq_privkey *key);
 
 /* 1 if SCHEME is allowed by policy and fits this key.  */

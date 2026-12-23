@@ -21,7 +21,6 @@
 #endif
 
 #include <stdint.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -223,56 +222,6 @@ gq_privkey_from_pem (gq_privkey **out, const void *pem, size_t len)
   return GQ_OK;
 }
 
-int
-gq_privkey_from_pem_file (gq_privkey **out, const char *path)
-{
-  FILE *f;
-  char *buf = NULL;
-  size_t cap = 0, n = 0, got;
-  int r;
-
-  if (path == NULL)
-    return GQ_ERR_INVAL;
-  f = fopen (path, "rb");
-  if (f == NULL)
-    return GQ_ERR_INVAL;
-  for (;;)
-    {
-      char *nb;
-
-      if (n == cap)
-        {
-          cap = cap ? cap * 2 : 4096;
-          if (cap > (1u << 20))	/* A key file this large is not a key.  */
-            {
-              free (buf);
-              fclose (f);
-              return GQ_ERR_RANGE;
-            }
-          nb = realloc (buf, cap);
-          if (nb == NULL)
-            {
-              free (buf);
-              fclose (f);
-              return GQ_ERR_NOMEM;
-            }
-          buf = nb;
-        }
-      got = fread (buf + n, 1, cap - n, f);
-      if (got == 0)
-        break;
-      n += got;
-    }
-  fclose (f);
-  r = n ? gq_privkey_from_pem (out, buf, n) : GQ_ERR_INVAL;
-  if (buf)
-    {
-      gq_wipe (buf, cap);	/* Key material.  */
-      free (buf);
-    }
-  return r;
-}
-
 void
 gq_privkey_free (gq_privkey *k)
 {
@@ -333,8 +282,6 @@ int gq_pubkey_verify (const gq_pubkey *k, unsigned s, const void *d, size_t n,
   return GQ_ERR_UNAVAILABLE; }
 int gq_privkey_from_pem (gq_privkey **o, const void *p, size_t n)
 { (void) o; (void) p; (void) n; return GQ_ERR_UNAVAILABLE; }
-int gq_privkey_from_pem_file (gq_privkey **o, const char *p)
-{ (void) o; (void) p; return GQ_ERR_UNAVAILABLE; }
 void gq_privkey_free (gq_privkey *k) { (void) k; }
 int gq_privkey_supports (const gq_privkey *k, unsigned s)
 { (void) k; (void) s; return 0; }

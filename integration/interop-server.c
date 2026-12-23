@@ -189,7 +189,7 @@ load_creds (const char *cert, const char *key, gq_tls_credentials *out)
   size_t n;
 
   if (load_chain (cert, &chain, &n) != 0
-      || gq_privkey_from_pem_file (&k, key) != GQ_OK)
+      || integ_privkey_from_pem_file (&k, key) != GQ_OK)
     return -1;
   out->key = k;
   out->chain = chain;
@@ -314,7 +314,7 @@ main (int argc, char **argv)
     }
   if (ca)
     {
-      if (gq_trust_new (&trust) != GQ_OK || gq_trust_add_pem_file (trust, ca))
+      if (gq_trust_new (&trust) != GQ_OK || integ_trust_add_pem_file (trust, ca))
         {
           fprintf (stderr, "cannot load CA %s\n", ca);
           return 1;
