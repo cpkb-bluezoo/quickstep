@@ -531,6 +531,7 @@ that everything excluded here is rejected.
 * TLS 1.2 hardening::
 * Record size limit::
 * Certificate compression::
+* DANE::
 * Encrypted Client Hello::
 * DTLS 1.3::
 * DTLS 1.2::
@@ -776,6 +777,70 @@ are not limited.
 The wire format has been checked only by the library's own tests
 and by reading RFC 8449 and Hopf's implementation of it; it has not been run
 against another stack.
+
+@node DANE
+@section DANE: authenticating a server by TLSA records
+@cindex DANE
+@cindex TLSA
+
+A client can authenticate a server by the TLSA records published for it
+(RFC 6698, with the operational rules of RFC 7671) in place of, or as well
+as, a trust store.  The library does no DNS.  The application looks up the
+records of the service (@code{_443._tcp.example.net}), makes sure the
+answer is DNSSEC-secure, which is the whole of the security of the scheme and
+is its job and not the library's, and sets @code{tlsa} and @code{n_tlsa} of
+@code{gq_tls_config}.  The same two fields serve a @code{gq_tlsconn}, a
+@code{gq_dtls} and a @code{gq_conn} client, since all of them hand the
+configuration to the TLS 1.3 engine.  @file{dane.h} also has the check itself,
+@code{gq_dane_verify}, for an application that decides in its own
+@code{verify_peer} callback, and @code{gq_tlsa_match} for one record.
+
+If there are records, they authenticate the chain, and a chain that none of
+them matches fails the handshake with @code{bad_certificate} whatever a trust
+store would have said: with usable records, RFC 7671 section 4.1 allows no
+fallback.  Whether to use the records at all when the RRset is empty, or
+insecure, or has no usable record (@code{gq_tlsa_usable}), is the
+application's policy, and it makes it by giving none.  A configuration whose
+records are all unusable is refused with @code{GQ_ERR_INVAL}, so that it
+cannot become a handshake with nothing to check.  The @code{server_name} is
+still required: it is sent as SNI, and it is the name that the usages which
+validate a chain are checked against.
+
+@table @asis
+@item DANE-EE(3)
+The leaf matches a record.  Nothing else is checked, neither the host name nor
+the validity dates nor any trust anchor (RFC 7671 section 5.1), so a trust
+store is not needed.  This is the usual record for a service of one's own.
+@item DANE-TA(2)
+A certificate of the chain, or one given whole in a record of the form
+@samp{2 0 0}, is the trust anchor of the certificates below it, which must
+validate to it for the name, dates included.  The trust store is not used.  A
+record with only a digest or a bare key needs the anchor in the chain, as RFC 7671
+section 5.2.2 says its publisher must arrange; only a record of the whole
+certificate may name an anchor the server did not send.
+@item PKIX-EE(1)
+The leaf matches, and the chain is good as it would be without DANE: for the
+name and for the trust store, which is needed.
+@item PKIX-TA(0)
+A certificate above the leaf matches, and the chain is good as without DANE.
+Only a certificate the server sent can match, so a record for a root it left
+out never does.
+@end table
+
+Selector 0 (the whole certificate) and selector 1 (its
+SubjectPublicKeyInfo) and the matching types full, SHA-256 and SHA-512 are
+understood; the key is found by a strict reading of the certificate's DER
+and not by the TLS library, so that every backend agrees.  The record that
+authenticated the server is reported in @code{gq_tls_info.dane}, which is its
+usage plus one, or 0 when no records took part.
+
+What is not done: the TLS 1.2 engines (a configuration with @code{also_tls12}
+and records is refused); a server that asks for records for its clients'
+certificates; and an Encrypted Client Hello rejection, whose outer handshake is
+with the public name and is verified as without DANE, the records being those of
+the name that was meant.  RFC 7672's rule that usages 0 and 1 are not for SMTP
+is a policy for the application, which can drop those records before it calls.
+Tested against the library's own client and server only.
 
 @node Certificate compression
 @section Certificate compression
@@ -2598,8 +2663,7 @@ the final FIPS forms must be checked first, and so must its licence.
 Asynchronous crypto offload, below, would sit behind the same header.
 
 @item
-Gaps found by comparing with Gumdrop and Hopf: asynchronous crypto offload;
-and a DANE/TLSA verifier.
+Gaps found by comparing with Gumdrop and Hopf: asynchronous crypto offload.
 Whether to send Retry by default is also open.  Done since: STREAMS_BLOCKED (a
 connection that cannot open a stream for the peer's limit says so, once for
 each refusal and again if the packet is lost), the QUIC keep-alive PING

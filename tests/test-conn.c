@@ -30,6 +30,7 @@
 #endif
 
 #include <quickstep/status.h>
+#include <quickstep/crypto.h>
 #include <quickstep/conn.h>
 #include <quickstep/tlsmsg.h>
 #include <quickstep/listen.h>
@@ -1051,6 +1052,7 @@ struct pair
    callback (0 none, 1 accepts, 2 refuses), for pair_new.  */
 static gq_trust *g_ctrust;
 static int g_cverify;
+static const gq_tlsa *g_ctlsa;	/* DANE records, and no trust store.  */
 
 static int
 ev_verify (void *u, const gq_slice *chain, size_t n, const char *name)
@@ -1186,6 +1188,12 @@ pair_new (const gq_conn_config *ccfg, const gq_conn_config *scfg,
     }
   else if (g_ctrust)
     p->ccfg.trust = g_ctrust;
+  if (g_ctlsa)
+    {
+      p->ccfg.trust = NULL;
+      p->ccfg.tlsa = g_ctlsa;
+      p->ccfg.n_tlsa = 1;
+    }
   {
     gq_conn_config cc = ccfg ? *ccfg : (gq_conn_config) { 0 };
 
@@ -1406,6 +1414,44 @@ test_verify_peer (void)
   g_cverify = 0;
   g_ctrust = NULL;
   gq_trust_free (empty);
+}
+
+/* DANE (dane.h) reaches a QUIC client through its TLS configuration: with a
+   TLSA record of the server's certificate and no trust store the handshake
+   completes, and the connection is told which usage did it; with a record of
+   another one it ends with bad_certificate, as a bad chain would.  */
+static void
+test_dane (void)
+{
+  uint8_t d[32];
+  gq_tlsa good, bad;
+  int mode;
+
+  CHECK_EQ (gq_hash_compute (GQ_HASH_SHA256, fx_ec.der, fx_ec.der_len, d, 32),
+            GQ_OK);
+  good = (gq_tlsa) { 3, 0, 1, { d, 32 } };
+  for (mode = 0; mode <= 1; mode++)
+    {
+      struct pair *p;
+      uint8_t e[32];
+
+      memcpy (e, d, 32);
+      e[5] ^= 1;
+      bad = good;
+      bad.data.data = e;
+      g_ctlsa = mode ? &bad : &good;
+      p = pair_new (NULL, NULL, 0, 7);
+      run (&p->net, both_connected, 30000000);
+      if (mode == 0)
+        CHECK (p->cli.connected && p->srv.connected);
+      else
+        {
+          CHECK (!p->cli.connected && p->cli.closed);
+          CHECK_EQ (p->cli.ci.error, 0x100 + 42);
+        }
+      pair_free (p);
+    }
+  g_ctlsa = NULL;
 }
 
 /* max_udp_payload_size (RFC 9000 section 18.2) is sent: a peer must not
@@ -4641,6 +4687,7 @@ main (void)
   test_handshake (0, 20, 3);
   test_max_udp_payload_advertised ();
   test_verify_peer ();
+  test_dane ();
   test_flights ();
   test_lost_handshake_datagram ();
   test_mldsa_handshake ();

@@ -333,6 +333,10 @@ int gqb_trust_add_system (gqb_trust *t, size_t *count);
 int gqb_trust_add_pem_file (gqb_trust *t, const char *path);
 int gqb_trust_add_pem (gqb_trust *t, const void *pem, size_t len);
 
+/* Add one DER certificate as a trust anchor, which need not be self-signed.
+   GQ_ERR_CERT if it cannot be read.  */
+int gqb_trust_add_der (gqb_trust *t, const void *der, size_t len);
+
 /* Validate the N DER certificates of CHAIN (1 to 32, the leaf first).  GQ_OK
    if the chain is valid, GQ_ERR_CERT otherwise, or GQ_ERR_NOMEM; *WHY says
    which, as trust.h defines the reasons.  */

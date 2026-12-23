@@ -472,6 +472,60 @@ test_names_and_paths (void)
   tst_free_cert (&ca);
 }
 
+/* A DER certificate is a trust anchor like a PEM one: a chain ending at it
+   is good, and not before it was added.  An intermediate that is not
+   self-signed is an anchor too, which a DANE-TA(2) record needs.  */
+static void
+test_add_der (const struct tst_cert *ca, const struct tst_cert *leaf)
+{
+  gq_trust *t;
+  gq_slice chain[2];
+  gnutls_datum_t d, l;
+  enum gq_cert_error why;
+  struct tst_cert mid, tip;
+
+  CHECK_EQ (gnutls_x509_crt_export2 (ca->crt, GNUTLS_X509_FMT_DER, &d), 0);
+  CHECK_EQ (gnutls_x509_crt_export2 (leaf->crt, GNUTLS_X509_FMT_DER, &l), 0);
+  chain[0] = (gq_slice) { l.data, l.size };
+  CHECK_EQ (gq_trust_new (&t), GQ_OK);
+  CHECK_EQ (gq_trust_verify_chain (t, chain, 1, "example.test", &why),
+            GQ_ERR_CERT);
+  CHECK_EQ (why, GQ_CERT_UNTRUSTED);
+  CHECK_EQ (gq_trust_add_der (t, "junk", 4), GQ_ERR_CERT);
+  CHECK_EQ (gq_trust_add_der (t, NULL, 4), GQ_ERR_INVAL);
+  CHECK_EQ (gq_trust_add_der (NULL, d.data, d.size), GQ_ERR_INVAL);
+  CHECK_EQ (gq_trust_add_der (t, d.data, d.size), GQ_OK);
+  CHECK_EQ (gq_trust_verify_chain (t, chain, 1, "example.test", &why), GQ_OK);
+  gq_trust_free (t);
+  gnutls_free (l.data);
+
+  /* An intermediate, not self-signed, as the only anchor.  */
+  CHECK_EQ (make_cert (&mid, "Mid CA", NULL, ca, -3600, 86400,
+                       GNUTLS_DIG_SHA256), 0);
+  CHECK_EQ (make_cert (&tip, "example.test", "example.test", &mid, -3600,
+                       86400, GNUTLS_DIG_SHA256), 0);
+  {
+    gnutls_datum_t m, e;
+
+    CHECK_EQ (gnutls_x509_crt_export2 (mid.crt, GNUTLS_X509_FMT_DER, &m), 0);
+    CHECK_EQ (gnutls_x509_crt_export2 (tip.crt, GNUTLS_X509_FMT_DER, &e), 0);
+    chain[0] = (gq_slice) { e.data, e.size };
+    chain[1] = (gq_slice) { m.data, m.size };
+    CHECK_EQ (gq_trust_new (&t), GQ_OK);
+    CHECK_EQ (gq_trust_add_der (t, m.data, m.size), GQ_OK);
+    CHECK_EQ (gq_trust_verify_chain (t, chain, 2, "example.test", &why),
+              GQ_OK);
+    CHECK_EQ (gq_trust_verify_chain (t, chain, 1, "example.test", &why),
+              GQ_OK);
+    gq_trust_free (t);
+    gnutls_free (m.data);
+    gnutls_free (e.data);
+  }
+  tst_free_cert (&mid);
+  tst_free_cert (&tip);
+  gnutls_free (d.data);
+}
+
 int
 main (void)
 {
@@ -485,6 +539,7 @@ main (void)
                        GNUTLS_DIG_SHA256), 0);
   CHECK_EQ (make_cert (&leaf, "example.test", "example.test", &ca, -3600,
                        86400, GNUTLS_DIG_SHA256), 0);
+  test_add_der (&ca, &leaf);
   CHECK_EQ (make_cert (&expired, "example.test", "example.test", &ca, -7200,
                        -3600, GNUTLS_DIG_SHA256), 0);
 

@@ -336,8 +336,26 @@ gq_tls_client_new (gq_tls **out, const gq_tls_config *cfg,
   if (out == NULL || cfg == NULL || sink == NULL || sink->send == NULL
       || sink->secret == NULL)
     return GQ_ERR_INVAL;
+  /* DANE: records of the server's, which take the place of the trust store,
+     and are not to be silently set aside: not for a callback of the
+     application's, which decides on its own, nor for the TLS 1.2 engine,
+     which does not do them.  Records none of which can be used are the
+     application's to turn into a decision, so they are refused, and so is
+     a count without an array.  */
+  if (cfg->n_tlsa != 0)
+    {
+      size_t k;
+      int usable = 0;
+
+      if (cfg->tlsa == NULL || sink->verify_peer != NULL || cfg->also_tls12)
+        return GQ_ERR_INVAL;
+      for (k = 0; k < cfg->n_tlsa; k++)
+        usable |= gq_tlsa_usable (&cfg->tlsa[k]);
+      if (!usable)
+        return GQ_ERR_INVAL;
+    }
   /* Refuse to run unauthenticated by accident.  */
-  if (cfg->trust == NULL && sink->verify_peer == NULL)
+  if (cfg->trust == NULL && sink->verify_peer == NULL && cfg->n_tlsa == 0)
     return GQ_ERR_INVAL;
   /* The built-in check validates the chain for the name given and for no
      name at all if there is none, which any certificate of any trusted CA
@@ -1692,6 +1710,19 @@ on_certificate (gq_tls *t, gq_slice msg, gq_slice body)
     {
       if (t->sink.verify_peer (t->sink.user, chain, n, name))
         return gqi_fail (t, GQ_ALERT_BAD_CERTIFICATE, GQ_ERR_CERT);
+    }
+  else if (t->cfg.n_tlsa != 0 && t->ech != GQ_ECH_REJECTED)
+    {
+      /* The records are for the server we meant to reach.  After Encrypted
+         Client Hello was rejected the outer handshake is with the public
+         name, which they say nothing of.  */
+      enum gq_cert_error why;
+      size_t matched = 0;
+
+      if (gq_dane_verify (t->cfg.tlsa, t->cfg.n_tlsa, chain, n, t->cfg.trust,
+                          name, &matched, &why) != GQ_OK)
+        return gqi_fail (t, gqi_cert_error_alert (why), GQ_ERR_CERT);
+      t->info.dane = t->cfg.tlsa[matched].usage + 1;
     }
   else
     {

@@ -97,6 +97,14 @@ gq_trust_add_pem (gq_trust *t, const void *pem, size_t len)
 }
 
 int
+gq_trust_add_der (gq_trust *t, const void *der, size_t len)
+{
+  if (t == NULL || der == NULL || len == 0 || len > (unsigned) -1)
+    return GQ_ERR_INVAL;
+  return gqb_trust_add_der (t->b, der, len);
+}
+
+int
 gq_trust_verify_chain_for (const gq_trust *t, const gq_slice *chain, size_t n,
                            const char *hostname, enum gq_cert_purpose purpose,
                            enum gq_cert_error *why)
@@ -156,6 +164,13 @@ int
 gq_trust_add_pem (gq_trust *t, const void *pem, size_t len)
 {
   (void) t; (void) pem; (void) len;
+  return GQ_ERR_UNAVAILABLE;
+}
+
+int
+gq_trust_add_der (gq_trust *t, const void *der, size_t len)
+{
+  (void) t; (void) der; (void) len;
   return GQ_ERR_UNAVAILABLE;
 }
 

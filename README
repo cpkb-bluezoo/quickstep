@@ -41,6 +41,8 @@ Pre-alpha.  What exists today:
            (GnuTLS backend for the classical keys; ML-DSA is libgcrypt's)
   trust    trust anchors and certificate chain validation (GnuTLS
            backend behind a replaceable interface)
+  dane     authenticating a server by TLSA records (RFC 6698, RFC 7671);
+           the application supplies the DNSSEC-secure records
   policy   the closed set of versions, suites, groups and signature
            schemes the library will ever negotiate
   tls12ks  TLS 1.2 PRF, extended master secret, key block, Finished

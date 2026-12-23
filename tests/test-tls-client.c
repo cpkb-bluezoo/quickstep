@@ -1940,6 +1940,22 @@ test_ech_rejected (void)
       env_free (e);
     }
 
+  /* TLSA records are for the server we meant to reach.  The outer handshake
+     is with the public name, which they say nothing of: its certificate is
+     checked as without DANE, and the records that would fail it do not.  */
+  {
+    static uint8_t digest[32];
+    static const gq_tlsa nothing = { 3, 1, 1, { digest, 32 } };
+
+    e = ech_env ("secret.test", "example.test", 0, NULL, 0, 0);
+    e->cfg.tlsa = &nothing;
+    e->cfg.n_tlsa = 1;
+    ech_reject_run (e, &r);
+    expect_fail (e, GQ_ERR_ECH_REJECTED, r, GQ_ALERT_ECH_REQUIRED);
+    CHECK_EQ (e->lg.info.dane, 0);
+    env_free (e);
+  }
+
   /* With the configurations to retry with.  */
   for (serve = 0; serve <= 2; serve += 2)
     {

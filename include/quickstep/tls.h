@@ -65,6 +65,7 @@
 #include <quickstep/sign.h>
 #include <quickstep/tickets.h>
 #include <quickstep/trust.h>
+#include <quickstep/dane.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -182,6 +183,9 @@ typedef struct gq_tls_info
      server took no notice) or GQ_ECH_ACCEPTED; a rejected one does not
      complete.  */
   int ech;
+  /* DANE: 0 if no TLSA records took part, else the usage (enum
+     gq_tlsa_usage) of the record that authenticated the server, plus one.  */
+  int dane;
 } gq_tls_info;
 
 /* What came of Encrypted Client Hello, as gq_tls_ech_status says.  */
@@ -307,6 +311,22 @@ typedef struct gq_tls_config
      server_name (for example connecting to an IP literal, which is no SNI),
      unless the application authenticates the peer in verify_peer.  */
   int no_name_check;
+  /* DANE (dane.h): the server's TLSA records, N_TLSA of them, which the
+     application got from a DNSSEC-secure answer for the service (the
+     library does no DNS).  If there are any, they authenticate the server's
+     chain in place of the trust store, which a client of them does not need
+     (unless a record asks for PKIX validation, or Encrypted Client Hello is
+     offered, whose public name is checked against it): a chain that none
+     matches is bad_certificate, whatever a trust store would say (RFC 7671
+     section 4.1).  The server_name is still required, as SNI, and the name
+     DANE-TA, PKIX-EE and PKIX-TA records are checked against.  Not with
+     also_tls12 (the TLS 1.2 engine does not do DANE) or a verify_peer
+     callback, and at least one record has to be usable (gq_tlsa_usable),
+     all of which gq_tls_client_new refuses with GQ_ERR_INVAL: whether
+     records that are not usable mean no DANE is the application's call.
+     The array and its data have to stay valid for the life of the engine.  */
+  const gq_tlsa *tlsa;
+  size_t n_tlsa;
   /* ALPN protocols in preference order.  Required for QUIC.  */
   const gq_slice *alpn;
   size_t n_alpn;

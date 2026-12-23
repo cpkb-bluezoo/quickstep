@@ -60,7 +60,8 @@ enum gq_cert_error
   GQ_CERT_WEAK_ALGORITHM,	/* MD5/SHA-1/short key.  */
   GQ_CERT_REVOKED,
   GQ_CERT_MALFORMED,		/* Could not parse a certificate.  */
-  GQ_CERT_OTHER
+  GQ_CERT_OTHER,
+  GQ_CERT_DANE			/* No TLSA record matched (dane.h).  */
 };
 
 /* Create an empty trust store (no anchors: everything is untrusted).
@@ -76,6 +77,12 @@ int gq_trust_add_system (gq_trust *trust, size_t *count);
 /* Add PEM-encoded CA certificates from a file or memory.  */
 int gq_trust_add_pem_file (gq_trust *trust, const char *path);
 int gq_trust_add_pem (gq_trust *trust, const void *pem, size_t len);
+
+/* Add one DER-encoded certificate as a trust anchor.  It need not be self-
+   signed: a chain that ends at it is accepted, as one ending at a root is
+   (a DANE-TA(2) record names such an anchor, dane.h).  GQ_ERR_CERT if it
+   cannot be read.  */
+int gq_trust_add_der (gq_trust *trust, const void *der, size_t len);
 
 /* What a certificate is being used to prove.  */
 enum gq_cert_purpose

@@ -381,6 +381,18 @@ gqb_trust_add_pem (gqb_trust *t, const void *pem, size_t len)
     < 0 ? GQ_ERR_CERT : GQ_OK;
 }
 
+int
+gqb_trust_add_der (gqb_trust *t, const void *der, size_t len)
+{
+  gnutls_datum_t d;
+
+  d.data = unconst (der);
+  d.size = (unsigned) len;
+  return gnutls_x509_trust_list_add_trust_mem (t->list, &d, NULL,
+                                               GNUTLS_X509_FMT_DER, 0, 0)
+    < 1 ? GQ_ERR_CERT : GQ_OK;
+}
+
 /* Map GnuTLS verification status bits to our reasons, most specific
    first.  */
 static enum gq_cert_error

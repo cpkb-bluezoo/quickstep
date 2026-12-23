@@ -2,6 +2,18 @@ quickstep NEWS - history of user-visible changes.
 
 * Noteworthy changes in the next release
 
+** TLS 1.3 (also over DTLS 1.3 and QUIC): DANE (RFC 6698, RFC 7671), a
+client that authenticates the server by TLSA records the application got from
+a DNSSEC-secure lookup.  gq_tls_config gains tlsa and n_tlsa; with records no
+trust store is needed (DANE-EE, DANE-TA) or it is used as without DANE (PKIX-EE,
+PKIX-TA), and a chain that none of them matches fails with bad_certificate.
+dane.h has the check as gq_dane_verify, with gq_tlsa_usable and gq_tlsa_match,
+GQ_CERT_DANE is a new reason, gq_tls_info gains dane (the usage that
+authenticated the server, plus one), and gq_trust_add_der adds one DER
+certificate as a trust anchor.  The TLS 1.2 engines do not do it, and a
+configuration that asks for both is refused.  gq_tls_config and gq_tls_info
+gain fields, so code compiled against the old headers must be rebuilt.
+
 ** QUIC: gq_conn_set_cid_gen changes the connection ID generator of a
 connection, which is how a server follows a change of QUIC-LB configuration:
 with GQ_CID_REPLACE_ALL (or a count) it issues replacement IDs under the new

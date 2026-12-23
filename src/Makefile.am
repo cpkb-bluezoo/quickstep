@@ -92,6 +92,7 @@ libquickstep_la_SOURCES = \
   tparams.c \
   transcript.c \
   trust.c \
+  dane.c \
   varint.c \
   version.h
 
@@ -151,4 +152,5 @@ quickstepinclude_HEADERS = \
   $(top_srcdir)/include/quickstep/tparams.h \
   $(top_srcdir)/include/quickstep/transcript.h \
   $(top_srcdir)/include/quickstep/trust.h \
+  $(top_srcdir)/include/quickstep/dane.h \
   $(top_srcdir)/include/quickstep/varint.h

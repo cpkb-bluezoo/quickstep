@@ -21,6 +21,7 @@
 #endif
 
 #include <quickstep/status.h>
+#include <quickstep/crypto.h>
 #include <quickstep/record.h>
 #include <quickstep/tlsconn.h>
 
@@ -36,6 +37,7 @@ main (void)
 
 #else
 
+#include <gnutls/abstract.h>
 #include "tst-x509.h"
 #include "tst-mldsa-cert.h"
 #include "tst-tlspeer.h"
@@ -842,6 +844,217 @@ cc_connect (int client_off, int server_off, struct tc_end *cl,
   return r;
 }
 
+/* A handshake with the client authenticating the server by RECS and not
+   by a trust store, unless USE_TRUST says it has one as well.  */
+static int
+dane_connect (const gq_tlsa *recs, size_t n_recs, int use_trust,
+              const gq_slice *chain, size_t n_chain, struct tc_end *cl,
+              struct tc_end *sv)
+{
+  gq_tls_config cc;
+  gq_tls_server_config sc;
+  gq_tlsconn_events ce, se;
+  int r;
+
+  memset (&cc, 0, sizeof cc);
+  memset (&sc, 0, sizeof sc);
+  memset (&ce, 0, sizeof ce);
+  memset (&se, 0, sizeof se);
+  memset (cl, 0, sizeof *cl);
+  memset (sv, 0, sizeof *sv);
+  cc.server_name = "example.test";
+  cc.trust = use_trust ? trust : NULL;
+  cc.tlsa = recs;
+  cc.n_tlsa = n_recs;
+  sc.credentials.chain = chain;
+  sc.credentials.n_chain = n_chain;
+  sc.credentials.key = server_key;
+  ce.user = cl;
+  se.user = sv;
+  ce.write = se.write = tc_write;
+  ce.data = se.data = tc_data;
+  ce.connected = se.connected = tc_connected;
+  ce.closed = se.closed = tc_closed;
+  CHECK_EQ (gq_tlsconn_client_new (&cl->c, &cc, &ce), GQ_OK);
+  CHECK_EQ (gq_tlsconn_server_new (&sv->c, &sc, &se), GQ_OK);
+  CHECK_EQ (gq_tlsconn_start (cl->c), GQ_OK);
+  r = tc_run (cl, sv, 0);
+  return r;
+}
+
+/* The DER of a certificate, and a record of it with the given fields.  */
+static gq_tlsa
+dane_rec (unsigned usage, unsigned selector, unsigned matching,
+          const uint8_t *der, size_t len, uint8_t buf[64])
+{
+  gq_tlsa r;
+
+  r.usage = (uint8_t) usage;
+  r.selector = (uint8_t) selector;
+  r.matching = (uint8_t) matching;
+  if (selector == GQ_TLSA_SPKI)
+    {
+      /* The key: the certificate's own, which GnuTLS gives.  */
+      static uint8_t spki[512];
+      gnutls_pubkey_t pk;
+      gnutls_datum_t d;
+      gnutls_x509_crt_t crt;
+      gnutls_datum_t in;
+      static unsigned char copy[2048];
+
+      CHECK (len <= sizeof copy);
+      memcpy (copy, der, len);
+      in.data = copy;
+      in.size = (unsigned) len;
+      CHECK_EQ (gnutls_x509_crt_init (&crt), 0);
+      CHECK_EQ (gnutls_x509_crt_import (crt, &in, GNUTLS_X509_FMT_DER), 0);
+      CHECK_EQ (gnutls_pubkey_init (&pk), 0);
+      CHECK_EQ (gnutls_pubkey_import_x509 (pk, crt, 0), 0);
+      CHECK_EQ (gnutls_pubkey_export2 (pk, GNUTLS_X509_FMT_DER, &d), 0);
+      CHECK (d.size <= sizeof spki);
+      memcpy (spki, d.data, d.size);
+      gnutls_free (d.data);
+      gnutls_pubkey_deinit (pk);
+      gnutls_x509_crt_deinit (crt);
+      der = spki;
+      len = d.size;
+    }
+  if (matching == GQ_TLSA_SHA256)
+    {
+      CHECK_EQ (gq_hash_compute (GQ_HASH_SHA256, der, len, buf, 32), GQ_OK);
+      r.data = (gq_slice) { buf, 32 };
+    }
+  else if (matching == GQ_TLSA_SHA512)
+    {
+      CHECK_EQ (gq_sha512 (der, len, buf), GQ_OK);
+      r.data = (gq_slice) { buf, 64 };
+    }
+  else
+    r.data = (gq_slice) { der, len };
+  return r;
+}
+
+/* The server is authenticated by TLSA records.  A record of its key is
+   enough with no trust store at all; a record that does not match fails the
+   handshake even where the trust store would have passed the chain
+   (RFC 7671 section 4.1); and the usages that validate a chain do.  */
+static void
+test_dane (void)
+{
+  struct tc_end cl, sv;
+  gq_slice one[1], two[2];
+  uint8_t b1[64], b2[64];
+  gq_tlsa r[2];
+
+  one[0] = (gq_slice) { leaf_der, leaf_len };
+  two[0] = one[0];
+  two[1] = (gq_slice) { ca_der, ca_len };
+
+  /* DANE-EE(3) 1 1, the usual: no trust store, and the name is not looked at.  */
+  r[0] = dane_rec (3, GQ_TLSA_SPKI, GQ_TLSA_SHA256, leaf_der, leaf_len, b1);
+  CHECK_EQ (dane_connect (r, 1, 0, one, 1, &cl, &sv), GQ_OK);
+  CHECK (cl.connected && sv.connected);
+  CHECK_EQ (cl.info.dane, 4);
+  CHECK_EQ (sv.info.dane, 0);
+  rs_free (&cl, &sv);
+
+  /* The same with the other forms of the record.  */
+  r[0] = dane_rec (3, GQ_TLSA_CERT, GQ_TLSA_SHA512, leaf_der, leaf_len, b1);
+  CHECK_EQ (dane_connect (r, 1, 0, one, 1, &cl, &sv), GQ_OK);
+  CHECK_EQ (cl.info.dane, 4);
+  rs_free (&cl, &sv);
+  r[0] = dane_rec (3, GQ_TLSA_CERT, GQ_TLSA_FULL, leaf_der, leaf_len, b1);
+  CHECK_EQ (dane_connect (r, 1, 0, one, 1, &cl, &sv), GQ_OK);
+  rs_free (&cl, &sv);
+
+  /* The second record is the one that matches.  */
+  r[0] = dane_rec (3, GQ_TLSA_SPKI, GQ_TLSA_SHA256, ca_der, ca_len, b1);
+  r[1] = dane_rec (3, GQ_TLSA_SPKI, GQ_TLSA_SHA256, leaf_der, leaf_len, b2);
+  CHECK_EQ (dane_connect (r, 2, 0, one, 1, &cl, &sv), GQ_OK);
+  rs_free (&cl, &sv);
+
+  /* No record matches: the handshake fails, with the trust store there to
+     say the chain is fine, and the client ends it with bad_certificate.  */
+  r[0] = dane_rec (3, GQ_TLSA_SPKI, GQ_TLSA_SHA256, ca_der, ca_len, b1);
+  CHECK_EQ (dane_connect (r, 1, 1, two, 2, &cl, &sv), GQ_ERR_CERT);
+  CHECK (!cl.connected && !sv.connected);
+  rs_free (&cl, &sv);
+
+  /* DANE-TA(2): the CA of the chain, which the server sent, with no store.  */
+  r[0] = dane_rec (2, GQ_TLSA_CERT, GQ_TLSA_SHA256, ca_der, ca_len, b1);
+  CHECK_EQ (dane_connect (r, 1, 0, two, 2, &cl, &sv), GQ_OK);
+  CHECK_EQ (cl.info.dane, 3);
+  rs_free (&cl, &sv);
+  /* ... which it has to have sent, for a digest.  */
+  CHECK_EQ (dane_connect (r, 1, 0, one, 1, &cl, &sv), GQ_ERR_CERT);
+  rs_free (&cl, &sv);
+
+  /* PKIX-EE(1) needs the store, and has it.  */
+  r[0] = dane_rec (1, GQ_TLSA_SPKI, GQ_TLSA_SHA256, leaf_der, leaf_len, b1);
+  CHECK_EQ (dane_connect (r, 1, 1, two, 2, &cl, &sv), GQ_OK);
+  CHECK_EQ (cl.info.dane, 2);
+  rs_free (&cl, &sv);
+  CHECK_EQ (dane_connect (r, 1, 0, two, 2, &cl, &sv), GQ_ERR_CERT);
+  rs_free (&cl, &sv);
+
+  /* Without records nothing is different.  */
+  CHECK_EQ (dane_connect (NULL, 0, 1, two, 2, &cl, &sv), GQ_OK);
+  CHECK_EQ (cl.info.dane, 0);
+  rs_free (&cl, &sv);
+}
+
+static int
+tc_verify_all (void *user, const gq_slice *chain, size_t n, const char *name)
+{
+  (void) user;
+  (void) chain;
+  (void) n;
+  (void) name;
+  return 0;
+}
+
+/* What a configuration may not say.  */
+static void
+test_dane_config (void)
+{
+  gq_tls_config cc;
+  gq_tlsconn_events ce;
+  gq_tlsconn *c;
+  uint8_t b[64] = { 0 };
+  gq_tlsa good = { 3, 1, 1, { b, 32 } }, bad = { 3, 1, 1, { b, 5 } };
+
+  memset (&cc, 0, sizeof cc);
+  memset (&ce, 0, sizeof ce);
+  ce.write = tc_write;
+  ce.data = tc_data;
+  ce.connected = tc_connected;
+  ce.closed = tc_closed;
+  cc.server_name = "example.test";
+  /* Records and no trust store is the usual; with none usable, or none
+     there but a count, it is not.  */
+  cc.tlsa = &good;
+  cc.n_tlsa = 1;
+  CHECK_EQ (gq_tlsconn_client_new (&c, &cc, &ce), GQ_OK);
+  gq_tlsconn_free (c);
+  cc.tlsa = &bad;
+  CHECK_EQ (gq_tlsconn_client_new (&c, &cc, &ce), GQ_ERR_INVAL);
+  cc.tlsa = NULL;
+  CHECK_EQ (gq_tlsconn_client_new (&c, &cc, &ce), GQ_ERR_INVAL);
+  /* Not along with a TLS 1.2 fallback, which would skip them.  */
+  cc.tlsa = &good;
+  cc.also_tls12 = 1;
+  CHECK_EQ (gq_tlsconn_client_new (&c, &cc, &ce), GQ_ERR_INVAL);
+  cc.also_tls12 = 0;
+  /* ... or a callback that is to decide on its own.  */
+  ce.verify_peer = tc_verify_all;
+  CHECK_EQ (gq_tlsconn_client_new (&c, &cc, &ce), GQ_ERR_INVAL);
+  ce.verify_peer = NULL;
+  /* No records is as before: a trust store is needed.  */
+  cc.tlsa = NULL;
+  cc.n_tlsa = 0;
+  CHECK_EQ (gq_tlsconn_client_new (&c, &cc, &ce), GQ_ERR_INVAL);
+}
+
 static void
 test_certificate_compression (void)
 {
@@ -1275,6 +1488,8 @@ main (void)
   test_flights_over_tcp ();
   test_record_size_limit ();
   test_certificate_compression ();
+  test_dane ();
+  test_dane_config ();
   test_coalesced_key_updates ();
   test_many_key_updates ();
   test_ccs_before_the_hello ();
