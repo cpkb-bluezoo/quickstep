@@ -34,8 +34,8 @@
 /* Mark a string for extraction without translating it here.  */
 #define N_(msgid) (msgid)
 
-/* Bind the message domain to the installed catalogues.  Idempotent; called
-   from gq_crypto_init.  */
+/* Bind the message domain to the installed catalogues.  Idempotent and
+   keeps no state of its own; gq_strerror calls it before it translates.  */
 void gqi_i18n_init (void);
 
 #endif /* GQ_GETTEXT_H */

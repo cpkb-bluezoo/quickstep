@@ -86,18 +86,32 @@ is_mldsa (unsigned scheme)
 }
 
 int
-gq_sigscheme_available (unsigned scheme)
+gqi_sigscheme_available (unsigned scheme, int native)
 {
   if (!allowed_any (scheme))
     return 0;
-  return is_mldsa (scheme) ? gqi_mldsa_usable () || gqb_x509_mldsa_usable ()
-                           : 1;
+  return is_mldsa (scheme)
+    ? (native && gqi_mldsa_usable ()) || gqb_x509_mldsa_usable () : 1;
+}
+
+int
+gq_sigscheme_available (unsigned scheme)
+{
+  return gqi_sigscheme_available (scheme, 1);
 }
 
 int
 gq_pubkey_from_cert (gq_pubkey **out, const uint8_t *der, size_t len)
 {
+  return gqi_pubkey_from_cert (out, der, len, 1);
+}
+
+int
+gqi_pubkey_from_cert (gq_pubkey **out, const uint8_t *der, size_t len,
+                      int native)
+{
   gq_pubkey *k;
+  int use = native && gqi_mldsa_usable ();
   int r = GQ_ERR_CERT;
   unsigned ml_scheme;
   uint8_t ml_pk[GQI_MLDSA_PK_MAX];
@@ -110,9 +124,9 @@ gq_pubkey_from_cert (gq_pubkey **out, const uint8_t *der, size_t len)
      SubjectPublicKeyInfo.  Anything else (including a certificate that cannot
      be walked) is for the X.509 library.  */
   r = gqi_mldsa_pk_from_cert (der, len, &ml_scheme, ml_pk, &ml_len);
-  if (r == GQ_ERR_CERT && gqi_mldsa_usable ())
+  if (r == GQ_ERR_CERT && use)
     return GQ_ERR_CERT;
-  if (r == GQ_OK && gqi_mldsa_usable ())
+  if (r == GQ_OK && use)
     {
       k = calloc (1, sizeof *k);
       if (k == NULL)
@@ -180,6 +194,13 @@ gq_pubkey_verify (const gq_pubkey *k, unsigned scheme, const void *data,
 int
 gq_privkey_from_pem (gq_privkey **out, const void *pem, size_t len)
 {
+  return gqi_privkey_from_pem (out, pem, len, 1);
+}
+
+int
+gqi_privkey_from_pem (gq_privkey **out, const void *pem, size_t len,
+                      int native)
+{
   gq_privkey *k;
   struct gqi_mldsa_key *ml;
   int r;
@@ -199,7 +220,7 @@ gq_privkey_from_pem (gq_privkey **out, const void *pem, size_t len)
       free (k);
       return GQ_ERR_NOMEM;
     }
-  r = gqi_mldsa_key_from_pem (pem, len, ml);
+  r = native ? gqi_mldsa_key_from_pem (pem, len, ml) : GQ_ERR_UNSUPPORTED;
   if (r == GQ_OK)
     {
       k->ml = ml;
@@ -275,6 +296,12 @@ int gq_sigscheme_available (unsigned s)
 { return !(s >= GQ_SIG_MLDSA44 && s <= GQ_SIG_MLDSA87) && 0; }
 int gq_pubkey_from_cert (gq_pubkey **o, const uint8_t *d, size_t n)
 { (void) o; (void) d; (void) n; return GQ_ERR_UNAVAILABLE; }
+int gqi_sigscheme_available (unsigned s, int native)
+{ (void) s; (void) native; return 0; }
+int gqi_pubkey_from_cert (gq_pubkey **o, const uint8_t *d, size_t n, int native)
+{ (void) o; (void) d; (void) n; (void) native; return GQ_ERR_UNAVAILABLE; }
+int gqi_privkey_from_pem (gq_privkey **o, const void *p, size_t n, int native)
+{ (void) o; (void) p; (void) n; (void) native; return GQ_ERR_UNAVAILABLE; }
 void gq_pubkey_free (gq_pubkey *k) { (void) k; }
 int gq_pubkey_verify (const gq_pubkey *k, unsigned s, const void *d, size_t n,
                       const uint8_t *sig, size_t sl)

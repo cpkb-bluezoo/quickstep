@@ -31,8 +31,6 @@
 #include "backend.h"
 #include "mldsa.h"
 
-static int mldsa_enabled = 1;
-
 static const struct
 {
   unsigned scheme;
@@ -97,15 +95,9 @@ gqi_mldsa_sig_len (unsigned scheme)
 int
 gqi_mldsa_usable (void)
 {
-  if (!mldsa_enabled || gq_crypto_init () != GQ_OK)
+  if (gq_crypto_init () != GQ_OK)
     return 0;
   return gqb_mldsa_usable ();
-}
-
-void
-gqi_mldsa_enable (int on)
-{
-  mldsa_enabled = on != 0;
 }
 
 int

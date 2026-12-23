@@ -133,23 +133,20 @@ datum_of (const void *p, size_t n)
 }
 
 #if GQ_GNUTLS_MLDSA
-/* Ask GnuTLS's backend for an ML-DSA-65 key, once; it fails if there is
-   none.  */
+/* Ask GnuTLS's backend for an ML-DSA-65 key; it fails if there is none.
+   The answer is not kept, which would take a variable of the process: the
+   caller asks only when libgcrypt cannot do ML-DSA, which the build floor
+   rules out, so it costs a key generation in a case that does not arise.  */
 int
 gqb_x509_mldsa_usable (void)
 {
-  static int probed, ok;
   gnutls_x509_privkey_t k;
+  int ok = 0;
 
-  if (!probed)
+  if (gnutls_x509_privkey_init (&k) >= 0)
     {
-      ok = 0;
-      if (gnutls_x509_privkey_init (&k) >= 0)
-        {
-          ok = gnutls_x509_privkey_generate (k, GNUTLS_PK_MLDSA65, 0, 0) >= 0;
-          gnutls_x509_privkey_deinit (k);
-        }
-      probed = 1;
+      ok = gnutls_x509_privkey_generate (k, GNUTLS_PK_MLDSA65, 0, 0) >= 0;
+      gnutls_x509_privkey_deinit (k);
     }
   return ok;
 }

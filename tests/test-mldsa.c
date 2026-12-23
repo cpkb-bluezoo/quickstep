@@ -728,27 +728,6 @@ test_cert_refusals (void)
 
 /* ---- Not available ---- */
 
-static void
-test_disabled (void)
-{
-  struct gqi_mldsa_key k;
-  size_t n;
-
-  CHECK (gqi_mldsa_usable ());
-  gqi_mldsa_enable (0);
-  CHECK (!gqi_mldsa_usable ());
-  CHECK_EQ (gqi_mldsa_keygen (GQ_SIG_MLDSA65, seed, pk, sk),
-            GQ_ERR_UNSUPPORTED);
-  CHECK_EQ (gqi_mldsa_sign (GQ_SIG_MLDSA65, sk, NULL, 0, NULL, 0, NULL, sig,
-                            sizeof sig, &n), GQ_ERR_UNSUPPORTED);
-  tst_cat_parts (P (RFC9881_MLDSA65_SEED_PEM), pem, sizeof pem);
-  CHECK_EQ (gqi_mldsa_key_from_pem (pem, strlen (pem), &k),
-            GQ_ERR_UNSUPPORTED);
-  gqi_mldsa_enable (1);
-  CHECK (gqi_mldsa_usable ());
-  CHECK_EQ (gqi_mldsa_key_from_pem (pem, strlen (pem), &k), GQ_OK);
-}
-
 int
 main (void)
 {
@@ -764,6 +743,5 @@ main (void)
   test_pkcs8_refusals ();
   test_rfc9881_refusals ();
   test_cert_refusals ();
-  test_disabled ();
   TST_DONE ();
 }

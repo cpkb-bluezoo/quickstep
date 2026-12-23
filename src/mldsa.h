@@ -41,6 +41,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <quickstep/sign.h>
+
 #define GQI_MLDSA_SEED_LEN 32
 #define GQI_MLDSA_PK_MAX 2592	/* ML-DSA-87.  */
 #define GQI_MLDSA_SK_MAX 4896
@@ -65,11 +67,20 @@ size_t gqi_mldsa_pk_len (unsigned scheme);
 size_t gqi_mldsa_sk_len (unsigned scheme);
 size_t gqi_mldsa_sig_len (unsigned scheme);
 
-/* Can libgcrypt do ML-DSA here?  gqi_mldsa_enable (0) makes this say no
-   until gqi_mldsa_enable (1), which tests use to reach what a caller does
-   instead.  */
+/* Can libgcrypt do ML-DSA here?  It depends on the library and nothing
+   else, and nothing is kept: the choice of who does it is made when a key
+   is loaded, and is the key's.  */
 int gqi_mldsa_usable (void);
-void gqi_mldsa_enable (int on);
+
+/* The calls of sign.h with the choice made explicit.  NATIVE says whether
+   libgcrypt may do ML-DSA (0 leaves it to GnuTLS, which is how the tests
+   reach that path); the public calls pass 1, and libgcrypt is then used if
+   it can.  */
+int gqi_sigscheme_available (unsigned scheme, int native);
+int gqi_pubkey_from_cert (gq_pubkey **out, const uint8_t *der, size_t len,
+                          int native);
+int gqi_privkey_from_pem (gq_privkey **out, const void *pem, size_t len,
+                          int native);
 
 /* ML-DSA.KeyGen_internal (FIPS 204 algorithm 6): the public key (PK_MAX
    bytes at most) and expanded private key from SEED.  */

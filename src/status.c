@@ -27,6 +27,7 @@
 const char *
 gq_strerror (int status)
 {
+  gqi_i18n_init ();
   switch (status)
     {
     case GQ_OK:			return _("success");
@@ -54,13 +55,9 @@ void
 gqi_i18n_init (void)
 {
 #ifdef ENABLE_NLS
-  static int done;
-
-  if (!done)
-    {
-      bindtextdomain (GQ_TEXTDOMAIN, LOCALEDIR);
-      bind_textdomain_codeset (GQ_TEXTDOMAIN, "UTF-8");
-      done = 1;
-    }
+  /* No flag to say it was done: binding the same directory again changes
+     nothing, and this runs only to make an error message.  */
+  bindtextdomain (GQ_TEXTDOMAIN, LOCALEDIR);
+  bind_textdomain_codeset (GQ_TEXTDOMAIN, "UTF-8");
 #endif
 }

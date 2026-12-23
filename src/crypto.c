@@ -61,7 +61,6 @@ gq_ct_equal (const void *a, const void *b, size_t n)
 int
 gq_crypto_init (void)
 {
-  gqi_i18n_init ();
   return gqb_init ();
 }
 

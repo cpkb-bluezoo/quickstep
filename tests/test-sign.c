@@ -57,10 +57,12 @@ static const unsigned schemes3[] = { GQ_SIG_MLDSA44, GQ_SIG_MLDSA65,
 
 static const char message[] = "TLS 1.3, server CertificateVerify";
 
-/* Load KIND's key and certificate through our own API.  */
+/* Load KIND's key and certificate through our own API.  NATIVE says whether
+   libgcrypt may do the ML-DSA ones, as the library's own choice does, or
+   whether they are left to GnuTLS.  */
 static void
 load (enum tst_key kind, struct tst_cert *c, gq_privkey **priv,
-      gq_pubkey **pub)
+      gq_pubkey **pub, int native)
 {
   gnutls_datum_t pem, der;
   int r = tst_make_cert (c, kind, "example.test", "example.test", NULL,
@@ -74,14 +76,14 @@ load (enum tst_key kind, struct tst_cert *c, gq_privkey **priv,
   CHECK_EQ (gnutls_x509_privkey_export2_pkcs8 (c->key, GNUTLS_X509_FMT_PEM, NULL,
                                             GNUTLS_PKCS_PLAIN, &pem), 0);
   CHECK_EQ (gnutls_x509_crt_export2 (c->crt, GNUTLS_X509_FMT_DER, &der), 0);
-  CHECK_EQ (gq_privkey_from_pem (priv, pem.data, pem.size), GQ_OK);
-  CHECK_EQ (gq_pubkey_from_cert (pub, der.data, der.size), GQ_OK);
+  CHECK_EQ (gqi_privkey_from_pem (priv, pem.data, pem.size, native), GQ_OK);
+  CHECK_EQ (gqi_pubkey_from_cert (pub, der.data, der.size, native), GQ_OK);
   gnutls_free (pem.data);
   gnutls_free (der.data);
 }
 
 static void
-test_key (enum tst_key kind, const unsigned *fit, size_t nfit)
+test_key (enum tst_key kind, const unsigned *fit, size_t nfit, int native)
 {
   struct tst_cert c;
   gq_privkey *priv;
@@ -89,7 +91,7 @@ test_key (enum tst_key kind, const unsigned *fit, size_t nfit)
   uint8_t sig[GQ_SIGNATURE_MAX], bad[GQ_SIGNATURE_MAX];
   size_t n, i, j;
 
-  load (kind, &c, &priv, &pub);
+  load (kind, &c, &priv, &pub, native);
   if (priv == NULL || pub == NULL)
     return;
 
@@ -160,7 +162,7 @@ test_policy_and_errors (void)
   uint8_t sig[GQ_SIGNATURE_MAX];
   size_t n;
 
-  load (TST_ECDSA256, &c, &priv, &pub);
+  load (TST_ECDSA256, &c, &priv, &pub, 1);
   if (priv == NULL || pub == NULL)
     return;
 
@@ -299,12 +301,11 @@ test_mldsa_key (enum tst_key kind, unsigned scheme, size_t size,
   uint8_t sig[GQ_SIGNATURE_MAX];
   size_t n, i;
 
-  gqi_mldsa_enable (libgcrypt);
   fit[0] = scheme;
-  CHECK (gq_sigscheme_available (scheme));
-  test_key (kind, fit, 1);
+  CHECK (gqi_sigscheme_available (scheme, libgcrypt));
+  test_key (kind, fit, 1, libgcrypt);
 
-  load (kind, &c, &priv, &pub);
+  load (kind, &c, &priv, &pub, libgcrypt);
   if (priv == NULL || pub == NULL)
     return;
   CHECK_EQ (gq_privkey_sign (priv, scheme, message, sizeof message, sig,
@@ -318,7 +319,7 @@ test_mldsa_key (enum tst_key kind, unsigned scheme, size_t size,
       CHECK_EQ (gnutls_x509_privkey_export2_pkcs8 (c.key,
                                                    GNUTLS_X509_FMT_PEM, NULL,
                                                    flags[i], &pem), 0);
-      if (gq_privkey_from_pem (&k, pem.data, pem.size) != GQ_OK)
+      if (gqi_privkey_from_pem (&k, pem.data, pem.size, libgcrypt) != GQ_OK)
         {
           fprintf (stderr, "private key encoding 0x%x not loaded\n", flags[i]);
           tst_failures++;
@@ -373,7 +374,6 @@ test_mldsa_key (enum tst_key kind, unsigned scheme, size_t size,
   gq_privkey_free (priv);
   gq_pubkey_free (pub);
   tst_free_cert (&c);
-  gqi_mldsa_enable (1);
 }
 
 #endif /* TST_HAVE_MLDSA */
@@ -564,17 +564,32 @@ test_mldsa_libgcrypt (void)
   /* With libgcrypt turned off, a certificate of ML-DSA is still read (and
      is still the same key) but a key cannot be loaded or used without a
      GnuTLS backend.  */
-  gqi_mldsa_enable (0);
-  CHECK_EQ (gq_sigscheme_available (GQ_SIG_MLDSA65), tst_gnutls_mldsa ());
+  CHECK_EQ (gqi_sigscheme_available (GQ_SIG_MLDSA65, 0), tst_gnutls_mldsa ());
   {
     gq_privkey *priv = NULL;
 
     tst_cat_parts ((const char *const[]) { RFC9881_MLDSA65_SEED_PEM }, pem,
                    sizeof pem);
     if (!tst_gnutls_mldsa ())
-      CHECK_EQ (gq_privkey_from_pem (&priv, pem, strlen (pem)), GQ_ERR_CERT);
+      CHECK_EQ (gqi_privkey_from_pem (&priv, pem, strlen (pem), 0),
+                GQ_ERR_CERT);
   }
-  gqi_mldsa_enable (1);
+  {
+    /* The choice is made by whoever loads: the same certificate is read by
+       libgcrypt's code, or left to GnuTLS, which without a backend of its
+       own cannot give its key.  */
+    gq_pubkey *pub = NULL;
+
+    tst_cat_parts ((const char *const[]) { RFC9881_MLDSA65_CERT_PEM }, pem,
+                   sizeof pem);
+    dl = tst_pem_der (pem, der, sizeof der);
+    CHECK_EQ (gqi_pubkey_from_cert (&pub, der, dl, 1), GQ_OK);
+    gq_pubkey_free (pub);
+    pub = NULL;
+    if (!tst_gnutls_mldsa ())
+      CHECK_EQ (gqi_pubkey_from_cert (&pub, der, dl, 0), GQ_ERR_CERT);
+    gq_pubkey_free (pub);
+  }
 }
 
 int
@@ -590,10 +605,10 @@ main (void)
                                   GQ_SIG_RSA_PKCS1_SHA384,
                                   GQ_SIG_RSA_PKCS1_SHA512 };
 
-  test_key (TST_ECDSA256, p256, 1);
-  test_key (TST_ECDSA384, p384, 1);
-  test_key (TST_ED25519, ed, 1);
-  test_key (TST_RSA2048, rsa, 6);
+  test_key (TST_ECDSA256, p256, 1, 1);
+  test_key (TST_ECDSA384, p384, 1, 1);
+  test_key (TST_ED25519, ed, 1, 1);
+  test_key (TST_RSA2048, rsa, 6, 1);
   test_policy_and_errors ();
   test_weak_rsa ();
   test_rsa_pss_salt_length ();

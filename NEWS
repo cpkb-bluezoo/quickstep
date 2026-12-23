@@ -2,6 +2,13 @@ quickstep NEWS - history of user-visible changes.
 
 * Noteworthy changes in the next release
 
+** The library keeps no mutable variable of its own.  The last three are gone:
+the test switch for libgcrypt's ML-DSA (gqi_mldsa_enable; the choice is now an
+argument of internal loaders, which the tests use), the cache of the GnuTLS
+ML-DSA probe, and the flag of the message catalogue binding, which gq_strerror
+now does on each call.  No interface changes.  What is left is the crypto
+libraries' own process-wide state; starting it explicitly follows.
+
 ** The library reads no files: gq_privkey_from_pem_file and gq_trust_add_pem_file
 are gone.  Read the file and call gq_privkey_from_pem or gq_trust_add_pem (the
 key wants wiping with gq_wipe afterwards), which were always there.  The

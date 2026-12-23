@@ -437,6 +437,18 @@ read, or made, and handed over.  The interop programs in @file{integration/}
 read their own files; @code{gq_privkey_from_pem_file} and
 @code{gq_trust_add_pem_file} no longer exist.
 
+Nor does the library keep a variable of its own that a call changes: there
+is no file-scope or function-scope @code{static} that is written after the
+program starts.  What a process shares is what the crypto libraries
+share (libgcrypt's initialisation and its random number generator), and
+that is why starting them is a call of the application's (the plan for it is
+under Planned).  The three that were left, the switch for libgcrypt's
+ML-DSA (a test seam), the answer of the GnuTLS probe and the flag of the
+message catalogue, are gone: who does ML-DSA is chosen when a key is loaded
+and is the key's, the probe asks every time (it runs only where libgcrypt
+cannot do ML-DSA, which the build floor rules out) and binding the catalogue
+again changes nothing.
+
 @node Time
 @section Time: supplied by the caller
 @cindex time
@@ -2714,6 +2726,18 @@ the final FIPS forms must be checked first, and so must its licence.
 Asynchronous crypto offload, below, would sit behind the same header.
 
 @item
+Starting the crypto library explicitly, with a profile.  Today the first
+call that needs a cipher or a hash starts libgcrypt (@code{gq_crypto_init},
+called from about twenty-five functions), which is a race between threads
+that begin at the same moment and cannot say which mode the process runs in.
+The plan is one call of the application's that starts it, says whether
+the process is to run in the library's FIPS mode (and then only with
+the algorithms the certified module allows, refusing the others in the
+policy and not at run time), and returns an error if the process was
+started differently; the other calls then fail with a status until it has
+been made.
+
+@item
 Gaps found by comparing with Gumdrop and Hopf: asynchronous crypto offload.
 Whether to send Retry by default is also open.  Done since: STREAMS_BLOCKED (a
 connection that cannot open a stream for the peer's limit says so, once for
@@ -2734,10 +2758,11 @@ gettext.  Currently this is the text returned by @code{gq_strerror}.
 Protocol names, alert names and other identifiers defined by RFCs are not
 translated.
 
-The translation domain is @samp{quickstep}.  The library binds it to the
-installed locale directory in @code{gq_crypto_init}, so an application
-that calls @code{gq_crypto_init} before anything else needs no other
-setup.  The application remains responsible for calling
+The translation domain is @samp{quickstep}.  @code{gq_strerror} binds it to
+the installed locale directory each time it is called (binding the same
+directory again changes nothing, and nothing is kept), so an application needs
+no other setup.  Reading the catalogue is a file read of libintl's, not of
+the library's own.  The application remains responsible for calling
 @code{setlocale}.  The returned strings are owned by the library and
 valid until the next locale change.
 
