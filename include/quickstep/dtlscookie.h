@@ -84,8 +84,8 @@ int gq_dtls_cookies_new (gq_dtls_cookies **out);
 void gq_dtls_cookies_free (gq_dtls_cookies *ck);
 
 /* Start using a new random secret; the previous one still verifies.  Call
-   it every minute or so.  Cookies carry the time of issue, read from the
-   system clock, and expire two minutes after it even if the MAC still
+   it every minute or so.  Cookies carry the time of issue, taken from the
+   NOW_NS of gq_dtls_listen, and expire two minutes after it even if the MAC still
    verifies; one from a clock up to a minute ahead is accepted.  Datagrams
    from an address that already has an association belong to that
    association, not to the listener.  */
@@ -107,14 +107,16 @@ enum gq_dtls_listen_result
    or address and port in network order).  REPLY needs at least
    GQ_DTLS_LISTEN_REPLY_MAX bytes.  PRIME is filled for ACCEPT.
    CONFIG supplies the suite and group preferences the retry will
-   apply, the same ones the association will use.  Returns the result, or
+   apply, the same ones the association will use.  NOW_NS is the time of the
+   datagram (nanoseconds since the epoch, as everywhere): a cookie says when
+   it was issued, and is too old or too new by that.  Returns the result, or
    a negative status for bad arguments.  */
 #define GQ_DTLS_LISTEN_REPLY_MAX 1280
 int gq_dtls_listen (gq_dtls_cookies *ck, const gq_tls_server_config *config,
                     const uint8_t *binding, size_t binding_len,
                     const uint8_t *dgram, size_t len, uint8_t *reply,
                     size_t reply_cap, size_t *reply_len,
-                    gq_tls_dtls_prime *prime);
+                    gq_tls_dtls_prime *prime, uint64_t now_ns);
 
 #ifdef __cplusplus
 }

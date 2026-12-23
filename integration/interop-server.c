@@ -408,7 +408,7 @@ main (int argc, char **argv)
               st.close_error = st.connected ? 0 : GQ_ERR_PROTOCOL;
               break;
             }
-          r = gq_tlsauto_receive (st.conn, buf, (size_t) n);
+          r = gq_tlsauto_receive (st.conn, buf, (size_t) n, integ_now_ns ());
         }
       printf ("version=%x\n", gq_tlsauto_version (st.conn));
       printf ("echoed=%zu\n", st.echoed);

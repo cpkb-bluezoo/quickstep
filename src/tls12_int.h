@@ -48,6 +48,7 @@ enum st12
 struct gq_tls12
 {
   int server;
+  uint64_t now_ns;		/* The time of the call in progress.  */
   int dtls;			/* DTLS 1.2: transcript in DTLS form.  */
   uint16_t tx_seq, rx_seq;	/* DTLS message_seq of the next message.  */
   uint8_t cookie[255];		/* Client: from HelloVerifyRequest.  */

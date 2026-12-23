@@ -148,18 +148,12 @@ l_alert (void *u, unsigned code)
 
 struct lookup
 {
-  uint64_t now;
+  uint64_t now;			/* Milliseconds: the engine is told in ns.  */
   uint64_t created;
   const char *name;		/* Session's SNI binding, or "".  */
   uint16_t suite;
   int known;
 };
-
-static uint64_t
-now_hook (void *u)
-{
-  return ((struct lookup *) u)->now;
-}
 
 static int
 lookup_psk (void *u, const uint8_t *id, size_t len, gq_session_state *s)
@@ -204,8 +198,6 @@ run_server (struct lookup *lk, const uint8_t *ch, size_t n, struct log *lg,
   cfg.select_credentials = no_credentials;
   cfg.psk_lookup = lookup_psk;
   cfg.psk_user = lk;
-  cfg.hooks.now_ms = now_hook;
-  cfg.hooks.user = lk;
   cfg.suites = suites;
   cfg.n_suites = n_suites;
   sink.user = lg;
@@ -215,7 +207,8 @@ run_server (struct lookup *lk, const uint8_t *ch, size_t n, struct log *lg,
   memset (lg, 0, sizeof *lg);
   lg->alert = -1;
   CHECK_EQ (gq_tls_server_new (&t, &cfg, &sink), GQ_OK);
-  r = gq_tls_feed (t, GQ_LEVEL_INITIAL, &p, &l);
+  r = gq_tls_feed (t, GQ_LEVEL_INITIAL, &p, &l,
+                   lk->now * UINT64_C (1000000));
   if (out)
     *out = t;
   else

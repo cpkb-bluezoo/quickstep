@@ -33,6 +33,7 @@ struct gq_tlsconn
 {
   gq_tls *tls;
   int server;
+  uint64_t now_ns;		/* The time of the call in progress.  */
   gq_record rec;
   gq_tlsconn_events ev;
   gq_tls_sink sink;
@@ -352,7 +353,7 @@ gq_tlsconn_free (gq_tlsconn *c)
 }
 
 int
-gq_tlsconn_start (gq_tlsconn *c)
+gq_tlsconn_start (gq_tlsconn *c, uint64_t now_ns)
 {
   int r;
 
@@ -360,7 +361,8 @@ gq_tlsconn_start (gq_tlsconn *c)
     return GQ_ERR_INVAL;
   if (c->server)		/* Servers wait for the ClientHello.  */
     return GQ_OK;
-  r = gq_tls_start (c->tls);
+  c->now_ns = now_ns;
+  r = gq_tls_start (c->tls, now_ns);
   c->hello_seen = 1;
   if (r != GQ_OK)
     finish (c, r, gq_tls_alert (c->tls));
@@ -383,7 +385,7 @@ on_record (void *u, unsigned type, const uint8_t *data, size_t len)
     {
     case GQ_CT_HANDSHAKE:
       c->hello_seen = 1;
-      r = gq_tls_feed (c->tls, c->read_level, &p, &l);
+      r = gq_tls_feed (c->tls, c->read_level, &p, &l, c->now_ns);
       if (r != GQ_OK)
         {
           finish (c, r, gq_tls_alert (c->tls));
@@ -472,12 +474,14 @@ on_record (void *u, unsigned type, const uint8_t *data, size_t len)
 }
 
 int
-gq_tlsconn_receive (gq_tlsconn *c, const uint8_t *data, size_t len)
+gq_tlsconn_receive (gq_tlsconn *c, const uint8_t *data, size_t len,
+                    uint64_t now_ns)
 {
   if (c == NULL || (data == NULL && len > 0))
     return GQ_ERR_INVAL;
   if (c->closed)
     return GQ_ERR_INVAL;
+  c->now_ns = now_ns;
   if (c->in_receive)		/* Not reentrant from our own callbacks.  */
     return GQ_ERR_INVAL;
   c->in_receive = 1;

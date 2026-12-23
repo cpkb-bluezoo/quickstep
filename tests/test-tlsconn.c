@@ -253,7 +253,7 @@ deliver (struct side *s, size_t chunk)
 
       if (chunk && k > chunk)
         k = chunk;
-      r = gq_tlsconn_receive (s->conn, s->to_client.p + pos, k);
+      r = gq_tlsconn_receive (s->conn, s->to_client.p + pos, k, tst_now_ns ());
       pos += k;
     }
   s->to_client.n = 0;
@@ -310,7 +310,7 @@ handshake (struct side *s, size_t chunk, int record_style)
   int i;
 
   CHECK_EQ (gq_tlsconn_client_new (&s->conn, &s->cfg, &s->events), GQ_OK);
-  CHECK_EQ (gq_tlsconn_start (s->conn), GQ_OK);
+  CHECK_EQ (gq_tlsconn_start (s->conn, tst_now_ns ()), GQ_OK);
   CHECK_EQ (peer_read_client (s), GQ_OK);
   CHECK (s->hs_in.n > 4);
   CHECK_EQ (peer_handle_ch (&s->peer, s->hs_in.p, s->hs_in.n, &init, &hs),
@@ -500,7 +500,7 @@ tc_run (struct tc_end *cl, struct tc_end *sv, size_t chunk)
             {
               size_t m = chunk && n - off > chunk ? chunk : n - off;
 
-              r = gq_tlsconn_receive (to[k]->c, copy + off, m);
+              r = gq_tlsconn_receive (to[k]->c, copy + off, m, tst_now_ns ());
               off += m;
             }
           free (copy);
@@ -548,7 +548,7 @@ tc_flight (const struct tst_mlchain *ch, size_t client_max, size_t chunk)
   ce.closed = se.closed = tc_closed;
   CHECK_EQ (gq_tlsconn_client_new (&cl.c, &cc, &ce), GQ_OK);
   CHECK_EQ (gq_tlsconn_server_new (&sv.c, &sc, &se), GQ_OK);
-  CHECK_EQ (gq_tlsconn_start (cl.c), GQ_OK);
+  CHECK_EQ (gq_tlsconn_start (cl.c, tst_now_ns ()), GQ_OK);
   r = tc_run (&cl, &sv, chunk);
   if (r == GQ_OK)
     {
@@ -682,7 +682,7 @@ pair_connect (gq_tls_config *cc, gq_tls_server_config *sc,
   ce.closed = se.closed = tc_closed;
   CHECK_EQ (gq_tlsconn_client_new (&cl->c, cc, &ce), GQ_OK);
   CHECK_EQ (gq_tlsconn_server_new (&sv->c, sc, &se), GQ_OK);
-  CHECK_EQ (gq_tlsconn_start (cl->c), GQ_OK);
+  CHECK_EQ (gq_tlsconn_start (cl->c, tst_now_ns ()), GQ_OK);
   r = tc_run (cl, sv, 0);
   if (r == GQ_OK)
     {
@@ -877,7 +877,7 @@ dane_connect (const gq_tlsa *recs, size_t n_recs, int use_trust,
   ce.closed = se.closed = tc_closed;
   CHECK_EQ (gq_tlsconn_client_new (&cl->c, &cc, &ce), GQ_OK);
   CHECK_EQ (gq_tlsconn_server_new (&sv->c, &sc, &se), GQ_OK);
-  CHECK_EQ (gq_tlsconn_start (cl->c), GQ_OK);
+  CHECK_EQ (gq_tlsconn_start (cl->c, tst_now_ns ()), GQ_OK);
   r = tc_run (cl, sv, 0);
   return r;
 }
@@ -1279,7 +1279,7 @@ test_ccs_before_the_hello (void)
   static const uint8_t ccs[6] = { 20, 3, 3, 0, 1, 1 };
 
   CHECK_EQ (gq_tlsconn_client_new (&s->conn, &s->cfg, &s->events), GQ_OK);
-  CHECK_EQ (gq_tlsconn_receive (s->conn, ccs, sizeof ccs), GQ_ERR_PROTOCOL);
+  CHECK_EQ (gq_tlsconn_receive (s->conn, ccs, sizeof ccs, tst_now_ns ()), GQ_ERR_PROTOCOL);
   CHECK_EQ (s->ev.closed, 1);
   CHECK_EQ (s->ev.close_alert, GQ_ALERT_UNEXPECTED_MESSAGE);
   side_free (s);
@@ -1288,8 +1288,8 @@ test_ccs_before_the_hello (void)
      mode of TLS 1.3 does.  */
   s = side_new ();
   CHECK_EQ (gq_tlsconn_client_new (&s->conn, &s->cfg, &s->events), GQ_OK);
-  CHECK_EQ (gq_tlsconn_start (s->conn), GQ_OK);
-  CHECK_EQ (gq_tlsconn_receive (s->conn, ccs, sizeof ccs), GQ_OK);
+  CHECK_EQ (gq_tlsconn_start (s->conn, tst_now_ns ()), GQ_OK);
+  CHECK_EQ (gq_tlsconn_receive (s->conn, ccs, sizeof ccs, tst_now_ns ()), GQ_OK);
   CHECK_EQ (s->ev.closed, 0);
   side_free (s);
 }
@@ -1329,7 +1329,7 @@ test_transport_eof (void)
   /* Before the handshake is done.  */
   s = side_new ();
   CHECK_EQ (gq_tlsconn_client_new (&s->conn, &s->cfg, &s->events), GQ_OK);
-  CHECK_EQ (gq_tlsconn_start (s->conn), GQ_OK);
+  CHECK_EQ (gq_tlsconn_start (s->conn, tst_now_ns ()), GQ_OK);
   CHECK_EQ (gq_tlsconn_eof (s->conn), GQ_ERR_PROTOCOL);
   CHECK_EQ (s->ev.closed, 1);
   side_free (s);
@@ -1410,9 +1410,9 @@ test_failures (void)
   /* Garbage instead of TLS: unexpected_message.  */
   s = side_new ();
   CHECK_EQ (gq_tlsconn_client_new (&s->conn, &s->cfg, &s->events), GQ_OK);
-  CHECK_EQ (gq_tlsconn_start (s->conn), GQ_OK);
+  CHECK_EQ (gq_tlsconn_start (s->conn, tst_now_ns ()), GQ_OK);
   memcpy (junk, "HTTP/1.1 400 Bad Request\r\n\r\n", 28);
-  r = gq_tlsconn_receive (s->conn, junk, 28);
+  r = gq_tlsconn_receive (s->conn, junk, 28, tst_now_ns ());
   CHECK_EQ (r, GQ_ERR_PROTOCOL);
   CHECK (s->ev.closed == 1 && s->ev.close_alert == 10);
   side_free (s);
@@ -1420,11 +1420,11 @@ test_failures (void)
   /* Application data before the handshake is finished.  */
   s = side_new ();
   CHECK_EQ (gq_tlsconn_client_new (&s->conn, &s->cfg, &s->events), GQ_OK);
-  CHECK_EQ (gq_tlsconn_start (s->conn), GQ_OK);
+  CHECK_EQ (gq_tlsconn_start (s->conn, tst_now_ns ()), GQ_OK);
   {
     static const uint8_t bad[6] = { 23, 3, 3, 0, 1, 9 };
 
-    r = gq_tlsconn_receive (s->conn, bad, 6);
+    r = gq_tlsconn_receive (s->conn, bad, 6, tst_now_ns ());
     CHECK (r != GQ_OK);
   }
   side_free (s);
@@ -1437,7 +1437,7 @@ test_failures (void)
     static const uint8_t ccs = 1;
 
     CHECK_EQ (gq_tlsconn_client_new (&s->conn, &s->cfg, &s->events), GQ_OK);
-    CHECK_EQ (gq_tlsconn_start (s->conn), GQ_OK);
+    CHECK_EQ (gq_tlsconn_start (s->conn, tst_now_ns ()), GQ_OK);
     CHECK_EQ (peer_read_client (s), GQ_OK);
     CHECK_EQ (peer_handle_ch (&s->peer, s->hs_in.p, s->hs_in.n, &init, &hs),
               GQ_OK);

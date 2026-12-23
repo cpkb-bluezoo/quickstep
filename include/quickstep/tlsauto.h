@@ -65,10 +65,11 @@ int gq_tlsauto_client_new (gq_tlsauto **out, const gq_tls_config *config,
 void gq_tlsauto_free (gq_tlsauto *c);
 
 /* Client: send the ClientHello.  A no-op for servers.  */
-int gq_tlsauto_start (gq_tlsauto *c);
+int gq_tlsauto_start (gq_tlsauto *c, uint64_t now_ns);
 
 /* As gq_tlsconn_receive: feed bytes from the transport in any chunking.  */
-int gq_tlsauto_receive (gq_tlsauto *c, const uint8_t *data, size_t len);
+int gq_tlsauto_receive (gq_tlsauto *c, const uint8_t *data, size_t len,
+                        uint64_t now_ns);
 int gq_tlsauto_send (gq_tlsauto *c, const uint8_t *data, size_t len);
 int gq_tlsauto_close (gq_tlsauto *c);
 /* The transport reached end of file; as gq_tlsconn_eof.  */

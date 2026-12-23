@@ -682,7 +682,8 @@ setup_tls (void)
 static uint64_t
 sim_wall (void *u)
 {
-  return ((struct net *) u)->now / 1000000;
+  /* From the real date, since the certificates are made relative to it.  */
+  return tst_now_s () + ((struct net *) u)->now / 1000000;
 }
 
 static struct net *

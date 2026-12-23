@@ -195,7 +195,7 @@ pump (struct link *l, size_t chunk)
               size_t k = chunk && n - pos > chunk ? chunk : n - pos;
 
               if (!gq_tls12conn_is_closed (l->s))
-                gq_tls12conn_receive (l->s, copy + pos, k);
+                gq_tls12conn_receive (l->s, copy + pos, k, tst_now_ns ());
               pos += k;
             }
           free (copy);
@@ -213,7 +213,7 @@ pump (struct link *l, size_t chunk)
               size_t k = chunk && n - pos > chunk ? chunk : n - pos;
 
               if (!gq_tls12conn_is_closed (l->c))
-                gq_tls12conn_receive (l->c, copy + pos, k);
+                gq_tls12conn_receive (l->c, copy + pos, k, tst_now_ns ());
               pos += k;
             }
           free (copy);
@@ -240,8 +240,8 @@ test_data (struct ident *id, const uint16_t *suite, size_t chunk)
   for (i = 0; i < sizeof back; i++)
     back[i] = (uint8_t) (i ^ 0x5a);
 
-  CHECK_EQ (gq_tls12conn_start (l->c), GQ_OK);
-  CHECK_EQ (gq_tls12conn_start (l->s), GQ_OK);	/* No-op for a server.  */
+  CHECK_EQ (gq_tls12conn_start (l->c, tst_now_ns ()), GQ_OK);
+  CHECK_EQ (gq_tls12conn_start (l->s, tst_now_ns ()), GQ_OK);	/* No-op for a server.  */
   pump (l, chunk);
   CHECK (l->ce.connected && l->se.connected);
   CHECK (gq_tls12conn_is_connected (l->c) && gq_tls12conn_is_connected (l->s));
@@ -285,7 +285,7 @@ test_transport_eof (void)
   struct link *l = link_new (&fx_ec, NULL, NULL, NULL, NULL,
                              GQ_CLIENT_AUTH_NONE);
 
-  CHECK_EQ (gq_tls12conn_start (l->c), GQ_OK);
+  CHECK_EQ (gq_tls12conn_start (l->c, tst_now_ns ()), GQ_OK);
   pump (l, 0);
   CHECK (l->ce.connected && l->se.connected);
   CHECK_EQ (gq_tls12conn_send (l->s, (const uint8_t *) "part", 4), GQ_OK);
@@ -300,7 +300,7 @@ test_transport_eof (void)
 
   /* After close_notify it is the end.  */
   l = link_new (&fx_ec, NULL, NULL, NULL, NULL, GQ_CLIENT_AUTH_NONE);
-  CHECK_EQ (gq_tls12conn_start (l->c), GQ_OK);
+  CHECK_EQ (gq_tls12conn_start (l->c, tst_now_ns ()), GQ_OK);
   pump (l, 0);
   CHECK_EQ (gq_tls12conn_close (l->s), GQ_OK);
   pump (l, 0);
@@ -319,7 +319,7 @@ test_resume_conn (void)
 
   CHECK_EQ (gq_ticket_keys_new (&keys), GQ_OK);
   l = link_new (&fx_ec, NULL, keys, NULL, NULL, GQ_CLIENT_AUTH_NONE);
-  gq_tls12conn_start (l->c);
+  gq_tls12conn_start (l->c, tst_now_ns ());
   pump (l, 0);
   CHECK (l->ce.connected && l->se.connected);
   CHECK_EQ (l->ce.tickets, 1);
@@ -328,7 +328,7 @@ test_resume_conn (void)
   link_free (l);
 
   l = link_new (&fx_ec, NULL, keys, &sess, NULL, GQ_CLIENT_AUTH_NONE);
-  gq_tls12conn_start (l->c);
+  gq_tls12conn_start (l->c, tst_now_ns ());
   pump (l, 7);
   CHECK (l->ce.connected && l->se.connected);
   CHECK_EQ (l->ce.info.resumed, 1);
@@ -346,7 +346,7 @@ test_client_auth_conn (void)
   struct link *l;
 
   l = link_new (&fx_rsa, NULL, NULL, NULL, &fx_cli_rsa, GQ_CLIENT_AUTH_REQUIRED);
-  gq_tls12conn_start (l->c);
+  gq_tls12conn_start (l->c, tst_now_ns ());
   pump (l, 0);
   CHECK (l->ce.connected && l->se.connected);
   CHECK_EQ (l->se.info.client_auth_sent, 1);
@@ -354,7 +354,7 @@ test_client_auth_conn (void)
 
   /* Required and absent: the server sends an alert and both end.  */
   l = link_new (&fx_ec, NULL, NULL, NULL, NULL, GQ_CLIENT_AUTH_REQUIRED);
-  gq_tls12conn_start (l->c);
+  gq_tls12conn_start (l->c, tst_now_ns ());
   pump (l, 0);
   CHECK (!l->se.connected && l->se.closed == 1);
   CHECK (l->se.close_error < 0 && l->se.close_alert == GQ_ALERT_HANDSHAKE_FAILURE);
@@ -375,14 +375,14 @@ test_wire_errors (void)
 
   /* Plain HTTP at a TLS server.  */
   l = link_new (&fx_ec, NULL, NULL, NULL, NULL, GQ_CLIENT_AUTH_NONE);
-  CHECK (gq_tls12conn_receive (l->s, junk, sizeof junk) < 0);
+  CHECK (gq_tls12conn_receive (l->s, junk, sizeof junk, tst_now_ns ()) < 0);
   CHECK (l->se.closed == 1);
-  CHECK (gq_tls12conn_receive (l->s, junk, 1) < 0);	/* Terminal.  */
+  CHECK (gq_tls12conn_receive (l->s, junk, 1, tst_now_ns ()) < 0);	/* Terminal.  */
   link_free (l);
 
   /* SSL 3.0.  */
   l = link_new (&fx_ec, NULL, NULL, NULL, NULL, GQ_CLIENT_AUTH_NONE);
-  CHECK (gq_tls12conn_receive (l->s, ssl3, sizeof ssl3) < 0);
+  CHECK (gq_tls12conn_receive (l->s, ssl3, sizeof ssl3, tst_now_ns ()) < 0);
   CHECK_EQ (l->se.close_alert, GQ_ALERT_PROTOCOL_VERSION);
   /* An alert record was sent back.  */
   CHECK (l->se.wire.n == 7 && l->se.wire.p[0] == 21 && l->se.wire.p[6] == 70);
@@ -390,21 +390,21 @@ test_wire_errors (void)
 
   /* Application data before the handshake completes.  */
   l = link_new (&fx_ec, NULL, NULL, NULL, NULL, GQ_CLIENT_AUTH_NONE);
-  CHECK (gq_tls12conn_receive (l->s, app, sizeof app) < 0);
+  CHECK (gq_tls12conn_receive (l->s, app, sizeof app, tst_now_ns ()) < 0);
   link_free (l);
 
   /* Peer alerts end the connection with its code.  */
   l = link_new (&fx_ec, NULL, NULL, NULL, NULL, GQ_CLIENT_AUTH_NONE);
-  gq_tls12conn_start (l->c);
+  gq_tls12conn_start (l->c, tst_now_ns ());
   pump (l, 0);
   CHECK (l->ce.connected);
-  CHECK (gq_tls12conn_receive (l->c, alert, sizeof alert) < 0
+  CHECK (gq_tls12conn_receive (l->c, alert, sizeof alert, tst_now_ns ()) < 0
          || l->ce.closed);
   link_free (l);
 
   /* A stray ChangeCipherSpec at the start of a connection.  */
   l = link_new (&fx_ec, NULL, NULL, NULL, NULL, GQ_CLIENT_AUTH_NONE);
-  CHECK (gq_tls12conn_receive (l->s, ccs, sizeof ccs) < 0);
+  CHECK (gq_tls12conn_receive (l->s, ccs, sizeof ccs, tst_now_ns ()) < 0);
   link_free (l);
 
   /* Send before connected is refused.  */
@@ -414,7 +414,7 @@ test_wire_errors (void)
 
   /* Bit flips in protected application data are fatal (bad_record_mac).  */
   l = link_new (&fx_ec, s_ecdsa128, NULL, NULL, NULL, GQ_CLIENT_AUTH_NONE);
-  gq_tls12conn_start (l->c);
+  gq_tls12conn_start (l->c, tst_now_ns ());
   pump (l, 0);
   CHECK_EQ (gq_tls12conn_send (l->c, (const uint8_t *) "secret", 6), GQ_OK);
   l->ce.wire.p[l->ce.wire.n - 3] ^= 1;
@@ -483,7 +483,7 @@ ms_record (void *u, unsigned type, const uint8_t *d, size_t n)
   size_t l = n;
 
   if (type == GQ_CT_HANDSHAKE)
-    return gq_tls12_feed (m->t, &p, &l) != GQ_OK;
+    return gq_tls12_feed (m->t, &p, &l, tst_now_ns ()) != GQ_OK;
   if (type == GQ_CT_CHANGE_CIPHER_SPEC)
     return gq_tls12_change_cipher_spec (m->t) != GQ_OK;
   return 0;
@@ -546,7 +546,7 @@ msrv_pump (struct link *l, struct msrv *m)
           memcpy (copy, m->out.p, n);
           m->out.n = 0;
           if (!gq_tls12conn_is_closed (l->c))
-            gq_tls12conn_receive (l->c, copy, n);
+            gq_tls12conn_receive (l->c, copy, n, tst_now_ns ());
           free (copy);
           moved = 1;
         }
@@ -582,8 +582,8 @@ test_warning_alerts (void)
   /* Before the handshake: the client sends its hello, gets a warning, and
      the handshake goes on to the end.  */
   l = link_new (&fx_ec, NULL, NULL, NULL, NULL, GQ_CLIENT_AUTH_NONE);
-  gq_tls12conn_start (l->c);
-  CHECK_EQ (gq_tls12conn_receive (l->c, early, sizeof early), GQ_OK);
+  gq_tls12conn_start (l->c, tst_now_ns ());
+  CHECK_EQ (gq_tls12conn_receive (l->c, early, sizeof early, tst_now_ns ()), GQ_OK);
   CHECK_EQ (l->ce.closed, 0);
   pump (l, 0);
   CHECK (l->ce.connected && l->se.connected);
@@ -592,9 +592,9 @@ test_warning_alerts (void)
 
   /* The same at a server, as the first thing it hears.  */
   l = link_new (&fx_ec, NULL, NULL, NULL, NULL, GQ_CLIENT_AUTH_NONE);
-  CHECK_EQ (gq_tls12conn_receive (l->s, early, sizeof early), GQ_OK);
+  CHECK_EQ (gq_tls12conn_receive (l->s, early, sizeof early, tst_now_ns ()), GQ_OK);
   CHECK_EQ (l->se.closed, 0);
-  gq_tls12conn_start (l->c);
+  gq_tls12conn_start (l->c, tst_now_ns ());
   pump (l, 0);
   CHECK (l->ce.connected && l->se.connected);
   link_free (l);
@@ -602,7 +602,7 @@ test_warning_alerts (void)
   /* After the handshake, protected, with data going on either side of it.  */
   l = link_new (&fx_ec, NULL, NULL, NULL, NULL, GQ_CLIENT_AUTH_NONE);
   m = msrv_new (&fx_ec);
-  gq_tls12conn_start (l->c);
+  gq_tls12conn_start (l->c, tst_now_ns ());
   msrv_pump (l, m);
   CHECK (l->ce.connected && m->complete);
   msrv_write (m, GQ_CT_APPLICATION_DATA, hi, 10);
@@ -641,7 +641,7 @@ test_warning_alerts (void)
       {
         l = link_new (&fx_ec, NULL, NULL, NULL, NULL, GQ_CLIENT_AUTH_NONE);
         m = msrv_new (&fx_ec);
-        gq_tls12conn_start (l->c);
+        gq_tls12conn_start (l->c, tst_now_ns ());
         msrv_pump (l, m);
         CHECK (l->ce.connected);
         msrv_alert (l, m, 2, codes[i]);
@@ -668,7 +668,7 @@ test_record_limit (void)
   l->cev.rekey_records = 20;
   gq_tls12conn_free (l->c);
   CHECK_EQ (gq_tls12conn_client_new (&l->c, &l->cc, &l->cev), GQ_OK);
-  gq_tls12conn_start (l->c);
+  gq_tls12conn_start (l->c, tst_now_ns ());
   pump (l, 0);
   CHECK (l->ce.connected && l->se.connected);
   for (i = 0; i < 100 && r == GQ_OK; i++)
@@ -688,7 +688,7 @@ test_record_limit (void)
   l->cev.rekey_records = 20;
   gq_tls12conn_free (l->c);
   CHECK_EQ (gq_tls12conn_client_new (&l->c, &l->cc, &l->cev), GQ_OK);
-  gq_tls12conn_start (l->c);
+  gq_tls12conn_start (l->c, tst_now_ns ());
   pump (l, 0);
   r = GQ_OK;
   for (i = 0; i < 100 && r == GQ_OK; i++)

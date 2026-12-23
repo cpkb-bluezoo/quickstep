@@ -58,6 +58,7 @@ struct eng
 {
   gq_tls12 *t;
   int server;
+  uint64_t (*now_fn) (void *);	/* This end's clock, in ms, or NULL.  */
   struct item q[MAXQ];
   int nq;
   int alert;			/* -1: none sent.  */
@@ -72,6 +73,11 @@ struct eng
   int verify_calls;
   int verify_result;
 };
+
+/* What an end is told the time is: its fake clock (milliseconds, as the
+   tests were written) in nanoseconds, or the real time.  */
+#define ENOW(e) ((e)->now_fn ? (e)->now_fn (NULL) * UINT64_C (1000000) \
+                             : tst_now_ns ())
 
 static int
 s_send (void *u, const uint8_t *d, size_t n)
@@ -208,7 +214,7 @@ deliver (struct eng *from, struct eng *to, size_t chunk)
               if (chunk && k > chunk)
                 k = chunk;
               pos += k;
-              r = gq_tls12_feed (to->t, &p, &k);
+              r = gq_tls12_feed (to->t, &p, &k, ENOW (to));
             }
         }
     }
@@ -274,7 +280,7 @@ pair_new (const struct opts *o)
   p->cc.resume = o->resume;
   p->cc.alpn = o->calpn;
   p->cc.n_alpn = o->n_calpn;
-  p->cc.hooks.now_ms = o->now;
+  p->c->now_fn = o->now;
   p->cc.groups = o->cgroups;
   p->cc.n_groups = o->n_cgroups;
   p->cc.sigschemes = o->csigs;
@@ -295,7 +301,7 @@ pair_new (const struct opts *o)
   p->sc.n_alpn = o->n_salpn;
   p->sc.groups = o->sgroups;
   p->sc.n_groups = o->n_sgroups;
-  p->sc.hooks.now_ms = o->snow ? o->snow : o->now;
+  p->s->now_fn = o->snow ? o->snow : o->now;
 
   cs = sink_for (p->c);
   ss = sink_for (p->s);
@@ -316,7 +322,7 @@ pair_free (struct pair *p)
 static int
 run (struct pair *p, size_t chunk)
 {
-  int r = gq_tls12_start (p->c->t), guard;
+  int r = gq_tls12_start (p->c->t, ENOW (p->c)), guard;
 
   for (guard = 0; guard < 20 && r == GQ_OK; guard++)
     {
@@ -608,7 +614,7 @@ test_resumption (void)
 
   CHECK_EQ (gq_ticket_keys_new (&keys), GQ_OK);
   CHECK_EQ (gq_ticket_keys_new (&other), GQ_OK);
-  fake_now = 1000000000000ull;
+  fake_now = tst_now_ns () / 1000000;
   memset (&o, 0, sizeof o);
   o.keys = keys;
   o.now = now_fn;
@@ -686,7 +692,7 @@ test_resumption (void)
   o.snow = NULL;
   fake_now += 86400ull * 1000 + 5000;
   q = pair_new (&o);
-  CHECK_EQ (gq_tls12_start (q->c->t), GQ_OK);
+  CHECK_EQ (gq_tls12_start (q->c->t, ENOW (q->c)), GQ_OK);
   {
     long e = find_ext (q->c->q[0].d, GQ_EXT12_SESSION_TICKET);
 
@@ -826,7 +832,7 @@ test_client_auth (void)
      in the CertificateVerify signature.  */
   o.client_id = &fx_cli_ec;
   p = pair_new (&o);
-  CHECK_EQ (gq_tls12_start (p->c->t), GQ_OK);
+  CHECK_EQ (gq_tls12_start (p->c->t, ENOW (p->c)), GQ_OK);
   CHECK_EQ (deliver (p->c, p->s, 0), GQ_OK);
   CHECK_EQ (deliver (p->s, p->c, 0), GQ_OK);
   {
@@ -867,7 +873,7 @@ ch_case (void (*mut) (uint8_t *m, size_t n), const struct opts *o)
   struct pair *p = pair_new (o);
   int r, alert;
 
-  CHECK_EQ (gq_tls12_start (p->c->t), GQ_OK);
+  CHECK_EQ (gq_tls12_start (p->c->t, ENOW (p->c)), GQ_OK);
   CHECK_EQ (p->c->nq, 1);
   if (mut)
     mut (p->c->q[0].d, p->c->q[0].n);
@@ -1003,7 +1009,7 @@ flight_case (void (*mut) (struct item *it), const struct opts *o)
 
   static uint8_t crnd[32];
 
-  CHECK_EQ (gq_tls12_start (p->c->t), GQ_OK);
+  CHECK_EQ (gq_tls12_start (p->c->t, ENOW (p->c)), GQ_OK);
   /* The client's random, for a mutator that signs over it.  */
   memcpy (crnd, p->c->q[0].d + 6, sizeof crnd);
   g_client_random = crnd;
@@ -1299,7 +1305,7 @@ test_groups (void)
   o.sgroups = NULL;
   o.n_sgroups = 0;
   p = pair_new (&o);
-  CHECK_EQ (gq_tls12_start (p->c->t), GQ_OK);
+  CHECK_EQ (gq_tls12_start (p->c->t, ENOW (p->c)), GQ_OK);
   {
     long e = find_ext (p->c->q[0].d, GQ_EXT_SUPPORTED_GROUPS);
 
@@ -1343,7 +1349,7 @@ test_groups (void)
   /* A ClientHello without supported_groups is answered with secp256r1.  */
   memset (&o, 0, sizeof o);
   p = pair_new (&o);
-  CHECK_EQ (gq_tls12_start (p->c->t), GQ_OK);
+  CHECK_EQ (gq_tls12_start (p->c->t, ENOW (p->c)), GQ_OK);
   no_groups (p->c->q[0].d, p->c->q[0].n);
   CHECK_EQ (deliver (p->c, p->s, 0), GQ_OK);
   CHECK_EQ (ske_group (&p->s->q[0]), GQ_GROUP_SECP256R1);
@@ -1352,7 +1358,7 @@ test_groups (void)
   o.sgroups = g_both_x;
   o.n_sgroups = 2;
   p = pair_new (&o);
-  CHECK_EQ (gq_tls12_start (p->c->t), GQ_OK);
+  CHECK_EQ (gq_tls12_start (p->c->t, ENOW (p->c)), GQ_OK);
   no_groups (p->c->q[0].d, p->c->q[0].n);
   CHECK_EQ (deliver (p->c, p->s, 0), GQ_OK);
   CHECK_EQ (ske_group (&p->s->q[0]), GQ_GROUP_SECP256R1);
@@ -1361,7 +1367,7 @@ test_groups (void)
   o.sgroups = g_x25519;
   o.n_sgroups = 1;
   p = pair_new (&o);
-  CHECK_EQ (gq_tls12_start (p->c->t), GQ_OK);
+  CHECK_EQ (gq_tls12_start (p->c->t, ENOW (p->c)), GQ_OK);
   no_groups (p->c->q[0].d, p->c->q[0].n);
   CHECK (deliver (p->c, p->s, 0) < 0);
   CHECK_EQ (p->s->alert, GQ_ALERT_HANDSHAKE_FAILURE);
@@ -1369,7 +1375,7 @@ test_groups (void)
 
   /* The ticket is for a full handshake with the default groups.  */
   CHECK_EQ (gq_ticket_keys_new (&keys), GQ_OK);
-  fake_now = 1000000000000ull;
+  fake_now = tst_now_ns () / 1000000;
   memset (&o, 0, sizeof o);
   o.keys = keys;
   o.now = now_fn;
@@ -1396,7 +1402,7 @@ test_groups (void)
   o.now = now_fn;
   o.resume = &sess;
   p = pair_new (&o);
-  CHECK_EQ (gq_tls12_start (p->c->t), GQ_OK);
+  CHECK_EQ (gq_tls12_start (p->c->t, ENOW (p->c)), GQ_OK);
   wrong_group (p->c->q[0].d, p->c->q[0].n);
   CHECK_EQ (deliver (p->c, p->s, 0), GQ_OK);
   CHECK_EQ (p->s->alert, -1);
@@ -1405,7 +1411,7 @@ test_groups (void)
   /* ... but the same hello without a ticket is refused.  */
   o.resume = NULL;
   p = pair_new (&o);
-  CHECK_EQ (gq_tls12_start (p->c->t), GQ_OK);
+  CHECK_EQ (gq_tls12_start (p->c->t, ENOW (p->c)), GQ_OK);
   wrong_group (p->c->q[0].d, p->c->q[0].n);
   CHECK (deliver (p->c, p->s, 0) < 0);
   CHECK_EQ (p->s->alert, GQ_ALERT_HANDSHAKE_FAILURE);
@@ -1495,7 +1501,7 @@ adopted_case (void (*mut) (struct item *it))
   gq_wbuf_init (&w, buf, sizeof buf);
   gq_tls12_build_client_hello (&w, &cp);
   CHECK_EQ (gq_wbuf_status (&w), GQ_OK);
-  CHECK_EQ (gq_tls12_client_adopt (p->c->t, buf, w.len), GQ_OK);
+  CHECK_EQ (gq_tls12_client_adopt (p->c->t, buf, w.len, ENOW (p->c)), GQ_OK);
   /* The server answers the same bytes.  */
   p->c->nq = 1;
   p->c->q[0].ccs = 0;
@@ -1558,23 +1564,23 @@ test_state_machine (void)
   p = pair_new (&o);
   CHECK_EQ (run (p, 0), GQ_OK);
   b = hr; l = 4;
-  CHECK (gq_tls12_feed (p->c->t, &b, &l) < 0);
+  CHECK (gq_tls12_feed (p->c->t, &b, &l, ENOW (p->c)) < 0);
   CHECK_EQ (p->c->alert, GQ_ALERT_NO_RENEGOTIATION);
   CHECK (gq_tls12_is_failed (p->c->t));
-  CHECK (gq_tls12_feed (p->c->t, &b, &l) < 0);	/* And it stays failed.  */
+  CHECK (gq_tls12_feed (p->c->t, &b, &l, ENOW (p->c)) < 0);	/* And it stays failed.  */
   pair_free (p);
 
   p = pair_new (&o);
   CHECK_EQ (run (p, 0), GQ_OK);
   hr[0] = GQ_HS_CLIENT_HELLO;
   b = hr; l = 4;
-  CHECK (gq_tls12_feed (p->s->t, &b, &l) < 0);
+  CHECK (gq_tls12_feed (p->s->t, &b, &l, ENOW (p->s)) < 0);
   CHECK_EQ (p->s->alert, GQ_ALERT_NO_RENEGOTIATION);
   pair_free (p);
 
   /* ChangeCipherSpec too early.  */
   p = pair_new (&o);
-  CHECK_EQ (gq_tls12_start (p->c->t), GQ_OK);
+  CHECK_EQ (gq_tls12_start (p->c->t, ENOW (p->c)), GQ_OK);
   CHECK_EQ (deliver (p->c, p->s, 0), GQ_OK);
   CHECK (gq_tls12_change_cipher_spec (p->s->t) < 0);
   CHECK_EQ (p->s->alert, GQ_ALERT_UNEXPECTED_MESSAGE);
@@ -1589,7 +1595,7 @@ test_state_machine (void)
 
   /* A message that straddles the ChangeCipherSpec.  */
   p = pair_new (&o);
-  CHECK_EQ (gq_tls12_start (p->c->t), GQ_OK);
+  CHECK_EQ (gq_tls12_start (p->c->t, ENOW (p->c)), GQ_OK);
   CHECK_EQ (deliver (p->c, p->s, 0), GQ_OK);
   CHECK_EQ (deliver (p->s, p->c, 0), GQ_OK);
   /* The client's flight: CKE, CCS, Finished.  Give the server half of the
@@ -1598,7 +1604,7 @@ test_state_machine (void)
     const uint8_t *d = p->c->q[0].d;
     size_t half = p->c->q[0].n / 2;
 
-    CHECK_EQ (gq_tls12_feed (p->s->t, &d, &half), GQ_OK);
+    CHECK_EQ (gq_tls12_feed (p->s->t, &d, &half, ENOW (p->s)), GQ_OK);
     CHECK (gq_tls12_change_cipher_spec (p->s->t) < 0);
     CHECK_EQ (p->s->alert, GQ_ALERT_UNEXPECTED_MESSAGE);
   }
@@ -1610,14 +1616,14 @@ test_state_machine (void)
     uint8_t big[4] = { GQ_HS_CLIENT_HELLO, 0x10, 0, 0 };
 
     b = big; l = 4;
-    CHECK (gq_tls12_feed (p->s->t, &b, &l) < 0);
+    CHECK (gq_tls12_feed (p->s->t, &b, &l, ENOW (p->s)) < 0);
     CHECK_EQ (p->s->alert, GQ_ALERT_ILLEGAL_PARAMETER);
   }
   pair_free (p);
 
   /* A tampered Finished is refused with decrypt_error, on both sides.  */
   p = pair_new (&o);
-  CHECK_EQ (gq_tls12_start (p->c->t), GQ_OK);
+  CHECK_EQ (gq_tls12_start (p->c->t, ENOW (p->c)), GQ_OK);
   CHECK_EQ (deliver (p->c, p->s, 0), GQ_OK);
   CHECK_EQ (deliver (p->s, p->c, 0), GQ_OK);
   CHECK_EQ (p->c->nq, 3);
@@ -1627,7 +1633,7 @@ test_state_machine (void)
   pair_free (p);
 
   p = pair_new (&o);
-  CHECK_EQ (gq_tls12_start (p->c->t), GQ_OK);
+  CHECK_EQ (gq_tls12_start (p->c->t, ENOW (p->c)), GQ_OK);
   CHECK_EQ (deliver (p->c, p->s, 0), GQ_OK);
   CHECK_EQ (deliver (p->s, p->c, 0), GQ_OK);
   CHECK_EQ (deliver (p->c, p->s, 0), GQ_OK);
@@ -1678,7 +1684,7 @@ test_fuzz (void)
       int r, round;
 
       /* Alternate which flight of the handshake is damaged.  */
-      r = gq_tls12_start (p->c->t);
+      r = gq_tls12_start (p->c->t, ENOW (p->c));
       CHECK_EQ (r, GQ_OK);
       for (round = 0; round < 3 && r == GQ_OK; round++)
         {
@@ -1701,9 +1707,9 @@ test_fuzz (void)
 
         for (k = 0; k < sizeof junk; k++)
           junk[k] = (uint8_t) rnd32 ();
-        (void) gq_tls12_feed (p->c->t, &b, &l);
+        (void) gq_tls12_feed (p->c->t, &b, &l, ENOW (p->c));
         b = junk; l = sizeof junk;
-        (void) gq_tls12_feed (p->s->t, &b, &l);
+        (void) gq_tls12_feed (p->s->t, &b, &l, ENOW (p->s));
         (void) gq_tls12_change_cipher_spec (p->c->t);
         (void) gq_tls12_change_cipher_spec (p->s->t);
       }
@@ -1725,7 +1731,7 @@ test_fuzz (void)
       junk[1] = 0;
       junk[2] = 0;
       junk[3] = (uint8_t) (l - 4);
-      (void) gq_tls12_feed (p->s->t, &b, &l);
+      (void) gq_tls12_feed (p->s->t, &b, &l, ENOW (p->s));
       pair_free (p);
     }
 }
@@ -1800,7 +1806,7 @@ test_config (void)
     const uint8_t *b = tp;
     size_t l = 1;
 
-    CHECK_EQ (gq_tls12_feed (t, &b, &l), GQ_ERR_INVAL);
+    CHECK_EQ (gq_tls12_feed (t, &b, &l, tst_now_ns ()), GQ_ERR_INVAL);
     CHECK_EQ (gq_tls12_change_cipher_spec (t), GQ_ERR_INVAL);
     CHECK_EQ (gq_tls12_export (t, "EXPORTER-x", NULL, 0, (uint8_t *) &l, 1),
               GQ_ERR_INVAL);

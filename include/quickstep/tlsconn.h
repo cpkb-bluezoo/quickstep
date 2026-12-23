@@ -106,12 +106,13 @@ int gq_tlsconn_server_new (gq_tlsconn **out,
 void gq_tlsconn_free (gq_tlsconn *c);
 
 /* Send the ClientHello (clients only).  */
-int gq_tlsconn_start (gq_tlsconn *c);
+int gq_tlsconn_start (gq_tlsconn *c, uint64_t now_ns);
 
 /* Feed bytes read from the transport.  All of them are consumed; a
    partial record is held internally.  Returns GQ_OK or a negative status
    after which the connection is closed.  */
-int gq_tlsconn_receive (gq_tlsconn *c, const uint8_t *data, size_t len);
+int gq_tlsconn_receive (gq_tlsconn *c, const uint8_t *data, size_t len,
+                        uint64_t now_ns);
 
 /* Send application data (allowed once connected).  */
 int gq_tlsconn_send (gq_tlsconn *c, const uint8_t *data, size_t len);

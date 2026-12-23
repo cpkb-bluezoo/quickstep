@@ -337,11 +337,15 @@ int gqb_trust_add_pem (gqb_trust *t, const void *pem, size_t len);
    GQ_ERR_CERT if it cannot be read.  */
 int gqb_trust_add_der (gqb_trust *t, const void *der, size_t len);
 
-/* Validate the N DER certificates of CHAIN (1 to 32, the leaf first).  GQ_OK
+/* Validate the N DER certificates of CHAIN (1 to 32, the leaf first) at the
+   time NOW_S (seconds since the epoch): the backend must not read a clock,
+   so it turns off its own time checks and compares the validity period of
+   every certificate of the chain, and of the trust anchor it ends at, with
+   NOW_S, reporting GQ_CERT_EXPIRED for one that is outside it.  GQ_OK
    if the chain is valid, GQ_ERR_CERT otherwise, or GQ_ERR_NOMEM; *WHY says
    which, as trust.h defines the reasons.  */
 int gqb_trust_verify (const gqb_trust *t, const gq_slice *chain, size_t n,
                       const char *hostname, enum gq_cert_purpose purpose,
-                      enum gq_cert_error *why);
+                      uint64_t now_s, enum gq_cert_error *why);
 
 #endif /* QUICKSTEP_BACKEND_H */

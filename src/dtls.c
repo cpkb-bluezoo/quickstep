@@ -84,7 +84,8 @@ struct flight
   unsigned sent_head;
   int explicit_ack;		/* Only an ACK completes it.  */
   int ku;			/* Carries our KeyUpdate.  */
-  unsigned rto, retries;
+  unsigned retries;
+  uint64_t rto;			/* Nanoseconds.  */
   uint64_t deadline, last_tx;
 };
 
@@ -93,7 +94,8 @@ struct gq_dtls
   gq_tls *tls;
   int server;
   gq_dtls_events ev;
-  unsigned mtu, rto0, max_rto, max_retx;
+  unsigned mtu, max_retx;
+  uint64_t rto0, max_rto;	/* Nanoseconds.  */
   uint64_t rekey_after;
   uint64_t now;
   int connected, closed, alert_sent, in_receive;
@@ -702,8 +704,9 @@ dtls_alloc (const gq_dtls_events *ev, const gq_dtls_params *p, int server,
   c->mtu = mtu;
   c->server = server;
   c->ev = *ev;
-  c->rto0 = p && p->rto_ms ? p->rto_ms : 1000;
-  c->max_rto = p && p->max_rto_ms ? p->max_rto_ms : 60000;
+  c->rto0 = (p && p->rto_ms ? p->rto_ms : 1000) * (uint64_t) 1000000;
+  c->max_rto = (p && p->max_rto_ms ? p->max_rto_ms : 60000)
+               * (uint64_t) 1000000;
   c->max_retx = p && p->max_retransmits ? p->max_retransmits : 6;
   c->rekey_after = p && p->rekey_records ? p->rekey_records
                                          : GQ_DTLS_REKEY_ADVISED;
@@ -868,7 +871,7 @@ on_msg (void *u, unsigned type, gq_slice msg)
 
   (void) type;
   fl_implicit (c);		/* The peer's next message answers our flight.  */
-  r = gq_tls_feed (c->tls, x->level, &p, &l);
+  r = gq_tls_feed (c->tls, x->level, &p, &l, c->now);
   if (r != GQ_OK)
     {
       /* A cleartext message the engine took no harm from is discarded
@@ -1099,7 +1102,7 @@ gq_dtls_start (gq_dtls *c, uint64_t now)
   if (c == NULL || c->server || c->closed || c->in_receive)
     return GQ_ERR_INVAL;
   c->now = now;
-  r = gq_tls_start (c->tls);
+  r = gq_tls_start (c->tls, now);
   if (r != GQ_OK)
     {
       fail (c, r, gq_tls_alert (c->tls));

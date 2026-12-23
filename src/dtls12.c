@@ -72,7 +72,8 @@ struct flight
   unsigned n_msg;
   struct fitem item[FL_ITEMS];
   unsigned n_item, sent_items;
-  unsigned rto, retries;
+  unsigned retries;
+  uint64_t rto;			/* Nanoseconds.  */
   uint64_t deadline, last_tx;
 };
 
@@ -81,7 +82,8 @@ struct gq_dtls12
   gq_tls12 *tls;
   int server;
   gq_dtls_events ev;
-  unsigned mtu, rto0, max_rto, max_retx;
+  unsigned mtu, max_retx;
+  uint64_t rto0, max_rto;	/* Nanoseconds.  */
   uint64_t now;
   int connected, closed, alert_sent, in_receive;
   int status;
@@ -440,8 +442,9 @@ alloc12 (const gq_dtls_events *ev, const gq_dtls_params *p, int server,
   c->mtu = mtu;
   c->server = server;
   c->ev = *ev;
-  c->rto0 = p && p->rto_ms ? p->rto_ms : 1000;
-  c->max_rto = p && p->max_rto_ms ? p->max_rto_ms : 60000;
+  c->rto0 = (p && p->rto_ms ? p->rto_ms : 1000) * (uint64_t) 1000000;
+  c->max_rto = (p && p->max_rto_ms ? p->max_rto_ms : 60000)
+               * (uint64_t) 1000000;
   c->max_retx = p && p->max_retransmits ? p->max_retransmits : 6;
   gq_dtls12_epoch_plain (&c->wr0);
   gq_dtls12_epoch_plain (&c->rd0);
@@ -619,7 +622,7 @@ on_msg (void *u, unsigned type, gq_slice msg)
   /* The peer's next message answers our flight (a final one stays).  */
   if (c->fl.active && !c->fl.final)
     c->fl.superseded = 1;
-  r = gq_tls12_feed (c->tls, &p, &l);
+  r = gq_tls12_feed (c->tls, &p, &l, c->now);
   if (r != GQ_OK)
     {
       /* A cleartext message the engine took no harm from is discarded
@@ -789,7 +792,7 @@ gq_dtls12_start (gq_dtls12 *c, uint64_t now)
   if (c == NULL || c->server || c->closed || c->in_receive)
     return GQ_ERR_INVAL;
   c->now = now;
-  r = gq_tls12_start (c->tls);
+  r = gq_tls12_start (c->tls, now);
   if (r != GQ_OK)
     {
       fail (c, r, gq_tls12_alert (c->tls));
@@ -810,7 +813,7 @@ gq_dtls12_client_adopt (gq_dtls12 *c, const uint8_t *hello, size_t len,
   if (c == NULL || c->server || c->closed || c->in_receive)
     return GQ_ERR_INVAL;
   c->now = now;
-  r = gq_tls12_client_adopt (c->tls, hello, len);
+  r = gq_tls12_client_adopt (c->tls, hello, len, now);
   if (r == GQ_OK)
     r = fl_add_msg (c, hello, len);
   if (r != GQ_OK)

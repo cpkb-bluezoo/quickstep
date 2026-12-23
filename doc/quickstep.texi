@@ -108,6 +108,7 @@ Please report bugs, including documentation bugs, to
 * Trust::                 X.509 behind an interface.
 * Key exchange and signatures::  The @file{kx.h} and @file{sign.h} facades.
 * The push-parser contract::  How every parser and engine takes input.
+* Time::                  The caller supplies the time of every call.
 * Source layout::         Where things are.
 * Testing::               Unit, simulated and interop tests.
 @end menu
@@ -431,6 +432,40 @@ input in, receive events out through a sink structure of callbacks, with
 explicit state enumerations.  The caller pumps them.  No engine performs
 I/O.
 
+@node Time
+@section Time: supplied by the caller
+@cindex time
+@cindex clock
+
+The library does not read a clock.  Every call that takes input or moves a
+timer takes the time as its last argument, as @var{now_ns}: nanoseconds
+since the Unix epoch, on a clock that does not go backwards, the same clock
+in every call and for every connection.  A framework makes one from the wall
+time at its start and its monotonic clock after it.  It decides what the
+time is, and a simulation or a test decides it for the library.
+
+The one number does every job the library has for a time.  It runs the
+retransmission timers of DTLS and the idle and loss timers of QUIC; it ages
+tickets, cookies and tokens; and it is the moment at which a certificate
+must be valid, so a chain is checked against the time of the call and never
+against a system clock.  A time of 0, which an application that forgot it
+passes, is before every certificate began: nothing is trusted, and the
+handshake fails.
+
+The TLS engines (@code{gq_tls}, @code{gq_tls12}) and the connections built on
+them (@code{gq_tlsconn}, @code{gq_tls12conn}, @code{gq_tlsauto}) take it in
+@code{start} and in every @code{feed} or @code{receive}; the DTLS
+associations take it in @code{start}, @code{receive} and @code{timeout}, and
+the cookie listeners (@code{gq_dtls_listen}, @code{gq_dtls12_listen},
+@code{gq_dtlsauto_listen}) take it with each datagram, so that a cookie knows
+how old it is.  @code{gq_trust_verify_chain} and @code{gq_dane_verify} take
+the time in seconds, and check the validity period of every certificate,
+including the anchor, against it.
+
+QUIC connections still take their time in microseconds and keep a separate
+@code{wall_seconds} hook for tokens; making them take this nanosecond time
+too is next.
+
 @node Source layout
 @section Source layout
 
@@ -465,7 +500,7 @@ is restricted by @code{-export-symbols-regex '^gq_'}.
 where they exist), and loopback tests that pair engines and connections
 over a simulated network with a virtual clock (loss, reordering,
 duplication, corruption, NAT rebinding).  They are deterministic and use
-no sockets, files, programs or wall clock, so they are fast.
+no sockets, files, programs or system clock, so they are fast.
 
 @command{make check-integration} runs the integration suite in
 @file{integration/}, which uses real I/O and other programs:
@@ -1406,8 +1441,9 @@ no name to check (an IP literal, which is no SNI) says so with
 @code{no_name_check}, or authenticates the peer itself in
 @code{verify_peer}.  Name matching is GnuTLS's: it also accepts the subject
 common name of a certificate that has no DNS subject alternative name, and
-lets an IP literal match a DNS name.  Validity is checked against the
-system clock, not the library's clock hooks.  Revocation is never checked.
+lets an IP literal match a DNS name.  Validity is checked against the time
+of the call (@pxref{Time}), never a system clock.  Revocation is never
+checked.
 
 @heading End of file
 When a read on a TLS byte stream returns 0, call @code{gq_tlsconn_eof} (or
@@ -1425,9 +1461,9 @@ no more than about 2^32 of them per key, so rotate far sooner than that.  A
 DTLS cookie expires two minutes after it was issued, or earlier once two
 rotations have passed, and until then one that was captured can be
 replayed: rotate every minute or so, and route a datagram from an address
-that already has an association to it, not to the listener.  The time is the
-system clock's, not that of the library's clock hooks, so servers that share
-cookie secrets must have clocks within a minute of each other.  Servers behind one address that share a reset key can be made to
+that already has an association to it, not to the listener.  The time is the one
+given to @code{gq_dtls_listen}, so servers that share cookie secrets must
+have clocks within a minute of each other.  Servers behind one address that share a reset key can be made to
 reset each other's connections (RFC 9000 section 21.11) unless the
 connection IDs say which server they belong to, as the load balancer
 encoding of @file{quiclb.h} does.

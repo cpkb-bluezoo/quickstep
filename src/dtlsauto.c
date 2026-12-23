@@ -291,7 +291,7 @@ gq_dtlsauto_listen (gq_dtls_cookies *ck, const gq_tls_server_config *config,
                     unsigned versions, const uint8_t *binding,
                     size_t binding_len, const uint8_t *dgram, size_t len,
                     uint8_t *reply, size_t reply_cap, size_t *reply_len,
-                    gq_dtlsauto_prime *prime)
+                    gq_dtlsauto_prime *prime, uint64_t now_ns)
 {
   unsigned v;
   int r;
@@ -309,10 +309,10 @@ gq_dtlsauto_listen (gq_dtls_cookies *ck, const gq_tls_server_config *config,
     v = V12;
   if (v == V13)
     r = gq_dtls_listen (ck, config, binding, binding_len, dgram, len, reply,
-                        reply_cap, reply_len, &prime->p13);
+                        reply_cap, reply_len, &prime->p13, now_ns);
   else if (v == V12)
     r = gq_dtls12_listen (ck, binding, binding_len, dgram, len, reply,
-                          reply_cap, reply_len, &prime->p12);
+                          reply_cap, reply_len, &prime->p12, now_ns);
   else
     {
       if (reply_len)

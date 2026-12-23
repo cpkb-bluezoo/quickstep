@@ -506,7 +506,7 @@ run_server (struct opts *o, gq_tls_server_config *cfg, int fd)
           r = gq_dtlsauto_listen (ck, cfg, o->versions,
                                   (const uint8_t *) &from, fl, buf,
                                   (size_t) n, reply, sizeof reply, &rl,
-                                  &prime);
+                                  &prime, integ_now_ns ());
           if (r == GQ_DTLS_LISTEN_REPLY)
             {
               if (!lose (&st))

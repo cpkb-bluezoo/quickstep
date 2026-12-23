@@ -61,8 +61,8 @@ Testing
   make distcheck          # before every release
 
 make check runs unit tests only (tests/): deterministic, in-process, with
-no sockets, files, child processes or wall clock (the engines take their
-clock as a hook, and the loopback tests run on a virtual one), and fast
+no sockets, files, child processes or system clock (every call takes the
+time, and the loopback tests run on a virtual one), and fast
 enough to run on every change.  Anything that needs real I/O, another
 program, the host's own files or trust store, or the real clock goes in the
 integration suite (integration/), which make check-integration builds and

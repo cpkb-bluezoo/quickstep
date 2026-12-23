@@ -83,8 +83,8 @@ int gq_dtls12_server_new (gq_dtls12 **out, const gq_tls_server_config *config,
 
 void gq_dtls12_free (gq_dtls12 *c);
 
-/* Client: send the ClientHello.  NOW is milliseconds on any monotonic
-   clock the caller keeps.  */
+/* Client: send the ClientHello.  NOW is nanoseconds since the Unix epoch on a
+   clock that does not go backwards, as in dtls.h.  */
 int gq_dtls12_start (gq_dtls12 *c, uint64_t now);
 
 /* Client, instead of gq_dtls12_start: continue from a combined ClientHello

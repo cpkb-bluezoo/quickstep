@@ -142,14 +142,7 @@ static const gq_tls_session *g_resume;
 /* CLIENT and SERVER are the version flags each end is allowed.  */
 /* The engines' wall clock, and the time the session below was received:
    fixed, so that nothing depends on the date.  */
-#define TEST_NOW_MS UINT64_C (1700000000000)
-
-static uint64_t
-test_now_ms (void *user)
-{
-  (void) user;
-  return TEST_NOW_MS;
-}
+#define TEST_NOW_MS (tst_now_ns () / 1000000 + 1000)
 
 static struct net *
 net_new (unsigned client, unsigned server, int front)
@@ -173,7 +166,6 @@ net_new (unsigned client, unsigned server, int front)
   cc.server_name = "example.test";
   cc.trust = fx_trust;
   cc.resume = g_resume;
-  cc.hooks.now_ms = test_now_ms;
   ev.user = &n->s[0];
   CHECK_EQ (gq_dtlsauto_client_new (&n->s[0].a, &cc, &ev, NULL, client),
             GQ_OK);
@@ -184,7 +176,6 @@ net_new (unsigned client, unsigned server, int front)
   creds.key = fx_ec.key;
   memset (&n->sc, 0, sizeof n->sc);
   n->sc.credentials = creds;
-  n->sc.hooks.now_ms = test_now_ms;
   ev.user = &n->s[1];
   n->sev = ev;
   n->sver = server;
@@ -215,7 +206,7 @@ front_door (struct net *n, const uint8_t *d, size_t len)
   gq_dtlsauto_prime prime;
   int r = gq_dtlsauto_listen (n->ck, &n->sc, n->sver, binding,
                               sizeof binding - 1, d, len, reply,
-                              sizeof reply, &rl, &prime);
+                              sizeof reply, &rl, &prime, tst_ms_to_ns (n->now));
 
   if (r == GQ_DTLS_LISTEN_REPLY)
     {
@@ -235,7 +226,7 @@ front_door (struct net *n, const uint8_t *d, size_t len)
       n->accepts++;
       CHECK_EQ (gq_dtlsauto_server_new (&n->s[1].a, &n->sc, &n->sev, NULL,
                                         n->sver, &prime), GQ_OK);
-      gq_dtlsauto_receive (n->s[1].a, d, len, n->now);
+      gq_dtlsauto_receive (n->s[1].a, d, len, tst_ms_to_ns (n->now));
     }
   else
     {
@@ -270,8 +261,8 @@ run (struct net *n, uint64_t limit)
         }
       for (i = 0; i < 2; i++)
         {
-          uint64_t d = n->s[i].raw ? gq_dtls12_deadline (n->s[i].raw)
-                       : n->s[i].a ? gq_dtlsauto_deadline (n->s[i].a) : 0;
+          uint64_t d = n->s[i].raw ? tst_dl_ms (gq_dtls12_deadline (n->s[i].raw))
+                       : n->s[i].a ? tst_dl_ms (gq_dtlsauto_deadline (n->s[i].a)) : 0;
 
           if (d && (kind == 0 || d < best))
             {
@@ -291,16 +282,16 @@ run (struct net *n, uint64_t limit)
                    (size_t) (n->nq - bi - 1) * sizeof n->q[0]);
           n->nq--;
           if (n->s[p.to].raw)
-            gq_dtls12_receive (n->s[p.to].raw, p.data, p.len, n->now);
+            gq_dtls12_receive (n->s[p.to].raw, p.data, p.len, tst_ms_to_ns (n->now));
           else if (n->s[p.to].a)
-            gq_dtlsauto_receive (n->s[p.to].a, p.data, p.len, n->now);
+            gq_dtlsauto_receive (n->s[p.to].a, p.data, p.len, tst_ms_to_ns (n->now));
           else if (p.to == 1 && n->ck)
             front_door (n, p.data, p.len);
         }
       else if (n->s[kind - 2].raw)
-        gq_dtls12_timeout (n->s[kind - 2].raw, n->now);
+        gq_dtls12_timeout (n->s[kind - 2].raw, tst_ms_to_ns (n->now));
       else
-        gq_dtlsauto_timeout (n->s[kind - 2].a, n->now);
+        gq_dtlsauto_timeout (n->s[kind - 2].a, tst_ms_to_ns (n->now));
     }
 }
 
@@ -336,7 +327,7 @@ one (unsigned client, unsigned server, int front, int lose, unsigned want)
   struct net *n = net_new (client, server, front);
 
   n->lose_every = lose;
-  CHECK_EQ (gq_dtlsauto_start (n->s[0].a, n->now), GQ_OK);
+  CHECK_EQ (gq_dtlsauto_start (n->s[0].a, tst_ms_to_ns (n->now)), GQ_OK);
   run (n, 120000);
   if (want)
     {
@@ -366,7 +357,7 @@ sentinel (unsigned client, int expect_refused)
   n->sc.tls13_sentinel = 1;
   CHECK_EQ (gq_dtls12_server_new (&n->s[1].raw, &n->sc, &ev, NULL, NULL),
             GQ_OK);
-  CHECK_EQ (gq_dtlsauto_start (n->s[0].a, n->now), GQ_OK);
+  CHECK_EQ (gq_dtlsauto_start (n->s[0].a, tst_ms_to_ns (n->now)), GQ_OK);
   run (n, 60000);
   if (expect_refused)
     {
@@ -452,12 +443,12 @@ fragmented_classify (unsigned client, unsigned want)
   struct net *n = net_new (client, BOTH, 0);
   int i, count;
 
-  CHECK_EQ (gq_dtlsauto_start (n->s[0].a, n->now), GQ_OK);
+  CHECK_EQ (gq_dtlsauto_start (n->s[0].a, tst_ms_to_ns (n->now)), GQ_OK);
   count = padded_hello (n, 1500, 600, d, l);
   CHECK (count >= 3 && count <= 8);
   for (i = 0; i < count; i++)
     {
-      gq_dtlsauto_receive (n->s[1].a, d[i], l[i], n->now);
+      gq_dtlsauto_receive (n->s[1].a, d[i], l[i], tst_ms_to_ns (n->now));
       /* Undecided, however many fragments are in, until the last.  */
       if (i + 1 < count)
         CHECK_EQ (gq_dtlsauto_version (n->s[1].a), 0);

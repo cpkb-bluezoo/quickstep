@@ -57,6 +57,7 @@ enum role { ROLE_CLIENT = 1, ROLE_SERVER };
 struct gq_tls
 {
   enum role role;
+  uint64_t now_ns;		/* The time of the call in progress.  */
   gq_tls_config cfg;		/* Client config; parts reused by servers.  */
   gq_tls_server_config scfg;
   gq_tls_sink sink;

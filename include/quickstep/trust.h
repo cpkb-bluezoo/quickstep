@@ -95,15 +95,19 @@ enum gq_cert_purpose
    applies to servers only; HOSTNAME is ignored for GQ_PURPOSE_CLIENT.  */
 int gq_trust_verify_chain_for (const gq_trust *trust, const gq_slice *chain,
                                size_t n, const char *hostname,
-                               enum gq_cert_purpose purpose,
+                               enum gq_cert_purpose purpose, uint64_t now_s,
                                enum gq_cert_error *why);
 
 /* Validate CHAIN (N DER certificates, leaf first).  HOSTNAME may be NULL
    to skip name checking (for example for a client certificate, or where
-   the caller pins by other means).  Returns GQ_OK if the chain is valid,
-   GQ_ERR_CERT otherwise with *WHY (if non-NULL) set to the reason.  */
+   the caller pins by other means).  NOW_S is the time, in seconds since the
+   epoch, that every certificate of the chain, and the anchor it ends at, has
+   to be valid at: the library reads no clock of its own, so the caller says
+   what time it is (a certificate not yet valid, or expired, at NOW_S is
+   GQ_CERT_EXPIRED).  Returns GQ_OK if the chain is valid, GQ_ERR_CERT
+   otherwise with *WHY (if non-NULL) set to the reason.  */
 int gq_trust_verify_chain (const gq_trust *trust, const gq_slice *chain,
-                           size_t n, const char *hostname,
+                           size_t n, const char *hostname, uint64_t now_s,
                            enum gq_cert_error *why);
 
 #ifdef __cplusplus

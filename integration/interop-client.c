@@ -244,8 +244,8 @@ struct conn
   gq_tlsauto *u;
 };
 
-#define C_START(c) gq_tlsauto_start ((c).u)
-#define C_RECV(c, d, n) gq_tlsauto_receive ((c).u, d, n)
+#define C_START(c) gq_tlsauto_start ((c).u, integ_now_ns ())
+#define C_RECV(c, d, n) gq_tlsauto_receive ((c).u, d, n, integ_now_ns ())
 #define C_SEND(c, d, n) gq_tlsauto_send ((c).u, d, n)
 #define C_CLOSE(c) gq_tlsauto_close ((c).u)
 

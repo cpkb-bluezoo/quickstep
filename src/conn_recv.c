@@ -291,7 +291,8 @@ crypto_deliver (void *user, uint64_t off, const uint8_t *data, size_t len,
   (void) fin;
   if (n == 0)
     return 0;
-  r = gq_tls_feed (u->c->tls, u->level, &p, &n);
+  r = gq_tls_feed (u->c->tls, u->level, &p, &n,
+                   conn_wall_seconds (u->c) * 1000000000u);
   if (r < 0)
     {
       int alert = gq_tls_alert (u->c->tls);

@@ -227,7 +227,7 @@ verify (const gq_tlsa *recs, size_t nr, const struct der *const *chain,
   for (i = 0; i < n; i++)
     c[i] = sl (&chain[i]->cert);
   why_g = GQ_CERT_OK;
-  return gq_dane_verify (recs, nr, c, n, trust, name, matched, &why_g);
+  return gq_dane_verify (recs, nr, c, n, trust, name, tst_now_s (), matched, &why_g);
 }
 
 static gq_trust *
@@ -455,18 +455,18 @@ main (void)
   /* What a caller gets wrong.  */
   r[0] = rec (3, GQ_TLSA_CERT, GQ_TLSA_SHA256, &dleaf, b1);
   CHECK_EQ (gq_dane_verify (NULL, 1, &(gq_slice) { dleaf.cert.data,
-                            dleaf.cert.size }, 1, NULL, NULL, NULL, NULL),
+                            dleaf.cert.size }, 1, NULL, NULL, tst_now_s (), NULL, NULL),
             GQ_ERR_INVAL);
   CHECK_EQ (gq_dane_verify (r, 0, &(gq_slice) { dleaf.cert.data,
-                            dleaf.cert.size }, 1, NULL, NULL, NULL, NULL),
+                            dleaf.cert.size }, 1, NULL, NULL, tst_now_s (), NULL, NULL),
             GQ_ERR_INVAL);
-  CHECK_EQ (gq_dane_verify (r, 1, NULL, 1, NULL, NULL, NULL, NULL),
-            GQ_ERR_INVAL);
-  CHECK_EQ (gq_dane_verify (r, 1, &(gq_slice) { dleaf.cert.data,
-                            dleaf.cert.size }, 0, NULL, NULL, NULL, NULL),
+  CHECK_EQ (gq_dane_verify (r, 1, NULL, 1, NULL, NULL, tst_now_s (), NULL, NULL),
             GQ_ERR_INVAL);
   CHECK_EQ (gq_dane_verify (r, 1, &(gq_slice) { dleaf.cert.data,
-                            dleaf.cert.size }, 33, NULL, NULL, NULL, NULL),
+                            dleaf.cert.size }, 0, NULL, NULL, tst_now_s (), NULL, NULL),
+            GQ_ERR_INVAL);
+  CHECK_EQ (gq_dane_verify (r, 1, &(gq_slice) { dleaf.cert.data,
+                            dleaf.cert.size }, 33, NULL, NULL, tst_now_s (), NULL, NULL),
             GQ_ERR_INVAL);
 
   gq_trust_free (with_ca);

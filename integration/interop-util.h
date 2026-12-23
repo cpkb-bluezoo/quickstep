@@ -25,11 +25,23 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include <gnutls/gnutls.h>
 #include <gnutls/x509.h>
 
 #include <quickstep/frame.h>
+
+/* The time, as the library takes it: nanoseconds since the Unix epoch.  These
+   programs are applications, and the application is what reads the clock.  */
+static inline uint64_t
+integ_now_ns (void)
+{
+  struct timespec ts;
+
+  clock_gettime (CLOCK_REALTIME, &ts);
+  return (uint64_t) ts.tv_sec * 1000000000u + (uint64_t) ts.tv_nsec;
+}
 
 /* PEM certificate file to DER slices.  */
 static int

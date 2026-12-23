@@ -208,6 +208,7 @@ accept_chain (void *u, const gq_slice *chain, size_t n, const char *name)
 
 struct opts
 {
+  uint64_t start_ms;		/* Where the virtual clock starts (default 1000).  */
   struct ident *server_id;
   const gq_slice *chain;	/* Its whole chain, if longer than one.  */
   size_t n_chain;
@@ -248,7 +249,7 @@ net_new (const struct opts *o)
   int i;
 
   n->latency = 10;
-  n->now = 1000;
+  n->now = o->start_ms ? o->start_ms : 1000;
   for (i = 0; i < 2; i++)
     {
       n->s[i].net = n;
@@ -337,7 +338,7 @@ front_door (struct net *n, const uint8_t *d, size_t len)
   gq_tls_dtls_prime prime;
   int r = gq_dtls_listen (n->ck, &n->sc, (const uint8_t *) n->binding,
                           strlen (n->binding), d, len, reply, sizeof reply,
-                          &rl, &prime);
+                          &rl, &prime, tst_ms_to_ns (n->now));
 
   if (r == GQ_DTLS_LISTEN_REPLY)
     {
@@ -360,7 +361,7 @@ front_door (struct net *n, const uint8_t *d, size_t len)
       n->accepts++;
       CHECK_EQ (gq_dtls_server_new (&n->s[1].d, &n->sc, &n->sev, &n->sparams,
                                     &prime), GQ_OK);
-      gq_dtls_receive (n->s[1].d, d, len, n->now);
+      gq_dtls_receive (n->s[1].d, d, len, tst_ms_to_ns (n->now));
     }
   else
     {
@@ -398,7 +399,7 @@ run (struct net *n, uint64_t limit)
         }
       for (i = 0; i < 2; i++)
         {
-          uint64_t d = n->s[i].d ? gq_dtls_deadline (n->s[i].d) : 0;
+          uint64_t d = n->s[i].d ? tst_dl_ms (gq_dtls_deadline (n->s[i].d)) : 0;
 
           if (d && (kind == 0 || d < best))
             {
@@ -419,12 +420,12 @@ run (struct net *n, uint64_t limit)
           n->nq--;
           n->delivered++;
           if (n->s[p.to].d)
-            gq_dtls_receive (n->s[p.to].d, p.data, p.len, n->now);
+            gq_dtls_receive (n->s[p.to].d, p.data, p.len, tst_ms_to_ns (n->now));
           else if (p.to == 1 && n->ck)
             front_door (n, p.data, p.len);
         }
       else
-        gq_dtls_timeout (n->s[kind - 2].d, n->now);
+        gq_dtls_timeout (n->s[kind - 2].d, tst_ms_to_ns (n->now));
     }
   return n->now - start;
 }
@@ -433,7 +434,7 @@ run (struct net *n, uint64_t limit)
 static int
 handshake (struct net *n, uint64_t limit)
 {
-  CHECK_EQ (gq_dtls_start (n->s[0].d, n->now), GQ_OK);
+  CHECK_EQ (gq_dtls_start (n->s[0].d, tst_ms_to_ns (n->now)), GQ_OK);
   run (n, limit);
   return n->s[0].connected && n->s[1].connected;
 }
@@ -680,14 +681,14 @@ test_timeout (void)
   memset (&o, 0, sizeof o);
   o.no_server = 1;
   n = net_new (&o);
-  CHECK_EQ (gq_dtls_start (n->s[0].d, n->now), GQ_OK);
+  CHECK_EQ (gq_dtls_start (n->s[0].d, tst_ms_to_ns (n->now)), GQ_OK);
   prev = n->now;
-  while ((t = gq_dtls_deadline (n->s[0].d)) != 0 && k < 8)
+  while ((t = tst_dl_ms (gq_dtls_deadline (n->s[0].d))) != 0 && k < 8)
     {
       gaps[k++] = t - prev;
       prev = t;
       n->now = t;
-      if (gq_dtls_timeout (n->s[0].d, t) == GQ_ERR_TIMEOUT)
+      if (gq_dtls_timeout (n->s[0].d, tst_ms_to_ns (t)) == GQ_ERR_TIMEOUT)
         break;
     }
   CHECK_EQ (k, 7);
@@ -761,6 +762,7 @@ test_resumption (void)
   net_free (n);
 
   o.resume = &sess;
+  o.start_ms = 100000;		/* Later than the ticket was issued.  */
   n = net_new (&o);
   CHECK (handshake (n, 20000));
   run (n, 20000);
@@ -950,7 +952,7 @@ test_noise (void)
       /* Half of them start like DTLS records.  */
       if (i & 1)
         junk[0] = (i & 2) ? 0x2c | (i & 3) : (i & 4) ? 22 : 26;
-      gq_dtls_receive (n->s[i & 1].d, junk, len, n->now);
+      gq_dtls_receive (n->s[i & 1].d, junk, len, tst_ms_to_ns (n->now));
     }
   CHECK_EQ (n->s[0].closed + n->s[1].closed, 0);
   exchange (n, 3, 1);
@@ -959,7 +961,7 @@ test_noise (void)
   /* Before the handshake: same noise at a server that has seen nothing, and
      at a client waiting for the ServerHello.  */
   n = net_new (&o);
-  gq_dtls_start (n->s[0].d, n->now);
+  gq_dtls_start (n->s[0].d, tst_ms_to_ns (n->now));
   for (i = 0; i < 1500; i++)
     {
       size_t len = 1 + (st >> 9) % sizeof junk;
@@ -976,7 +978,7 @@ test_noise (void)
           memset (junk + 3, 0, 8);
           junk[11] = 0; junk[12] = (uint8_t) (len > 13 ? len - 13 : 0);
         }
-      gq_dtls_receive (n->s[(i >> 1) & 1].d, junk, len, n->now);
+      gq_dtls_receive (n->s[(i >> 1) & 1].d, junk, len, tst_ms_to_ns (n->now));
     }
   /* Then the real handshake still works (nothing was closed by noise
      except a forged plaintext alert at the client, which is allowed).  */
@@ -1006,7 +1008,7 @@ test_cookie_handshake (void)
       o.n_cgroups = cases[i].ng;
       o.server_id = &fx_rsa;		/* A big first flight to protect.  */
       n = net_new (&o);
-      CHECK_EQ (gq_dtls_start (n->s[0].d, n->now), GQ_OK);
+      CHECK_EQ (gq_dtls_start (n->s[0].d, tst_ms_to_ns (n->now)), GQ_OK);
       /* Until the cookie comes back, the server holds nothing.  */
       run (n, 20000);
       CHECK_EQ (n->replies, 1);
@@ -1051,7 +1053,7 @@ test_pure_groups (void)
         o.n_sgroups = 1;
         o.server_id = &fx_rsa;
         n = net_new (&o);
-        CHECK_EQ (gq_dtls_start (n->s[0].d, n->now), GQ_OK);
+        CHECK_EQ (gq_dtls_start (n->s[0].d, tst_ms_to_ns (n->now)), GQ_OK);
         run (n, 20000);
         if (cookie)
           {
@@ -1264,13 +1266,13 @@ test_listener (void)
   sc.credentials.key = fx_ec.key;
   CHECK_EQ (gq_dtls_cookies_new (&ck), GQ_OK);
 
-  CHECK_EQ (gq_dtls_start (n->s[0].d, n->now), GQ_OK);
+  CHECK_EQ (gq_dtls_start (n->s[0].d, tst_ms_to_ns (n->now)), GQ_OK);
   ch1_len = take_dgram (n, ch1);
   CHECK (ch1_len > 100 && ch1_len < 700);	/* One small datagram.  */
 
   /* ClientHello1: a reply, smaller than the request, and no state.  */
   CHECK_EQ (gq_dtls_listen (ck, &sc, bind1, sizeof bind1, ch1, ch1_len, reply,
-                            sizeof reply, &rl, &prime), GQ_DTLS_LISTEN_REPLY);
+                            sizeof reply, &rl, &prime, tst_now_ns ()), GQ_DTLS_LISTEN_REPLY);
   CHECK (rl > 0 && rl < ch1_len);
   CHECK_EQ (reply[0], 22);
   /* A ClientHello with a long list of cipher suites (unassigned ones
@@ -1309,11 +1311,11 @@ test_listener (void)
     big[12] = (uint8_t) rl2;
     CHECK_EQ (gq_dtls_listen (ck, &sc, bind1, sizeof bind1, big,
                               ch1_len + extra, reply, sizeof reply, &rl,
-                              &prime), GQ_DTLS_LISTEN_REPLY);
+                              &prime, tst_now_ns ()), GQ_DTLS_LISTEN_REPLY);
     CHECK (rl > 0 && rl < ch1_len + extra);
     /* Restore REPLY for the checks that follow.  */
     CHECK_EQ (gq_dtls_listen (ck, &sc, bind1, sizeof bind1, ch1, ch1_len,
-                              reply, sizeof reply, &rl, &prime),
+                              reply, sizeof reply, &rl, &prime, tst_now_ns ()),
               GQ_DTLS_LISTEN_REPLY);
   }
   /* The same again gives the same answer (stateless, deterministic).  */
@@ -1322,7 +1324,7 @@ test_listener (void)
     size_t al;
 
     CHECK_EQ (gq_dtls_listen (ck, &sc, bind1, sizeof bind1, ch1, ch1_len,
-                              again, sizeof again, &al, &prime),
+                              again, sizeof again, &al, &prime, tst_now_ns ()),
               GQ_DTLS_LISTEN_REPLY);
     CHECK (al == rl && memcmp (again, reply, rl) == 0);
   }
@@ -1332,7 +1334,7 @@ test_listener (void)
     size_t ol;
 
     CHECK_EQ (gq_dtls_listen (ck, &sc, bind2, sizeof bind2, ch1, ch1_len,
-                              other, sizeof other, &ol, &prime),
+                              other, sizeof other, &ol, &prime, tst_now_ns ()),
               GQ_DTLS_LISTEN_REPLY);
     CHECK (ol != rl || memcmp (other, reply, rl) != 0);
   }
@@ -1352,17 +1354,17 @@ test_listener (void)
   }
 
   /* The client answers with ClientHello2.  */
-  CHECK_EQ (gq_dtls_receive (n->s[0].d, reply, rl, n->now), GQ_OK);
+  CHECK_EQ (gq_dtls_receive (n->s[0].d, reply, rl, tst_ms_to_ns (n->now)), GQ_OK);
   ch2_len = take_dgram (n, ch2);
   CHECK (ch2_len > 100);
 
   CHECK_EQ (gq_dtls_listen (ck, &sc, bind1, sizeof bind1, ch2, ch2_len, reply,
-                            sizeof reply, &rl, &prime), GQ_DTLS_LISTEN_ACCEPT);
+                            sizeof reply, &rl, &prime, tst_now_ns ()), GQ_DTLS_LISTEN_ACCEPT);
   CHECK (prime.hrr_len > 40 && prime.group == 0);
   /* From another address the same datagram is no proof of anything: it is
      a new hello, answered with a fresh cookie.  */
   CHECK (gq_dtls_listen (ck, &sc, bind2, sizeof bind2, ch2, ch2_len, reply,
-                         sizeof reply, &rl, &prime) != GQ_DTLS_LISTEN_ACCEPT);
+                         sizeof reply, &rl, &prime, tst_now_ns ()) != GQ_DTLS_LISTEN_ACCEPT);
 
   /* Any change to the random, the suites or the cookie spoils it; changes
      elsewhere (the listener does not judge them) do not.  */
@@ -1385,7 +1387,7 @@ test_listener (void)
         memcpy (copy, ch2, ch2_len);
         copy[i] ^= 0x01;
         r = gq_dtls_listen (ck, &sc, bind1, sizeof bind1, copy, ch2_len,
-                            reply, sizeof reply, &rl, &prime);
+                            reply, sizeof reply, &rl, &prime, tst_now_ns ());
         if (guarded)
           CHECK (r != GQ_DTLS_LISTEN_ACCEPT);
       }
@@ -1394,10 +1396,10 @@ test_listener (void)
   /* One rotation keeps it valid, two do not.  */
   CHECK_EQ (gq_dtls_cookies_rotate (ck), GQ_OK);
   CHECK_EQ (gq_dtls_listen (ck, &sc, bind1, sizeof bind1, ch2, ch2_len, reply,
-                            sizeof reply, &rl, &prime), GQ_DTLS_LISTEN_ACCEPT);
+                            sizeof reply, &rl, &prime, tst_now_ns ()), GQ_DTLS_LISTEN_ACCEPT);
   CHECK_EQ (gq_dtls_cookies_rotate (ck), GQ_OK);
   CHECK (gq_dtls_listen (ck, &sc, bind1, sizeof bind1, ch2, ch2_len, reply,
-                         sizeof reply, &rl, &prime) != GQ_DTLS_LISTEN_ACCEPT);
+                         sizeof reply, &rl, &prime, tst_now_ns ()) != GQ_DTLS_LISTEN_ACCEPT);
 
   /* A ClientHello1 claiming more bytes than the datagram holds (a
      fragment) cannot be judged statelessly: dropped.  */
@@ -1407,7 +1409,7 @@ test_listener (void)
     memcpy (frag, ch1, ch1_len);
     frag[13 + 3] += 1;			/* hs length: one more than present */
     CHECK_EQ (gq_dtls_listen (ck, &sc, bind1, sizeof bind1, frag, ch1_len,
-                              reply, sizeof reply, &rl, &prime),
+                              reply, sizeof reply, &rl, &prime, tst_now_ns ()),
               GQ_DTLS_LISTEN_DROP);
   }
 
@@ -1433,7 +1435,7 @@ test_listener (void)
             junk[13] = 1;
         }
       r = gq_dtls_listen (ck, &sc, bind1, sizeof bind1, junk, len, reply,
-                          sizeof reply, &rl, &prime);
+                          sizeof reply, &rl, &prime, tst_now_ns ());
       CHECK (r == GQ_DTLS_LISTEN_DROP || r == GQ_DTLS_LISTEN_REPLY);
     }
   /* A real handshake datagram flipped byte by byte is dropped or answered,
@@ -1445,15 +1447,15 @@ test_listener (void)
       memcpy (copy, ch1, ch1_len);
       copy[i] ^= 0x10;
       CHECK (gq_dtls_listen (ck, &sc, bind1, sizeof bind1, copy, ch1_len,
-                             reply, sizeof reply, &rl, &prime)
+                             reply, sizeof reply, &rl, &prime, tst_now_ns ())
              != GQ_DTLS_LISTEN_ACCEPT);
     }
 
   /* Bad arguments.  */
   CHECK (gq_dtls_listen (NULL, &sc, bind1, 1, ch1, ch1_len, reply, sizeof reply,
-                         &rl, &prime) < 0);
+                         &rl, &prime, tst_now_ns ()) < 0);
   CHECK (gq_dtls_listen (ck, &sc, bind1, 1, ch1, ch1_len, reply, 100, &rl,
-                         &prime) < 0);
+                         &prime, tst_now_ns ()) < 0);
   gq_dtls_cookies_free (ck);
   net_free (n);
 }
@@ -1520,7 +1522,7 @@ test_spoofed_cleartext_after_handshake (void)
             uint8_t d[64];
             size_t l = spoof_hs (d, 0, 0, k, 0, 0, 5000 + k);
 
-            gq_dtls_receive (n->s[target].d, d, l, n->now);
+            gq_dtls_receive (n->s[target].d, d, l, tst_ms_to_ns (n->now));
           }
         CHECK_EQ (n->s[0].closed, 0);
         CHECK_EQ (n->s[1].closed, 0);
@@ -1560,7 +1562,7 @@ test_spoofed_duplicate_draws_no_flight (void)
   memset (&o, 0, sizeof o);
   n = net_new (&o);
   n->lose = drop_from_server;
-  CHECK_EQ (gq_dtls_start (n->s[0].d, n->now), GQ_OK);
+  CHECK_EQ (gq_dtls_start (n->s[0].d, tst_ms_to_ns (n->now)), GQ_OK);
   run (n, 100);
   CHECK (n->s[1].sent > 0);
   before = n->s[1].sent;
@@ -1569,7 +1571,7 @@ test_spoofed_duplicate_draws_no_flight (void)
       /* Past a quarter of the retransmission timeout each time.  */
       n->now += 400;
       l = spoof_hs (d, 1, 100, 0, 0, 10, 9000 + k);
-      gq_dtls_receive (n->s[1].d, d, l, n->now);
+      gq_dtls_receive (n->s[1].d, d, l, tst_ms_to_ns (n->now));
     }
   CHECK_EQ (n->s[1].sent, before);
   CHECK_EQ (n->s[1].closed, 0);
@@ -1588,7 +1590,7 @@ test_spoofed_duplicate_draws_no_flight (void)
         {
           n->now += 5000;
           l = spoof_hs (d, 1, 100, k % 3, 0, 10, 9100 + k);
-          gq_dtls_receive (n->s[target].d, d, l, n->now);
+          gq_dtls_receive (n->s[target].d, d, l, tst_ms_to_ns (n->now));
         }
       CHECK_EQ (n->s[target].sent, before);
       CHECK_EQ (n->s[0].closed, 0);
@@ -1608,9 +1610,9 @@ test_spoofed_fragments_mid_handshake (void)
   memset (&o, 0, sizeof o);
   n = net_new (&o);
   l = spoof_hs (d, 1, 100, 0, 0, 10, 0);
-  gq_dtls_receive (n->s[1].d, d, l, n->now);
+  gq_dtls_receive (n->s[1].d, d, l, tst_ms_to_ns (n->now));
   l = spoof_hs (d, 1, 101, 0, 10, 10, 1);
-  gq_dtls_receive (n->s[1].d, d, l, n->now + 1);
+  gq_dtls_receive (n->s[1].d, d, l, tst_ms_to_ns (n->now + 1));
   CHECK_EQ (n->s[1].closed, 0);
   /* A genuine handshake still completes: the poisoned message is dropped
      and the client's retransmission starts afresh.  */
@@ -1640,7 +1642,7 @@ test_spoofed_cleartext_ack_of_clienthello (void)
   memset (&o, 0, sizeof o);
   n = net_new (&o);
   n->lose = drop_from_server;
-  CHECK_EQ (gq_dtls_start (n->s[0].d, n->now), GQ_OK);
+  CHECK_EQ (gq_dtls_start (n->s[0].d, tst_ms_to_ns (n->now)), GQ_OK);
   deadline = gq_dtls_deadline (n->s[0].d);
   CHECK (deadline != 0);
   /* A plaintext ACK naming epoch 0 records 0 and 1.  */
@@ -1656,7 +1658,7 @@ test_spoofed_cleartext_ack_of_clienthello (void)
   memset (c + 15, 0, 32);
   c[15 + 15] = 0;
   c[31 + 15] = 1;
-  gq_dtls_receive (n->s[0].d, c, 15 + 32, n->now + 5);
+  gq_dtls_receive (n->s[0].d, c, 15 + 32, tst_ms_to_ns (n->now + 5));
   CHECK (gq_dtls_deadline (n->s[0].d) != 0);
   /* And the client still sends the ClientHello again when it should.  */
   before = n->s[0].sent;
@@ -1679,10 +1681,10 @@ test_spoofed_cleartext_ack (void)
   o.cgroups = x25519;
   o.n_cgroups = 1;
   n = net_new (&o);
-  CHECK_EQ (gq_dtls_start (n->s[0].d, n->now), GQ_OK);
+  CHECK_EQ (gq_dtls_start (n->s[0].d, tst_ms_to_ns (n->now)), GQ_OK);
   for (q = 0; q < (size_t) n->nq; q++)
     if (n->q[q].to == 1)
-      gq_dtls_receive (n->s[1].d, n->q[q].data, n->q[q].len, n->now);
+      gq_dtls_receive (n->s[1].d, n->q[q].data, n->q[q].len, tst_ms_to_ns (n->now));
   before = gq_dtls_deadline (n->s[1].d);
   CHECK (before != 0);
   /* A plaintext ACK naming epoch 2 records 0..N-1 (and epoch 0 ones).  */
@@ -1702,7 +1704,7 @@ test_spoofed_cleartext_ack (void)
       c[i + 15] = (uint8_t) (k < 4 ? k : k - 4);
       i += 16;
     }
-  gq_dtls_receive (n->s[1].d, c, i, n->now + 5);
+  gq_dtls_receive (n->s[1].d, c, i, tst_ms_to_ns (n->now + 5));
   CHECK (gq_dtls_deadline (n->s[1].d) != 0);
   net_free (n);
 }
@@ -1750,9 +1752,9 @@ test_alerts_by_type (void)
         {
           n = net_new (&o);
           if (target == 0)
-            CHECK_EQ (gq_dtls_start (n->s[0].d, n->now), GQ_OK);
+            CHECK_EQ (gq_dtls_start (n->s[0].d, tst_ms_to_ns (n->now)), GQ_OK);
           l = spoof_alert (d, (unsigned) level, GQ_ALERT_USER_CANCELED, 10);
-          gq_dtls_receive (n->s[target].d, d, l, n->now);
+          gq_dtls_receive (n->s[target].d, d, l, tst_ms_to_ns (n->now));
           CHECK_EQ (n->s[target].closed, 0);
           if (target == 0)
             run (n, 20000);
@@ -1769,9 +1771,9 @@ test_alerts_by_type (void)
         {
           n = net_new (&o);
           if (target == 0)
-            CHECK_EQ (gq_dtls_start (n->s[0].d, n->now), GQ_OK);
+            CHECK_EQ (gq_dtls_start (n->s[0].d, tst_ms_to_ns (n->now)), GQ_OK);
           l = spoof_alert (d, (unsigned) level, GQ_ALERT_CLOSE_NOTIFY, 12);
-          gq_dtls_receive (n->s[target].d, d, l, n->now);
+          gq_dtls_receive (n->s[target].d, d, l, tst_ms_to_ns (n->now));
           CHECK_EQ (n->s[target].closed, 0);
           if (target == 0)
             run (n, 20000);
@@ -1786,9 +1788,9 @@ test_alerts_by_type (void)
         {
           n = net_new (&o);
           if (target == 0)
-            CHECK_EQ (gq_dtls_start (n->s[0].d, n->now), GQ_OK);
+            CHECK_EQ (gq_dtls_start (n->s[0].d, tst_ms_to_ns (n->now)), GQ_OK);
           l = spoof_alert (d, (unsigned) level, 112, 11);
-          gq_dtls_receive (n->s[target].d, d, l, n->now);
+          gq_dtls_receive (n->s[target].d, d, l, tst_ms_to_ns (n->now));
           CHECK_EQ (n->s[target].closed, 0);
           if (target == 0)
             run (n, 20000);
@@ -1870,10 +1872,10 @@ test_cookie_age (void)
   CHECK_EQ (gq_dtls_cookies_new (&ck), GQ_OK);
   CHECK_EQ (gq_dtls_cookies_set (ck, secret, NULL), GQ_OK);
 
-  CHECK_EQ (gq_dtls_start (n->s[0].d, n->now), GQ_OK);
+  CHECK_EQ (gq_dtls_start (n->s[0].d, tst_ms_to_ns (n->now)), GQ_OK);
   ch1_len = take_dgram (n, ch1);
   CHECK_EQ (gq_dtls_listen (ck, &sc, bind1, sizeof bind1, ch1, ch1_len, reply,
-                            sizeof reply, &rl, &prime), GQ_DTLS_LISTEN_REPLY);
+                            sizeof reply, &rl, &prime, tst_now_ns ()), GQ_DTLS_LISTEN_REPLY);
   CHECK_EQ (gq_server_hello_parse ((gq_slice) { reply + 13 + 12, rl - 13 - 12 },
                                    &sh), GQ_OK);
   CHECK (gq_ext_find (sh.extensions, GQ_EXT_COOKIE, &v));
@@ -1881,7 +1883,7 @@ test_cookie_age (void)
   CHECK (c.len > 60 && c.len <= sizeof cookie);
   clen = c.len;
   memcpy (cookie, c.data, clen);	/* REPLY is reused.  */
-  CHECK_EQ (gq_dtls_receive (n->s[0].d, reply, rl, n->now), GQ_OK);
+  CHECK_EQ (gq_dtls_receive (n->s[0].d, reply, rl, tst_ms_to_ns (n->now)), GQ_OK);
   ch2_len = take_dgram (n, ch2);
   for (i = 0; i + clen <= ch2_len; i++)
     if (memcmp (ch2 + i, cookie, clen) == 0)
@@ -1906,7 +1908,7 @@ test_cookie_age (void)
                          sizeof bind1 + body, mac, sizeof mac), GQ_OK);
       memcpy (at + body, mac, 16);
       r = gq_dtls_listen (ck, &sc, bind1, sizeof bind1, ch2, ch2_len, reply,
-                          sizeof reply, &rl, &prime);
+                          sizeof reply, &rl, &prime, tst_now_ns ());
       if ((r == GQ_DTLS_LISTEN_ACCEPT) != cases[i].good)
         fprintf (stderr, "cookie issued %+d s from now\n", cases[i].offset);
       CHECK_EQ (r == GQ_DTLS_LISTEN_ACCEPT, cases[i].good);
@@ -2066,7 +2068,7 @@ test_ech (void)
   memset (&o, 0, sizeof o);
   ech_opts (&o, &other, &k);
   n = net_new (&o);
-  CHECK_EQ (gq_dtls_start (n->s[0].d, n->now), GQ_OK);
+  CHECK_EQ (gq_dtls_start (n->s[0].d, tst_ms_to_ns (n->now)), GQ_OK);
   run (n, 30000);
   CHECK (!n->s[0].connected);
   CHECK_EQ (n->s[0].closed, 1);
@@ -2170,7 +2172,7 @@ test_ech_listener (void)
   o.cookie = 1;
   ech_opts (&o, &other, &k);
   n = net_new (&o);
-  CHECK_EQ (gq_dtls_start (n->s[0].d, n->now), GQ_OK);
+  CHECK_EQ (gq_dtls_start (n->s[0].d, tst_ms_to_ns (n->now)), GQ_OK);
   run (n, 30000);
   CHECK (!n->s[0].connected);
   CHECK_EQ (n->s[0].close_err, GQ_ERR_ECH_REJECTED);
@@ -2191,7 +2193,7 @@ test_ech_listener (void)
     n = net_new (&o);
     n->lose = swap_keys;
     n->lose_user = &sw;
-    CHECK_EQ (gq_dtls_start (n->s[0].d, n->now), GQ_OK);
+    CHECK_EQ (gq_dtls_start (n->s[0].d, tst_ms_to_ns (n->now)), GQ_OK);
     run (n, 400000);
     CHECK (!n->s[0].connected);
     CHECK_EQ (n->replies, 1);
@@ -2211,7 +2213,7 @@ test_ech_listener (void)
     n = net_new (&o);
     n->lose = swap_keys;
     n->lose_user = &sw;
-    CHECK_EQ (gq_dtls_start (n->s[0].d, n->now), GQ_OK);
+    CHECK_EQ (gq_dtls_start (n->s[0].d, tst_ms_to_ns (n->now)), GQ_OK);
     run (n, 60000);
     CHECK (!n->s[0].connected && !n->s[1].connected);
     CHECK_EQ (n->accepts, 1);
@@ -2232,7 +2234,7 @@ test_ech_listener (void)
     o.cookie = 1;
     ech_opts (&o, &tiny, &tiny);
     n = net_new (&o);
-    CHECK_EQ (gq_dtls_start (n->s[0].d, n->now), GQ_OK);
+    CHECK_EQ (gq_dtls_start (n->s[0].d, tst_ms_to_ns (n->now)), GQ_OK);
     run (n, 60000);
     CHECK (!n->s[0].connected);
     CHECK_EQ (n->s[0].close_err, GQ_ERR_ECH_REJECTED);
@@ -2372,7 +2374,7 @@ test_record_size_limit (void)
   o.client_rsl = 200;
   o.server_rsl = 100;
   n = net_new (&o);
-  CHECK_EQ (gq_dtls_start (n->s[0].d, n->now), GQ_OK);
+  CHECK_EQ (gq_dtls_start (n->s[0].d, tst_ms_to_ns (n->now)), GQ_OK);
   run (n, 20000);
   CHECK_EQ (n->replies, 1);
   CHECK_EQ (n->accepts, 1);

@@ -174,6 +174,7 @@ struct ctx
   size_t n;
   const gq_trust *trust;
   const char *name;
+  uint64_t now_s;
   enum gq_cert_error reason;	/* The first failure of a validation.  */
   int pkix;			/* -1 not yet tried, 0 failed, 1 good.  */
 };
@@ -196,7 +197,7 @@ pkix_ok (struct ctx *x)
   if (x->pkix < 0)
     {
       x->pkix = x->trust != NULL
-                && gq_trust_verify_chain (x->trust, x->chain, x->n, x->name,
+                && gq_trust_verify_chain (x->trust, x->chain, x->n, x->name, x->now_s,
                                           &why) == GQ_OK;
       if (!x->pkix)
         note (x, why);
@@ -224,7 +225,7 @@ anchored (struct ctx *x, gq_slice anchor, size_t n_chain)
       return 0;
     }
   ok = gq_trust_add_der (t, anchor.data, anchor.len) == GQ_OK
-       && gq_trust_verify_chain (t, x->chain, n_chain, x->name, &why) == GQ_OK;
+       && gq_trust_verify_chain (t, x->chain, n_chain, x->name, x->now_s, &why) == GQ_OK;
   gq_trust_free (t);
   if (!ok)
     note (x, why);
@@ -255,7 +256,7 @@ dane_ta_ok (struct ctx *x, const gq_tlsa *r)
 int
 gq_dane_verify (const gq_tlsa *recs, size_t n_recs, const gq_slice *chain,
                 size_t n, const gq_trust *trust, const char *name,
-                size_t *matched, enum gq_cert_error *why)
+                uint64_t now_s, size_t *matched, enum gq_cert_error *why)
 {
   struct ctx x;
   size_t i, k;
@@ -267,6 +268,7 @@ gq_dane_verify (const gq_tlsa *recs, size_t n_recs, const gq_slice *chain,
   x.n = n;
   x.trust = trust;
   x.name = name;
+  x.now_s = now_s;
   x.reason = GQ_CERT_DANE;
   x.pkix = -1;
   for (i = 0; i < n_recs; i++)

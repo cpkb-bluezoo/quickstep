@@ -59,7 +59,7 @@ extern "C" {
 int gq_dtls12_listen (gq_dtls_cookies *ck, const uint8_t *binding,
                       size_t binding_len, const uint8_t *dgram, size_t len,
                       uint8_t *reply, size_t reply_cap, size_t *reply_len,
-                      gq_dtls12_prime *prime);
+                      gq_dtls12_prime *prime, uint64_t now_ns);
 
 #ifdef __cplusplus
 }

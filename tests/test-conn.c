@@ -835,7 +835,8 @@ run (struct net *n, int (*done) (struct net *), uint64_t budget_us)
               gq_conn_accept acc;
               int act = gq_quic_admit (n->keys, &n->admit, n->addr,
                                        sizeof n->addr, p.d, p.len,
-                                       n->now / 1000000, reply, sizeof reply,
+                                       tst_now_s () + n->now / 1000000,
+                                       reply, sizeof reply,
                                        &rl, &acc);
 
               if (act == GQ_ADMIT_REPLY)
@@ -1230,7 +1231,9 @@ pair_new (const gq_conn_config *ccfg, const gq_conn_config *scfg,
 static uint64_t
 sim_wall (void *u)
 {
-  return ((struct net *) u)->now / 1000000;
+  /* From the real date, since the certificates are made relative to it.  */
+  /* A config copied without its user pointer has no simulation to ask.  */
+  return tst_now_s () + (u ? ((struct net *) u)->now / 1000000 : 0);
 }
 
 static int

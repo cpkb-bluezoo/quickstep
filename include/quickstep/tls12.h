@@ -121,7 +121,7 @@ int gq_tls12_server_new (gq_tls12 **out, const gq_tls_server_config *config,
 void gq_tls12_free (gq_tls12 *tls);
 
 /* Client: build and send the ClientHello.  */
-int gq_tls12_start (gq_tls12 *tls);
+int gq_tls12_start (gq_tls12 *tls, uint64_t now_ns);
 
 /* For a combined ClientHello (gq_tlsauto): the cipher suites and signature
    schemes a TLS 1.2 client with CFG would offer, after policy filtering.
@@ -134,7 +134,8 @@ int gq_tls12_client_offer (const gq_tls_config *cfg, uint16_t *suites,
    with both versions on offer.  The engine takes over at the ServerHello, and
    as the client offered TLS 1.3 it refuses a ServerHello carrying the
    downgrade sentinel (RFC 8446 section 4.1.3).  */
-int gq_tls12_client_adopt (gq_tls12 *tls, const uint8_t *hello, size_t len);
+int gq_tls12_client_adopt (gq_tls12 *tls, const uint8_t *hello, size_t len,
+                           uint64_t now_ns);
 
 /* DTLS 1.2 (RFC 6347), used by gq_dtls12: with dtls set in the
    configuration the engine speaks version 0xfefd, keeps the transcript in
@@ -152,7 +153,8 @@ int gq_tls12_expects_ccs (const gq_tls12 *tls);
 
 /* Feed the payload of received handshake records.  Consumes the whole
    buffer (a partial message is held, bounded by max_message_len).  */
-int gq_tls12_feed (gq_tls12 *tls, const uint8_t **buf, size_t *len);
+int gq_tls12_feed (gq_tls12 *tls, const uint8_t **buf, size_t *len,
+                   uint64_t now_ns);
 
 /* The peer's ChangeCipherSpec record arrived.  Fails the engine if it is
    not expected here or splits a handshake message.  */

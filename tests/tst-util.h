@@ -24,6 +24,8 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
+#include <time.h>
 #include <string.h>
 
 static int tst_failures;
@@ -193,5 +195,41 @@ tst_eq_hex (const uint8_t *buf, size_t len, const char *hex)
       fprintf (stderr, "%d failure(s)\n", tst_failures); \
     return tst_failures ? 1 : 0; \
   } while (0)
+
+/* The time the tests tell the library it is.  The library reads no clock;
+   a test is its caller, so it is the one that does.  */
+static inline uint64_t
+tst_now_s (void)
+{
+  return (uint64_t) time (NULL);
+}
+
+/* The same in nanoseconds, which is how every call of the library takes it.
+   One value for the whole run, so that a test's idea of when it started does
+   not drift against the certificates it made at its beginning.  */
+static inline uint64_t
+tst_now_ns (void)
+{
+  static uint64_t t0;
+
+  if (t0 == 0)
+    t0 = (uint64_t) time (NULL) * 1000000000u;
+  return t0;
+}
+
+/* The DTLS tests keep a virtual clock in milliseconds from some start.  The
+   library is told the time in nanoseconds from the epoch, so these two
+   convert between them; a deadline of 0 (none) stays 0.  */
+static inline uint64_t
+tst_ms_to_ns (uint64_t ms)
+{
+  return tst_now_ns () + ms * 1000000u;
+}
+
+static inline uint64_t
+tst_dl_ms (uint64_t deadline_ns)
+{
+  return deadline_ns ? (deadline_ns - tst_now_ns ()) / 1000000u : 0;
+}
 
 #endif

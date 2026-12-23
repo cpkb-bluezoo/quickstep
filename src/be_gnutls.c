@@ -411,12 +411,24 @@ map_status (unsigned int st)
   return GQ_CERT_OTHER;
 }
 
+/* Whether CRT is valid at NOW_S.  GnuTLS gives (time_t) -1 for a date it
+   cannot read, which is not a date that can be trusted.  */
+static int
+valid_at (gnutls_x509_crt_t crt, uint64_t now_s)
+{
+  time_t nb = gnutls_x509_crt_get_activation_time (crt);
+  time_t na = gnutls_x509_crt_get_expiration_time (crt);
+
+  if (nb == (time_t) -1 || na == (time_t) -1)
+    return 0;
+  return nb >= 0 && na >= 0 && (uint64_t) nb <= now_s && now_s <= (uint64_t) na;
+}
+
 int
 gqb_trust_verify (const gqb_trust *t, const gq_slice *chain, size_t n,
                   const char *hostname, enum gq_cert_purpose purpose,
-                  enum gq_cert_error *why)
-{
-  gnutls_x509_crt_t *crts = NULL;
+                  uint64_t now_s, enum gq_cert_error *why)
+{  gnutls_x509_crt_t *crts = NULL;
   gnutls_typed_vdata_st vdata[2];
   unsigned nv = 0, status = 0, i, imported = 0;
   int r = GQ_ERR_CERT;
@@ -466,19 +478,42 @@ gqb_trust_verify (const gqb_trust *t, const gq_slice *chain, size_t n,
       nv++;
     }
 
-  /* No relaxing flags: time errors are fatal, and the MEDIUM profile
-     (112-bit security) refuses SHA-1/MD5 signatures and RSA under 2048
-     bits anywhere in the chain.  */
+  /* The MEDIUM profile (112-bit security) refuses SHA-1/MD5 signatures and
+     RSA under 2048 bits anywhere in the chain.  GnuTLS's own checks of the
+     time are off, for it would read the system's clock and this library
+     reads none: the validity of each certificate, and of the anchor, is
+     compared with NOW_S below, and a time outside it is fatal.  */
   if (gnutls_x509_trust_list_verify_crt2 (t->list, crts, (unsigned) n,
                                           vdata, nv,
                                           GNUTLS_PROFILE_TO_VFLAGS
-                                          (GNUTLS_PROFILE_MEDIUM),
+                                          (GNUTLS_PROFILE_MEDIUM)
+                                          | GNUTLS_VERIFY_DISABLE_TIME_CHECKS
+                                          | GNUTLS_VERIFY_DISABLE_TRUSTED_TIME_CHECKS,
                                           &status, NULL) < 0)
     goto out;
 
   if (status == 0)
     {
       unsigned int ku = 0, ku_crit = 0;
+      gnutls_x509_crt_t anchor = NULL;
+      int expired = 0;
+
+      for (i = 0; i < n && !expired; i++)
+        expired = !valid_at (crts[i], now_s);
+      /* The anchor the last certificate was signed by, if it is not itself
+         the trusted one.  */
+      if (!expired
+          && gnutls_x509_trust_list_get_issuer (t->list, crts[n - 1], &anchor,
+                                                GNUTLS_TL_GET_COPY) >= 0)
+        {
+          expired = !valid_at (anchor, now_s);
+          gnutls_x509_crt_deinit (anchor);
+        }
+      if (expired)
+        {
+          reason = GQ_CERT_EXPIRED;
+          goto out;
+        }
 
       if (gnutls_x509_crt_get_key_usage (crts[0], &ku, &ku_crit) >= 0
           && ku != 0 && (ku & GNUTLS_KEY_DIGITAL_SIGNATURE) == 0)

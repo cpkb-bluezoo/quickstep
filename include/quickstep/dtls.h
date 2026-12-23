@@ -116,8 +116,10 @@ int gq_dtls_ech_retry_configs (const gq_dtls *c, const uint8_t **list,
 
 void gq_dtls_free (gq_dtls *c);
 
-/* Client: send the ClientHello.  NOW is milliseconds on any monotonic
-   clock the caller keeps; use the same clock in every call.  */
+/* Client: send the ClientHello.  NOW is the time in nanoseconds since the
+   Unix epoch, on a clock that does not go backwards, the same in every call
+   and in every other call of the library: it decides the validity of the
+   server's certificate as well as the retransmission timers.  */
 int gq_dtls_start (gq_dtls *c, uint64_t now);
 
 /* Process one received datagram.  Returns GQ_OK or the negative status the

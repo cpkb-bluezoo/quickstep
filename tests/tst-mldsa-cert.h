@@ -480,7 +480,7 @@ tst_gnutls_validates_mldsa (void)
             {
               c[0] = id.chain[0];
               if (gq_trust_add_pem (t, pem.data, pem.size) == GQ_OK)
-                probed = gq_trust_verify_chain (t, c, 1, "probe.test", NULL)
+                probed = gq_trust_verify_chain (t, c, 1, "probe.test", tst_now_s (), NULL)
                   == GQ_OK;
               gnutls_free (pem.data);
             }

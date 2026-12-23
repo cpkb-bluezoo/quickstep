@@ -290,14 +290,21 @@ typedef struct gq_tls_sink
 } gq_tls_sink;
 
 /* Overridable crypto inputs.  Real deployments leave these NULL; tests
-   and platforms with their own entropy source use them.  */
+   and platforms with their own entropy source use them.
+
+   There is no clock here, and the library reads none.  The engine is pushed
+   everything it works from, the time included: gq_tls_start, gq_tls_feed and
+   the calls of every engine built on them take NOW_NS, the time in
+   nanoseconds since the Unix epoch on a clock that does not go backwards (a
+   framework makes one from the wall time at its start and its monotonic
+   clock since).  It decides whether a certificate is valid, how old a
+   ticket is, and when a ticket expires.  A time that is not given (0) is a
+   time before every certificate began, so nothing is trusted.  */
 typedef struct gq_tls_hooks
 {
   void *user;
   int (*random) (void *user, void *buf, size_t len);
   int (*kx_generate) (void *user, unsigned group, gq_kx_key *key);
-  /* Wall clock in milliseconds, used for ticket ages.  NULL uses time().  */
-  uint64_t (*now_ms) (void *user);
 } gq_tls_hooks;
 
 typedef struct gq_tls_config
@@ -676,14 +683,15 @@ void gq_tls_free (gq_tls *tls);
 
 /* Begin the handshake: builds the ClientHello and sends it at
    GQ_LEVEL_INITIAL.  */
-int gq_tls_start (gq_tls *tls);
+int gq_tls_start (gq_tls *tls, uint64_t now_ns);
 
 /* Feed handshake bytes received at LEVEL.  Consumes the whole buffer
    (partial messages are held internally, bounded by max_message_len), so
    *BUF and *LEN are advanced to the end.  Returns GQ_OK or a negative
-   status after which the engine has failed.  */
+   status after which the engine has failed.  NOW_NS is the time at which
+   they were received.  */
 int gq_tls_feed (gq_tls *tls, enum gq_level level, const uint8_t **buf,
-                 size_t *len);
+                 size_t *len, uint64_t now_ns);
 
 int gq_tls_is_complete (const gq_tls *tls);
 int gq_tls_is_failed (const gq_tls *tls);

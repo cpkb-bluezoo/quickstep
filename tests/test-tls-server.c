@@ -103,7 +103,8 @@ trust_of (const struct tst_cert *anchor)
 static void
 setup_fixtures (void)
 {
-  const long nb = -3600, na = 86400;
+  /* Valid for ten years: the tests move the clock by days.  */
+  const long nb = -3600, na = 3650L * 86400;
 
   CHECK_EQ (tst_make_cert (&ca, TST_ECDSA256, "CA", NULL, NULL, nb, na,
                            GNUTLS_DIG_SHA256), 0);
@@ -156,6 +157,7 @@ struct end
   int n_secrets;
   int complete;
   gq_tls_info info;
+  const uint64_t *clock_ms;	/* This end's fake clock.  */
   int alert;
   uint8_t peer_tp[64];
   size_t peer_tp_len;
@@ -272,11 +274,9 @@ struct pair
   uint64_t cnow, snow;		/* Fake clocks, milliseconds.  */
 };
 
-static uint64_t
-clock_of (void *u)
-{
-  return *(uint64_t *) u;
-}
+/* What the engines are told the time is, from the fake clocks of a pair.  */
+#define CNOW(p) ((p)->cnow * UINT64_C (1000000))
+#define SNOW(p) ((p)->snow * UINT64_C (1000000))
 
 static struct pair *
 pair_new (void)
@@ -284,11 +284,9 @@ pair_new (void)
   struct pair *p = calloc (1, sizeof *p);
 
   p->c.alert = p->s.alert = -1;
-  p->cnow = p->snow = UINT64_C (1700000000000);
-  p->cc.hooks.now_ms = clock_of;
-  p->cc.hooks.user = &p->cnow;
-  p->sc.hooks.now_ms = clock_of;
-  p->sc.hooks.user = &p->snow;
+  p->cnow = p->snow = tst_now_ns () / 1000000;
+  p->c.clock_ms = &p->cnow;
+  p->s.clock_ms = &p->snow;
   p->cc.server_name = "example.test";
   p->c.dialled = &p->cc.server_name;
   p->cc.trust = client_trust;
@@ -329,7 +327,8 @@ feed_end (struct end *dst, enum gq_level level, const uint8_t *d, size_t n,
       const uint8_t *p = d;
       size_t l = k;
 
-      r = gq_tls_feed (dst->tls, level, &p, &l);
+      r = gq_tls_feed (dst->tls, level, &p, &l,
+                       *dst->clock_ms * UINT64_C (1000000));
       d += k;
       n -= k;
     }
@@ -445,7 +444,7 @@ test_basic (size_t chunk)
   struct pair *p = pair_new ();
 
   pair_create (p);
-  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
   CHECK_EQ (pump (p, chunk), GQ_OK);
   check_success (p);
   /* Server preference is the policy order; the hybrid group leads.  */
@@ -460,7 +459,7 @@ test_basic (size_t chunk)
          && strcmp (p->s.info.server_name, "example.test") == 0);
   CHECK_EQ (p->c.info.client_auth_requested, 0);
   /* Servers do not start; clients cannot be fed before starting.  */
-  CHECK_EQ (gq_tls_start (p->s.tls), GQ_ERR_INVAL);
+  CHECK_EQ (gq_tls_start (p->s.tls, SNOW (p)), GQ_ERR_INVAL);
   pair_free (p);
 }
 
@@ -526,7 +525,7 @@ test_keylog (int hrr)
       p->sc.n_groups = 1;
     }
   pair_create (p);
-  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
   CHECK_EQ (pump (p, 0), GQ_OK);
   check_success (p);
 
@@ -576,7 +575,7 @@ test_hrr (int cookie)
   p->sc.n_groups = 1;
   p->sc.hello_retry_cookie = cookie;
   pair_create (p);
-  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
   CHECK_EQ (pump (p, 0), GQ_OK);
   check_success (p);
   CHECK_EQ (p->s.info.hello_retry, 1);
@@ -610,7 +609,7 @@ test_preferences (void)
   p->sc.groups = groups;
   p->sc.n_groups = 2;
   pair_create (p);
-  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
   CHECK_EQ (pump (p, 0), GQ_OK);
   check_success (p);
   CHECK_EQ (p->s.info.cipher_suite, GQ_TLS_CHACHA20_POLY1305_SHA256);
@@ -628,12 +627,9 @@ static const unsigned pure_groups[] = {
 };
 
 /* A key generation hook that adds DELTA bytes to the client share of GROUP,
-   so that its length is wrong while its content is a real key's.  The
-   hooks share one user pointer, so the clock (read by clock_of) comes
-   first.  */
+   so that its length is wrong while its content is a real key's.  */
 struct bad_share
 {
-  uint64_t now;
   unsigned group;
   long delta;
 };
@@ -667,7 +663,7 @@ test_pure_groups (void)
         p->cc.groups = p->sc.groups = only;
         p->cc.n_groups = p->sc.n_groups = 1;
         pair_create (p);
-        CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+        CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
         CHECK_EQ (pump (p, chunk), GQ_OK);
         check_success (p);
         CHECK_EQ (p->s.info.group, g);
@@ -684,7 +680,7 @@ test_pure_groups (void)
         p->sc.groups = only;
         p->sc.n_groups = 1;
         pair_create (p);
-        CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+        CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
         CHECK_EQ (pump (p, chunk), GQ_OK);
         check_success (p);
         CHECK_EQ (p->s.info.group, g);
@@ -710,7 +706,7 @@ test_pure_groups_opt_in (void)
       p->cc.groups = only;
       p->cc.n_groups = 1;
       pair_create (p);
-      CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+      CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
       CHECK_EQ (pump (p, 0), GQ_ERR_UNSUPPORTED);
       CHECK_EQ (p->s.alert, GQ_ALERT_HANDSHAKE_FAILURE);
       pair_free (p);
@@ -720,7 +716,7 @@ test_pure_groups_opt_in (void)
       p->sc.groups = only;
       p->sc.n_groups = 1;
       pair_create (p);
-      CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+      CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
       CHECK_EQ (pump (p, 0), GQ_ERR_UNSUPPORTED);
       CHECK_EQ (p->s.alert, GQ_ALERT_HANDSHAKE_FAILURE);
       pair_free (p);
@@ -753,7 +749,7 @@ test_pure_groups_order (void)
   p->sc.groups = s_x25519;
   p->sc.n_groups = 1;
   pair_create (p);
-  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
   CHECK_EQ (pump (p, 0), GQ_OK);
   check_success (p);
   CHECK_EQ (p->s.info.group, GQ_GROUP_X25519);
@@ -768,7 +764,7 @@ test_pure_groups_order (void)
   p->sc.groups = s_hybrid_first;
   p->sc.n_groups = 2;
   pair_create (p);
-  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
   CHECK_EQ (pump (p, 0), GQ_OK);
   check_success (p);
   CHECK_EQ (p->s.info.group, GQ_GROUP_MLKEM768);
@@ -783,7 +779,7 @@ test_pure_groups_order (void)
   p->sc.groups = s_hybrid_first;
   p->sc.n_groups = 2;
   pair_create (p);
-  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
   CHECK_EQ (pump (p, 0), GQ_OK);
   check_success (p);
   CHECK_EQ (p->s.info.group, GQ_GROUP_X25519_MLKEM768);
@@ -796,7 +792,7 @@ test_pure_groups_order (void)
   p->sc.groups = s_pure_first;
   p->sc.n_groups = 2;
   pair_create (p);
-  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
   CHECK_EQ (pump (p, 0), GQ_OK);
   check_success (p);
   CHECK_EQ (p->s.info.group, GQ_GROUP_MLKEM768);
@@ -820,7 +816,7 @@ test_pure_groups_wrong_length (void)
           unsigned g = pure_groups[i];
           uint16_t only[1] = { (uint16_t) g };
           uint16_t after_x[2] = { GQ_GROUP_X25519, (uint16_t) g };
-          struct bad_share b = { UINT64_C (1700000000000), g, deltas[d] };
+          struct bad_share b = { g, deltas[d] };
           struct pair *p = pair_new ();
 
           p->cc.groups = retry ? after_x : only;
@@ -830,7 +826,7 @@ test_pure_groups_wrong_length (void)
           p->cc.hooks.kx_generate = bad_share_gen;
           p->cc.hooks.user = &b;
           pair_create (p);
-          CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+          CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
           CHECK_EQ (pump (p, 0), GQ_ERR_PROTOCOL);
           CHECK_EQ (p->s.alert, GQ_ALERT_ILLEGAL_PARAMETER);
           CHECK (gq_tls_is_failed (p->s.tls));
@@ -866,7 +862,7 @@ test_nameless_ticket_not_rebound (void)
   p->cc.trust = client_trust;
   p->cc.no_name_check = 1;
   pair_create (p);
-  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
   CHECK_EQ (pump (p, 0), GQ_OK);
   check_success (p);
   CHECK_EQ (p->s.info.server_name_len, 0);
@@ -878,7 +874,7 @@ test_nameless_ticket_not_rebound (void)
   p->cc.server_name = "example.test";
   p->cc.resume = &sess;
   pair_create (p);
-  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
   CHECK_EQ (pump (p, 0), GQ_OK);
   check_success (p);
   CHECK_EQ (p->c.info.resumed, 0);
@@ -898,7 +894,7 @@ test_sni_credentials (void)
   p->sc.select_user = &calls;
   p->cc.server_name = "other.test";
   pair_create (p);
-  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
   CHECK_EQ (pump (p, 0), GQ_OK);
   check_success (p);
   CHECK_EQ (calls, 1);
@@ -911,7 +907,7 @@ test_sni_credentials (void)
   p->sc.select_user = &calls;
   p->cc.server_name = "nowhere.test";
   pair_create (p);
-  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
   CHECK_EQ (pump (p, 0), GQ_ERR_PROTOCOL);
   CHECK_EQ (p->s.alert, 112);
   pair_free (p);
@@ -930,7 +926,7 @@ test_sni_credentials (void)
     p->cc.no_name_check = 1;
   }
   pair_create (p);
-  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
   CHECK_EQ (pump (p, 0), GQ_OK);
   check_success (p);
   CHECK_EQ (p->s.info.server_name_len, 0);
@@ -942,7 +938,7 @@ test_sni_credentials (void)
   p->sc.credentials = ed_creds;
   p->cc.server_name = "ed.test";
   pair_create (p);
-  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
   CHECK_EQ (pump (p, 0), GQ_OK);
   check_success (p);
   pair_free (p);
@@ -957,7 +953,7 @@ test_sni_credentials (void)
     p->cc.n_sigschemes = 1;
   }
   pair_create (p);
-  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
   CHECK_EQ (pump (p, 0), GQ_ERR_UNSUPPORTED);
   CHECK_EQ (p->s.alert, GQ_ALERT_HANDSHAKE_FAILURE);
   pair_free (p);
@@ -979,7 +975,7 @@ test_alpn_and_quic (void)
   p->sc.alpn = p->salpn;
   p->sc.n_alpn = 2;
   pair_create (p);
-  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
   CHECK_EQ (pump (p, 0), GQ_OK);
   check_success (p);
   CHECK (p->s.info.alpn_len == 2 && memcmp (p->s.info.alpn, "h2", 2) == 0);
@@ -995,7 +991,7 @@ test_alpn_and_quic (void)
   p->sc.alpn = p->salpn;
   p->sc.n_alpn = 1;
   pair_create (p);
-  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
   CHECK_EQ (pump (p, 0), GQ_ERR_PROTOCOL);
   CHECK_EQ (p->s.alert, GQ_ALERT_NO_APPLICATION_PROTOCOL);
   pair_free (p);
@@ -1007,7 +1003,7 @@ test_alpn_and_quic (void)
   p->sc.alpn = p->salpn;
   p->sc.n_alpn = 1;
   pair_create (p);
-  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
   CHECK_EQ (pump (p, 0), GQ_OK);
   check_success (p);
   CHECK_EQ (p->s.info.alpn_len, 0);
@@ -1028,7 +1024,7 @@ test_alpn_and_quic (void)
   p->sc.transport_params_len = sizeof p->stp;
   p->sc.quic = 1;
   pair_create (p);
-  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
   CHECK_EQ (pump (p, 0), GQ_OK);
   check_success (p);
   CHECK (p->s.peer_tp_len == 4 && memcmp (p->s.peer_tp, p->ctp, 4) == 0);
@@ -1048,7 +1044,7 @@ test_alpn_and_quic (void)
   p->sc.transport_params_len = sizeof p->stp;
   p->sc.quic = 1;
   pair_create (p);
-  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
   CHECK_EQ (pump (p, 0), GQ_ERR_PROTOCOL);
   CHECK_EQ (p->s.alert, GQ_ALERT_MISSING_EXTENSION);
   pair_free (p);
@@ -1074,7 +1070,7 @@ test_client_auth (void)
   p->sc.client_trust = server_trust;
   client_cert (p, cli_chain, cli_ok_key);
   pair_create (p);
-  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
   CHECK_EQ (pump (p, 0), GQ_OK);
   check_success (p);
   CHECK_EQ (p->c.info.client_auth_requested, 1);
@@ -1090,7 +1086,7 @@ test_client_auth (void)
   p->sc.client_auth = GQ_CLIENT_AUTH_OPTIONAL;
   p->sc.client_trust = server_trust;
   pair_create (p);
-  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
   CHECK_EQ (pump (p, 0), GQ_OK);
   check_success (p);
   CHECK_EQ (p->s.info.client_auth_requested, 1);
@@ -1102,7 +1098,7 @@ test_client_auth (void)
   p->sc.client_auth = GQ_CLIENT_AUTH_REQUIRED;
   p->sc.client_trust = server_trust;
   pair_create (p);
-  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
   CHECK_EQ (pump (p, 0), GQ_ERR_CERT);
   CHECK_EQ (p->s.alert, 116);
   pair_free (p);
@@ -1113,7 +1109,7 @@ test_client_auth (void)
   p->sc.client_trust = server_trust;
   client_cert (p, clibad_chain, cli_bad_key);
   pair_create (p);
-  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
   CHECK_EQ (pump (p, 0), GQ_ERR_CERT);
   CHECK_EQ (p->s.alert, GQ_ALERT_UNKNOWN_CA);
   pair_free (p);
@@ -1124,7 +1120,7 @@ test_client_auth (void)
   p->sc.client_trust = server_trust;
   client_cert (p, clieku_chain, cli_eku_key);
   pair_create (p);
-  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
   CHECK_EQ (pump (p, 0), GQ_ERR_CERT);
   CHECK_EQ (p->s.alert, GQ_ALERT_BAD_CERTIFICATE);
   pair_free (p);
@@ -1196,7 +1192,7 @@ mldsa_handshakes (int validate)
           p->cc.sigschemes = p->sc.sigschemes = only;
           p->cc.n_sigschemes = p->sc.n_sigschemes = 1;
           pair_create (p);
-          CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+          CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
           CHECK_EQ (pump (p, chunk), GQ_OK);
           check_success (p);
           CHECK_EQ (p->s.info.sig_scheme, schemes[i]);
@@ -1207,7 +1203,7 @@ mldsa_handshakes (int validate)
           NEW_PAIR ();
           p->sc.credentials = (gq_tls_credentials) { srv.chain, 1, srv.key };
           pair_create (p);
-          CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+          CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
           CHECK_EQ (pump (p, chunk), GQ_OK);
           check_success (p);
           CHECK_EQ (p->s.info.sig_scheme, schemes[i]);
@@ -1225,7 +1221,7 @@ mldsa_handshakes (int validate)
         p->cc.sigschemes = other;
         p->cc.n_sigschemes = 1;
         pair_create (p);
-        CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+        CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
         CHECK (pump (p, 0) != GQ_OK);
         CHECK_EQ (p->s.alert, GQ_ALERT_HANDSHAKE_FAILURE);
         CHECK (!p->c.complete && !p->s.complete);
@@ -1243,7 +1239,7 @@ mldsa_handshakes (int validate)
         p->cc.sigschemes = classical;
         p->cc.n_sigschemes = 2;
         pair_create (p);
-        CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+        CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
         CHECK (pump (p, 0) != GQ_OK);
         CHECK (!p->c.complete && !p->s.complete);
         pair_free (p);
@@ -1261,7 +1257,7 @@ mldsa_handshakes (int validate)
       p->sc.client_trust = server_trust;
       client_cert (p, cli.chain, cli.key);
       pair_create (p);
-      CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+      CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
       CHECK_EQ (pump (p, chunk), GQ_OK);
       check_success (p);
       CHECK_EQ (p->s.info.client_auth_requested, 1);
@@ -1341,7 +1337,7 @@ test_mldsa_handshake_pq_root (void)
   p->cc.trust = pq_trust;
   p->sc.credentials = (gq_tls_credentials) { leaf.chain, 1, leaf.key };
   pair_create (p);
-  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
   CHECK_EQ (pump (p, 0), GQ_OK);
   check_success (p);
   pair_free (p);
@@ -1350,7 +1346,7 @@ test_mldsa_handshake_pq_root (void)
   p = pair_new ();
   p->sc.credentials = (gq_tls_credentials) { leaf.chain, 1, leaf.key };
   pair_create (p);
-  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
   CHECK_EQ (pump (p, 0), GQ_ERR_CERT);
   CHECK_EQ (p->c.alert, GQ_ALERT_UNKNOWN_CA);
   pair_free (p);
@@ -1370,7 +1366,7 @@ test_key_update (void)
   const gq_tls_secret *cw, *sw;
 
   pair_create (p);
-  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
   CHECK_EQ (pump (p, 0), GQ_OK);
   check_success (p);
 
@@ -1405,7 +1401,7 @@ client_hello (struct pair *p, uint8_t *out)
 {
   size_t n;
 
-  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
   n = p->c.sent_len[GQ_LEVEL_INITIAL];
   memcpy (out, p->c.sent[GQ_LEVEL_INITIAL], n);
   p->c.sent_len[GQ_LEVEL_INITIAL] = 0;
@@ -1452,7 +1448,7 @@ expect_server_fail (struct pair *p, const uint8_t *ch, size_t n, int status,
     const uint8_t *q = b;
     size_t l = 4;
 
-    CHECK_EQ (gq_tls_feed (p->s.tls, GQ_LEVEL_INITIAL, &q, &l), GQ_ERR_INVAL);
+    CHECK_EQ (gq_tls_feed (p->s.tls, GQ_LEVEL_INITIAL, &q, &l, SNOW (p)), GQ_ERR_INVAL);
   }
 }
 
@@ -1513,7 +1509,7 @@ test_client_hello_failures (void)
     p->cc.n_suites = 1;
   }
   pair_create (p);
-  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
   CHECK_EQ (pump (p, 0), GQ_ERR_UNSUPPORTED);
   CHECK_EQ (p->s.alert, GQ_ALERT_HANDSHAKE_FAILURE);
   pair_free (p);
@@ -1530,7 +1526,7 @@ test_client_hello_failures (void)
     p->cc.n_groups = 1;
   }
   pair_create (p);
-  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
   CHECK_EQ (pump (p, 0), GQ_ERR_UNSUPPORTED);
   CHECK_EQ (p->s.alert, GQ_ALERT_HANDSHAKE_FAILURE);
   pair_free (p);
@@ -1959,7 +1955,7 @@ test_finished_failures (void)
   int lv;
 
   pair_create (p);
-  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
   /* Run until the client's Finished is pending, then corrupt it.  */
   for (lv = 0; lv < 4; lv++)
     {
@@ -2074,7 +2070,7 @@ first_connection (gq_ticket_keys *keys, gq_tls_session *session,
   (void) tmpl_unused;
   p->sc.ticket_keys = keys;
   pair_create (p);
-  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
   CHECK_EQ (pump (p, 0), GQ_OK);
   check_success (p);
   CHECK_EQ (p->c.info.resumed, 0);
@@ -2109,7 +2105,7 @@ test_resumption_basic (void)
   p->cc.resume = &restored;
   p->cnow = p->snow += 5000;
   pair_create (p);
-  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
   CHECK_EQ (pump (p, 0), GQ_OK);
   check_success (p);
   CHECK_EQ (p->c.info.resumed, 1);
@@ -2129,7 +2125,7 @@ test_resumption_basic (void)
   p->cc.resume = &sess;
   p->cnow = p->snow += 10000;
   pair_create (p);
-  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
   CHECK_EQ (pump (p, 0), GQ_OK);
   check_success (p);
   CHECK_EQ (p->c.info.resumed, 1);
@@ -2141,7 +2137,7 @@ test_resumption_basic (void)
   p->cc.resume = &restored;
   p->cnow = p->snow += 5000;
   pair_create (p);
-  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
   CHECK_EQ (pump (p, 1), GQ_OK);
   check_success (p);
   CHECK_EQ (p->c.info.resumed, 1);
@@ -2262,7 +2258,7 @@ test_ticket_from_a_clock_slightly_ahead (void)
       p->cnow += 5000;			/* The client's clock goes on.  */
       p->snow -= (uint64_t) behind_ms[i];	/* This server's is behind.  */
       pair_create (p);
-      CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+      CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
       CHECK_EQ (pump (p, 0), GQ_OK);
       check_success (p);
       CHECK_EQ (p->s.info.resumed, (int) (i == 0));
@@ -2371,7 +2367,7 @@ test_psk_extension_rules (void)
       p->sc.psk_lookup = counting_lookup;
       p->cnow = p->snow += 5000;
       pair_create (p);
-      CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+      CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
       n = p->c.sent_len[GQ_LEVEL_INITIAL];
       memcpy (ch, p->c.sent[GQ_LEVEL_INITIAL], n);
       switch (variant)
@@ -2458,7 +2454,7 @@ test_psk_identities_are_capped (void)
   p->sc.psk_lookup = counting_lookup;
   p->cnow = p->snow += 5000;
   pair_create (p);
-  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
   n = p->c.sent_len[GQ_LEVEL_INITIAL];
   CHECK (n > 4 && n < sizeof ch);
   memcpy (ch, p->c.sent[GQ_LEVEL_INITIAL], n);
@@ -2473,7 +2469,7 @@ test_psk_identities_are_capped (void)
   p->sc.psk_lookup = counting_lookup;
   p->cnow = p->snow += 5000;
   pair_create (p);
-  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
   n = p->c.sent_len[GQ_LEVEL_INITIAL];
   memcpy (ch, p->c.sent[GQ_LEVEL_INITIAL], n);
   n = many_identities (ch, n, sizeof ch, 150, 150);
@@ -2522,7 +2518,7 @@ test_client_checks_early_data_acceptance (void)
   p->sc.max_early_data = 16384;
   p->sc.replay_check = always_fresh;
   pair_create (p);
-  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
   CHECK_EQ (pump (p, 0), GQ_OK);
   check_success (p);
   CHECK (p->c.session.max_early_data > 0);
@@ -2550,7 +2546,7 @@ test_client_checks_early_data_acceptance (void)
       p->sc.replay_check = always_fresh;
       p->cnow = p->snow += 5000;
       pair_create (p);
-      CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+      CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
       if (!mutate)
         {
           /* Control: honestly accepted.  */
@@ -2609,7 +2605,7 @@ fallback_case (const char *what, gq_ticket_keys *server_keys,
   p->cnow += client_dt;
   p->snow += server_dt;
   pair_create (p);
-  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
   if (pump (p, 0) != GQ_OK)
     fprintf (stderr, "fallback case failed: %s\n", what);
   CHECK (p->c.complete && p->s.complete);
@@ -2669,7 +2665,7 @@ test_resumption_policy (void)
   p->cc.resume = &sess;
   p->cc.server_name = "other.test";
   pair_create (p);
-  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
   CHECK_EQ (pump (p, 0), GQ_OK);
   check_success (p);
   CHECK_EQ (p->c.info.resumed, 0);
@@ -2685,7 +2681,7 @@ test_resumption_policy (void)
     p->sc.n_suites = 1;
     p->cc.resume = &sess;
     pair_create (p);
-    CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+    CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
     CHECK_EQ (pump (p, 0), GQ_OK);
     check_success (p);
     CHECK_EQ (p->c.info.resumed, 0);
@@ -2703,7 +2699,7 @@ test_resumption_policy (void)
     p->cc.n_suites = 1;
     p->cc.resume = &sess;
     pair_create (p);
-    CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+    CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
     CHECK_EQ (pump (p, 0), GQ_OK);
     check_success (p);
     CHECK_EQ (p->c.info.resumed, 0);
@@ -2731,7 +2727,7 @@ test_resumption_client_auth (void)
   client_cert (p, cli_chain, cli_ok_key);
   p->cc.resume = &anon;
   pair_create (p);
-  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
   CHECK_EQ (pump (p, 0), GQ_OK);
   check_success (p);
   CHECK_EQ (p->c.info.resumed, 0);
@@ -2747,7 +2743,7 @@ test_resumption_client_auth (void)
   p->sc.client_trust = server_trust;
   p->cc.resume = &authed;
   pair_create (p);
-  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
   CHECK_EQ (pump (p, 0), GQ_OK);
   check_success (p);
   CHECK_EQ (p->c.info.resumed, 1);
@@ -2779,7 +2775,7 @@ test_resumption_hrr (void)
       p->sc.hello_retry_cookie = cookie;
       p->cc.resume = &sess;
       pair_create (p);
-      CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+      CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
       CHECK_EQ (pump (p, 0), GQ_OK);
       check_success (p);
       CHECK_EQ (p->c.info.resumed, 1);
@@ -2818,7 +2814,7 @@ test_resumption_quic (void)
       if (pass)
         p->cc.resume = &sess;
       pair_create (p);
-      CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+      CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
       CHECK_EQ (pump (p, 0), GQ_OK);
       check_success (p);
       CHECK_EQ (p->c.info.resumed, pass);
@@ -2930,7 +2926,7 @@ test_no_leak_per_handshake (void)
       if (i == WARM)
         before = heap_in_use ();
       pair_create (p);
-      CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+      CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
       if (i % 2)
         CHECK_EQ (pump (p, 0), GQ_OK);
       else
@@ -3022,7 +3018,7 @@ test_ech_accepted (size_t chunk, int hrr, int cookie)
       p->sc.hello_retry_cookie = cookie;
     }
   pair_create (p);
-  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
   CHECK_EQ (pump (p, chunk), GQ_OK);
   check_success (p);
   CHECK_EQ (p->c.info.ech, GQ_ECH_ACCEPTED);
@@ -3047,7 +3043,7 @@ ech_rejected_run (struct pair *p, const struct ech_key *want_retry,
   size_t n = 99;
 
   pair_create (p);
-  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
   CHECK_EQ (pump (p, 0), GQ_ERR_ECH_REJECTED);
   CHECK_EQ (p->c.alert, 121);
   CHECK_EQ (gq_tls_ech_status (p->c.tls), GQ_ECH_REJECTED);
@@ -3124,7 +3120,7 @@ test_ech_rejected (void)
     p->sc.ech_retry_configs_len = knew.list_len;
     p->cc.server_name = "example.test";
     pair_create (p);
-    CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+    CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
     CHECK_EQ (pump (p, 0), GQ_OK);
     check_success (p);
     CHECK_EQ (p->c.info.ech, GQ_ECH_ACCEPTED);
@@ -3146,7 +3142,7 @@ test_ech_rejected (void)
     ech_client (p, &kother);
     ech_server (p, two, 2);
     pair_create (p);
-    CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+    CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
     CHECK_EQ (pump (p, 0), GQ_ERR_ECH_REJECTED);
     {
       const uint8_t *l;
@@ -3178,7 +3174,7 @@ test_ech_others (void)
   p = pair_new ();
   ech_server (p, one, 1);
   pair_create (p);
-  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
   CHECK_EQ (pump (p, 0), GQ_OK);
   check_success (p);
   CHECK_EQ (p->c.info.ech, GQ_ECH_NONE);
@@ -3191,7 +3187,7 @@ test_ech_others (void)
   ech_server (p, one, 1);
   p->cc.ech_grease = 1;
   pair_create (p);
-  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
   CHECK_EQ (pump (p, 0), GQ_OK);
   check_success (p);
   CHECK_EQ (p->c.info.ech, GQ_ECH_GREASE);
@@ -3297,7 +3293,7 @@ ech_first_hello (struct ech_key *k, uint8_t *msg, size_t *len, int hrr)
       p->sc.n_groups = 1;
     }
   pair_create (p);
-  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
   *len = p->c.sent_len[GQ_LEVEL_INITIAL];
   memcpy (msg, p->c.sent[GQ_LEVEL_INITIAL], *len);
   p->c.sent_len[GQ_LEVEL_INITIAL] = 0;

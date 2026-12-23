@@ -22,7 +22,6 @@
 
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 #include <quickstep/status.h>
 #include <quickstep/policy.h>
@@ -113,17 +112,9 @@ gq_dtls_cookies_set (gq_dtls_cookies *ck, const uint8_t cur[32],
    issued_ms (v2) | tag  */
 #define BODY_FIXED (1 + 2 + 2 + 1)
 
-static uint64_t
-cookie_now_ms (void)
-{
-  return (uint64_t) time (NULL) * 1000;
-}
-
 static int
-cookie_age_ok (uint64_t issued_ms)
+cookie_age_ok (uint64_t issued_ms, uint64_t now)
 {
-  uint64_t now = cookie_now_ms ();
-
   if (issued_ms > now)		/* From a clock ahead of ours.  */
     return issued_ms - now <= COOKIE_MAX_AHEAD_MS;
   return now - issued_ms <= COOKIE_MAX_AGE_MS;
@@ -287,7 +278,8 @@ ech_block_open (const uint8_t secret[32], const uint8_t *aad, size_t aad_len,
 
 static int
 make_cookie (const gq_dtls_cookies *ck, const uint8_t *binding, size_t bl,
-             const struct cookie *c, uint8_t *out, size_t *out_len)
+             const struct cookie *c, uint8_t *out, size_t *out_len,
+             uint64_t now_ms)
 {
   size_t n = 0;
 
@@ -302,7 +294,7 @@ make_cookie (const gq_dtls_cookies *ck, const uint8_t *binding, size_t bl,
   memcpy (out + n, c->check, CHECK_LEN);
   n += CHECK_LEN;
   {
-    uint64_t issued = cookie_now_ms ();
+    uint64_t issued = now_ms;
     size_t i;
 
     for (i = 0; i < COOKIE_ISSUED_LEN; i++)
@@ -324,7 +316,7 @@ make_cookie (const gq_dtls_cookies *ck, const uint8_t *binding, size_t bl,
 /* Authenticate and parse a cookie.  1 if valid.  */
 static int
 open_cookie (const gq_dtls_cookies *ck, const uint8_t *binding, size_t bl,
-             gq_slice s, struct cookie *c)
+             gq_slice s, struct cookie *c, uint64_t now_ms)
 {
   uint8_t tag[TAG_LEN];
   const uint8_t *secret = NULL;
@@ -373,7 +365,7 @@ open_cookie (const gq_dtls_cookies *ck, const uint8_t *binding, size_t bl,
 
       for (i = 0; i < COOKIE_ISSUED_LEN; i++)
         issued = (issued << 8) | s.data[off + i];
-      if (!cookie_age_ok (issued))
+      if (!cookie_age_ok (issued, now_ms))
         return 0;
     }
   c->suite = (uint16_t) (((unsigned) s.data[1] << 8) | s.data[2]);
@@ -624,7 +616,7 @@ int
 gq_dtls_listen (gq_dtls_cookies *ck, const gq_tls_server_config *config,
                 const uint8_t *binding, size_t bl, const uint8_t *dgram,
                 size_t len, uint8_t *reply, size_t reply_cap,
-                size_t *reply_len, gq_tls_dtls_prime *prime)
+                size_t *reply_len, gq_tls_dtls_prime *prime, uint64_t now_ns)
 {
   struct first x;
   struct hello h;
@@ -684,7 +676,7 @@ gq_dtls_listen (gq_dtls_cookies *ck, const gq_tls_server_config *config,
           && (((size_t) h.cookie.data[0] << 8) | h.cookie.data[1])
              == h.cookie.len - 2)
         cv = (gq_slice) { h.cookie.data + 2, h.cookie.len - 2 };
-      if (cv.len && open_cookie (ck, binding, bl, cv, &c)
+      if (cv.len && open_cookie (ck, binding, bl, cv, &c, now_ns / 1000000)
           && check_of (h.random, h.suites, chk) == GQ_OK
           && gq_ct_equal (chk, c.check, CHECK_LEN)
           && in_list16 (h.suites, c.suite)
@@ -803,7 +795,8 @@ again:
       return GQ_ERR_CRYPTO;
   }
   TRY (check_of (h.random, h.suites, c.check));
-  TRY (make_cookie (ck, binding, bl, &c, cookie, &cookie_len));
+  TRY (make_cookie (ck, binding, bl, &c, cookie, &cookie_len,
+                    now_ns / 1000000));
   TRY (build_hrr (&c, cookie, cookie_len, hrr, sizeof hrr, &hrr_len));
 
   /* The reply: one plaintext record (epoch 0, record 0) carrying message

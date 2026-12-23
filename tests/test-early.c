@@ -189,18 +189,12 @@ l_alert (void *u, unsigned code)
 
 struct env
 {
-  uint64_t now;
+  uint64_t now;			/* Milliseconds: the engine is told in ns.  */
   uint64_t created;
   uint32_t max_early;
   const char *alpn;
   gq_replay_cache *cache;
 };
-
-static uint64_t
-now_hook (void *u)
-{
-  return ((struct env *) u)->now;
-}
 
 static int
 lookup_psk (void *u, const uint8_t *id, size_t len, gq_session_state *s)
@@ -263,8 +257,6 @@ run_server (struct env *e, const uint8_t *ch, size_t n, struct log *lg,
   cfg.select_credentials = no_credentials;
   cfg.psk_lookup = lookup_psk;
   cfg.psk_user = e;
-  cfg.hooks.now_ms = now_hook;
-  cfg.hooks.user = e;
   cfg.max_early_data = server_max;
   if (with_replay)
     {
@@ -278,7 +270,8 @@ run_server (struct env *e, const uint8_t *ch, size_t n, struct log *lg,
   memset (lg, 0, sizeof *lg);
   lg->alert = -1;
   CHECK_EQ (gq_tls_server_new (&t, &cfg, &sink), GQ_OK);
-  r = gq_tls_feed (t, GQ_LEVEL_INITIAL, &p, &l);
+  r = gq_tls_feed (t, GQ_LEVEL_INITIAL, &p, &l,
+                   e->now * UINT64_C (1000000));
   if (out)
     *out = t;
   else
@@ -358,7 +351,8 @@ test_server_on_rfc_early_data (void)
     const uint8_t *p = eoed;
     size_t l = 4;
 
-    CHECK_EQ (gq_tls_feed (t, GQ_LEVEL_EARLY, &p, &l), GQ_OK);
+    CHECK_EQ (gq_tls_feed (t, GQ_LEVEL_EARLY, &p, &l,
+                           e.now * UINT64_C (1000000)), GQ_OK);
   }
   hsr = find_secret (&lg, GQ_LEVEL_HANDSHAKE, GQ_DIR_READ);
   CHECK (hsr != NULL);

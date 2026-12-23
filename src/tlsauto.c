@@ -189,15 +189,16 @@ decide (const gq_tlsauto *c, const uint8_t *d, size_t n)
 }
 
 static int
-server_receive (gq_tlsauto *c, const uint8_t *data, size_t len)
+server_receive (gq_tlsauto *c, const uint8_t *data, size_t len,
+                uint64_t now_ns)
 {
   unsigned v;
   int r;
 
   if (c->c13)
-    return gq_tlsconn_receive (c->c13, data, len);
+    return gq_tlsconn_receive (c->c13, data, len, now_ns);
   if (c->c12)
-    return gq_tls12conn_receive (c->c12, data, len);
+    return gq_tls12conn_receive (c->c12, data, len, now_ns);
   if (c->npending + len > c->cap)
     {
       size_t cap = (c->npending + len) * 2 + 512;
@@ -218,8 +219,8 @@ server_receive (gq_tlsauto *c, const uint8_t *data, size_t len)
     return r;
   data = c->pending;
   len = c->npending;
-  r = v == 0x0304 ? gq_tlsconn_receive (c->c13, data, len)
-                  : gq_tls12conn_receive (c->c12, data, len);
+  r = v == 0x0304 ? gq_tlsconn_receive (c->c13, data, len, now_ns)
+                  : gq_tls12conn_receive (c->c12, data, len, now_ns);
   memset (c->pending, 0, c->npending);
   free (c->pending);
   c->pending = NULL;
@@ -414,14 +415,15 @@ client_decide (const uint8_t *d, size_t n)
 }
 
 static int
-client_receive (gq_tlsauto *c, const uint8_t *data, size_t len)
+client_receive (gq_tlsauto *c, const uint8_t *data, size_t len,
+                uint64_t now_ns)
 {
   unsigned v;
   int r;
 
   if (!c->undecided)
-    return c->c13 ? gq_tlsconn_receive (c->c13, data, len)
-                  : gq_tls12conn_receive (c->c12, data, len);
+    return c->c13 ? gq_tlsconn_receive (c->c13, data, len, now_ns)
+                  : gq_tls12conn_receive (c->c12, data, len, now_ns);
   if (c->npending + len > c->cap)
     {
       size_t cap = (c->npending + len) * 2 + 512;
@@ -449,12 +451,12 @@ client_receive (gq_tlsauto *c, const uint8_t *data, size_t len)
       r = c->have_ch ? gq_tls12conn_client_new (&c->c12, &c->cfg12, &c->ev)
                      : GQ_ERR_INVAL;
       if (r == GQ_OK)
-        r = gq_tls12conn_client_adopt (c->c12, c->ch, c->ch_len);
+        r = gq_tls12conn_client_adopt (c->c12, c->ch, c->ch_len, now_ns);
       if (r == GQ_OK)
-        r = gq_tls12conn_receive (c->c12, data, len);
+        r = gq_tls12conn_receive (c->c12, data, len, now_ns);
     }
   else
-    r = gq_tlsconn_receive (c->c13, data, len);
+    r = gq_tlsconn_receive (c->c13, data, len, now_ns);
   memset (c->pending, 0, c->npending);
   free (c->pending);
   c->pending = NULL;
@@ -463,21 +465,22 @@ client_receive (gq_tlsauto *c, const uint8_t *data, size_t len)
 }
 
 int
-gq_tlsauto_start (gq_tlsauto *c)
+gq_tlsauto_start (gq_tlsauto *c, uint64_t now_ns)
 {
   if (c->server)
     return GQ_OK;
   if (c->c13)
-    return gq_tlsconn_start (c->c13);
-  return gq_tls12conn_start (c->c12);
+    return gq_tlsconn_start (c->c13, now_ns);
+  return gq_tls12conn_start (c->c12, now_ns);
 }
 
 int
-gq_tlsauto_receive (gq_tlsauto *c, const uint8_t *data, size_t len)
+gq_tlsauto_receive (gq_tlsauto *c, const uint8_t *data, size_t len,
+                    uint64_t now_ns)
 {
   if (c->server)
-    return server_receive (c, data, len);
-  return client_receive (c, data, len);
+    return server_receive (c, data, len, now_ns);
+  return client_receive (c, data, len, now_ns);
 }
 
 int

@@ -23,7 +23,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 #include <quickstep/status.h>
 #include <quickstep/policy.h>
@@ -46,9 +45,7 @@
 uint64_t
 gqi_now_ms (const gq_tls *t)
 {
-  if (t->cfg.hooks.now_ms)
-    return t->cfg.hooks.now_ms (t->cfg.hooks.user);
-  return (uint64_t) time (NULL) * 1000;
+  return t->now_ns / 1000000;
 }
 
 int
@@ -1054,13 +1051,14 @@ make_grease (gq_tls *t)
 }
 
 int
-gq_tls_start (gq_tls *t)
+gq_tls_start (gq_tls *t, uint64_t now_ns)
 {
   size_t i, want;
   unsigned first;
 
   if (t == NULL || t->st != ST_NEW || t->role != ROLE_CLIENT)
     return GQ_ERR_INVAL;
+  t->now_ns = now_ns;
 
   TRY (gqi_rnd (t, t->random, 32));
   if (t->ech_real)
@@ -1720,7 +1718,7 @@ on_certificate (gq_tls *t, gq_slice msg, gq_slice body)
       size_t matched = 0;
 
       if (gq_dane_verify (t->cfg.tlsa, t->cfg.n_tlsa, chain, n, t->cfg.trust,
-                          name, &matched, &why) != GQ_OK)
+                          name, gqi_now_ms (t) / 1000, &matched, &why) != GQ_OK)
         return gqi_fail (t, gqi_cert_error_alert (why), GQ_ERR_CERT);
       t->info.dane = t->cfg.tlsa[matched].usage + 1;
     }
@@ -1728,7 +1726,7 @@ on_certificate (gq_tls *t, gq_slice msg, gq_slice body)
     {
       enum gq_cert_error why;
 
-      if (gq_trust_verify_chain (t->cfg.trust, chain, n, name, &why) != GQ_OK)
+      if (gq_trust_verify_chain (t->cfg.trust, chain, n, name, gqi_now_ms (t) / 1000, &why) != GQ_OK)
         return gqi_fail (t, gqi_cert_error_alert (why), GQ_ERR_CERT);
     }
   if (gq_pubkey_from_cert (&t->peer_key, chain[0].data, chain[0].len) != GQ_OK)
@@ -2233,11 +2231,13 @@ body_len (const uint8_t *p)
 }
 
 int
-gq_tls_feed (gq_tls *t, enum gq_level level, const uint8_t **buf, size_t *len)
+gq_tls_feed (gq_tls *t, enum gq_level level, const uint8_t **buf, size_t *len,
+             uint64_t now_ns)
 {
   if (t == NULL || buf == NULL || len == NULL || t->st == ST_NEW
       || t->st == ST_FAILED)
     return GQ_ERR_INVAL;
+  t->now_ns = now_ns;
 
   while (*len > 0)
     {

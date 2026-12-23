@@ -119,7 +119,7 @@ verify (gq_trust *t, const struct tst_cert *leaf, const char *host,
 {
   gnutls_datum_t d;
   gq_slice s = der (leaf, &d);
-  int r = gq_trust_verify_chain (t, &s, 1, host, why);
+  int r = gq_trust_verify_chain (t, &s, 1, host, tst_now_s (), why);
 
   gnutls_free (d.data);
   return r;
@@ -168,22 +168,22 @@ test_mldsa_hybrid_chains (void)
       c[0] = leaf.chain[0];
 
       /* Accepted, with and without a host name, under the MEDIUM profile.  */
-      CHECK_EQ (gq_trust_verify_chain (t, c, 1, "example.test", &why), GQ_OK);
+      CHECK_EQ (gq_trust_verify_chain (t, c, 1, "example.test", tst_now_s (), &why), GQ_OK);
       CHECK_EQ (why, GQ_CERT_OK);
-      CHECK_EQ (gq_trust_verify_chain (t, c, 1, NULL, &why), GQ_OK);
+      CHECK_EQ (gq_trust_verify_chain (t, c, 1, NULL, tst_now_s (), &why), GQ_OK);
 
       /* ...and refused as any chain is.  */
-      CHECK_EQ (gq_trust_verify_chain (t, c, 1, "other.test", &why),
+      CHECK_EQ (gq_trust_verify_chain (t, c, 1, "other.test", tst_now_s (), &why),
                 GQ_ERR_CERT);
       CHECK_EQ (why, GQ_CERT_HOSTNAME);
-      CHECK_EQ (gq_trust_verify_chain (t_other, c, 1, "example.test", &why),
+      CHECK_EQ (gq_trust_verify_chain (t_other, c, 1, "example.test", tst_now_s (), &why),
                 GQ_ERR_CERT);
       CHECK_EQ (why, GQ_CERT_UNTRUSTED);
-      CHECK_EQ (gq_trust_verify_chain (empty, c, 1, "example.test", &why),
+      CHECK_EQ (gq_trust_verify_chain (empty, c, 1, "example.test", tst_now_s (), &why),
                 GQ_ERR_CERT);
       CHECK_EQ (why, GQ_CERT_UNTRUSTED);
       c[0] = expired.chain[0];
-      CHECK_EQ (gq_trust_verify_chain (t, c, 1, "example.test", &why),
+      CHECK_EQ (gq_trust_verify_chain (t, c, 1, "example.test", tst_now_s (), &why),
                 GQ_ERR_CERT);
       CHECK_EQ (why, GQ_CERT_EXPIRED);
 
@@ -191,17 +191,17 @@ test_mldsa_hybrid_chains (void)
       memcpy (bad, leaf.cert, leaf.cert_len);
       bad[leaf.cert_len - 1] ^= 1;
       c[0] = (gq_slice) { bad, leaf.cert_len };
-      CHECK_EQ (gq_trust_verify_chain (t, c, 1, "example.test", &why),
+      CHECK_EQ (gq_trust_verify_chain (t, c, 1, "example.test", tst_now_s (), &why),
                 GQ_ERR_CERT);
       CHECK (why != GQ_CERT_OK);
 
       /* The purpose: a client certificate serves a client, and a server
          certificate a server.  */
       c[0] = client.chain[0];
-      CHECK_EQ (gq_trust_verify_chain_for (t, c, 1, NULL, GQ_PURPOSE_CLIENT,
+      CHECK_EQ (gq_trust_verify_chain_for (t, c, 1, NULL, GQ_PURPOSE_CLIENT, tst_now_s (),
                                            &why), GQ_OK);
       CHECK_EQ (gq_trust_verify_chain_for (t, c, 1, "client.test",
-                                           GQ_PURPOSE_SERVER, &why),
+                                           GQ_PURPOSE_SERVER, tst_now_s (), &why),
                 GQ_ERR_CERT);
 
       tst_free_mldsa_cert (&leaf);
@@ -230,7 +230,7 @@ verify_chain (gq_trust *t, const struct tst_cert *const *certs, size_t n,
 
   for (i = 0; i < n; i++)
     s[i] = der (certs[i], &d[i]);
-  r = gq_trust_verify_chain (t, s, n, host, why);
+  r = gq_trust_verify_chain (t, s, n, host, tst_now_s (), why);
   for (i = 0; i < n; i++)
     gnutls_free (d[i].data);
   return r;
@@ -312,7 +312,7 @@ test_mldsa_chains (void)
     bad[s.len - 1] ^= 1;
     cs[0] = (gq_slice) { bad, s.len };
     cs[1] = der (&mid, &dm);
-    CHECK_EQ (gq_trust_verify_chain (t, cs, 2, "example.test", &why),
+    CHECK_EQ (gq_trust_verify_chain (t, cs, 2, "example.test", tst_now_s (), &why),
               GQ_ERR_CERT);
     CHECK (why != GQ_CERT_OK);
     gnutls_free (dm.data);
@@ -427,12 +427,12 @@ test_names_and_paths (void)
                        GNUTLS_DIG_SHA256), 0);
   chain[0] = der (&under_ok, &d[0]);
   chain[1] = der (&midok, &d[1]);
-  CHECK_EQ (gq_trust_verify_chain (t, chain, 2, "under.test", &why), GQ_OK);
+  CHECK_EQ (gq_trust_verify_chain (t, chain, 2, "under.test", tst_now_s (), &why), GQ_OK);
   gnutls_free (d[0].data);
   gnutls_free (d[1].data);
   chain[0] = der (&under_bad, &d[0]);
   chain[1] = der (&midbad, &d[1]);
-  CHECK_EQ (gq_trust_verify_chain (t, chain, 2, "under.test", &why),
+  CHECK_EQ (gq_trust_verify_chain (t, chain, 2, "under.test", tst_now_s (), &why),
             GQ_ERR_CERT);
   gnutls_free (d[0].data);
   gnutls_free (d[1].data);
@@ -460,8 +460,8 @@ test_names_and_paths (void)
     /* Leaf first.  */
     for (i = 0; i <= N; i++)
       ch[i] = der (&c[N - i], &dd[i]);
-    CHECK (gq_trust_verify_chain (t, ch, N + 1, "deep.test", &why) != GQ_OK);
-    CHECK (gq_trust_verify_chain (t, ch, 3, "deep.test", &why) != GQ_OK);
+    CHECK (gq_trust_verify_chain (t, ch, N + 1, "deep.test", tst_now_s (), &why) != GQ_OK);
+    CHECK (gq_trust_verify_chain (t, ch, 3, "deep.test", tst_now_s (), &why) != GQ_OK);
     for (i = 0; i <= N; i++)
       {
         gnutls_free (dd[i].data);
@@ -488,14 +488,14 @@ test_add_der (const struct tst_cert *ca, const struct tst_cert *leaf)
   CHECK_EQ (gnutls_x509_crt_export2 (leaf->crt, GNUTLS_X509_FMT_DER, &l), 0);
   chain[0] = (gq_slice) { l.data, l.size };
   CHECK_EQ (gq_trust_new (&t), GQ_OK);
-  CHECK_EQ (gq_trust_verify_chain (t, chain, 1, "example.test", &why),
+  CHECK_EQ (gq_trust_verify_chain (t, chain, 1, "example.test", tst_now_s (), &why),
             GQ_ERR_CERT);
   CHECK_EQ (why, GQ_CERT_UNTRUSTED);
   CHECK_EQ (gq_trust_add_der (t, "junk", 4), GQ_ERR_CERT);
   CHECK_EQ (gq_trust_add_der (t, NULL, 4), GQ_ERR_INVAL);
   CHECK_EQ (gq_trust_add_der (NULL, d.data, d.size), GQ_ERR_INVAL);
   CHECK_EQ (gq_trust_add_der (t, d.data, d.size), GQ_OK);
-  CHECK_EQ (gq_trust_verify_chain (t, chain, 1, "example.test", &why), GQ_OK);
+  CHECK_EQ (gq_trust_verify_chain (t, chain, 1, "example.test", tst_now_s (), &why), GQ_OK);
   gq_trust_free (t);
   gnutls_free (l.data);
 
@@ -513,9 +513,9 @@ test_add_der (const struct tst_cert *ca, const struct tst_cert *leaf)
     chain[1] = (gq_slice) { m.data, m.size };
     CHECK_EQ (gq_trust_new (&t), GQ_OK);
     CHECK_EQ (gq_trust_add_der (t, m.data, m.size), GQ_OK);
-    CHECK_EQ (gq_trust_verify_chain (t, chain, 2, "example.test", &why),
+    CHECK_EQ (gq_trust_verify_chain (t, chain, 2, "example.test", tst_now_s (), &why),
               GQ_OK);
-    CHECK_EQ (gq_trust_verify_chain (t, chain, 1, "example.test", &why),
+    CHECK_EQ (gq_trust_verify_chain (t, chain, 1, "example.test", tst_now_s (), &why),
               GQ_OK);
     gq_trust_free (t);
     gnutls_free (m.data);
@@ -524,6 +524,88 @@ test_add_der (const struct tst_cert *ca, const struct tst_cert *leaf)
   tst_free_cert (&mid);
   tst_free_cert (&tip);
   gnutls_free (d.data);
+}
+
+/* The library reads no clock: the time of a verification is the one it is
+   given.  A certificate valid between T-1h and T+24h is good at T, not
+   before it began or after it ended, and one that has expired by the
+   system's clock is good at a time inside its validity.  The anchor's own
+   validity counts too.  */
+static void
+test_time (void)
+{
+  struct tst_cert ca, short_ca, leaf, past, late;
+  gq_trust *t, *ts;
+  gnutls_datum_t d, dp, dl, dc, dsc;
+  gq_slice s, sp, sl;
+  enum gq_cert_error why;
+  uint64_t T = tst_now_s ();
+  gnutls_datum_t ders;
+
+  CHECK_EQ (make_cert (&ca, "Test CA", NULL, NULL, -86400, 864000,
+                       GNUTLS_DIG_SHA256), 0);
+  CHECK_EQ (make_cert (&leaf, "example.test", "example.test", &ca, -3600,
+                       86400, GNUTLS_DIG_SHA256), 0);
+  /* Expired by the system's clock, valid from T-2h to T-1h.  */
+  CHECK_EQ (make_cert (&past, "example.test", "example.test", &ca, -7200,
+                       -3600, GNUTLS_DIG_SHA256), 0);
+  /* An anchor that is good for an hour, and a leaf from it that is good for a
+     day.  */
+  CHECK_EQ (make_cert (&short_ca, "Short CA", NULL, NULL, -3600, 3600,
+                       GNUTLS_DIG_SHA256), 0);
+  CHECK_EQ (make_cert (&late, "example.test", "example.test", &short_ca,
+                       -3600, 86400, GNUTLS_DIG_SHA256), 0);
+  CHECK_EQ (gq_trust_new (&t), GQ_OK);
+  CHECK_EQ (gq_trust_new (&ts), GQ_OK);
+  CHECK_EQ (gnutls_x509_crt_export2 (ca.crt, GNUTLS_X509_FMT_DER, &dc), 0);
+  CHECK_EQ (gq_trust_add_der (t, dc.data, dc.size), GQ_OK);
+  CHECK_EQ (gnutls_x509_crt_export2 (short_ca.crt, GNUTLS_X509_FMT_DER, &dsc), 0);
+  CHECK_EQ (gq_trust_add_der (ts, dsc.data, dsc.size), GQ_OK);
+
+  s = der (&leaf, &d);
+  sp = der (&past, &dp);
+  sl = der (&late, &dl);
+  (void) ders;
+
+  /* At T, and anywhere in the validity.  */
+  CHECK_EQ (gq_trust_verify_chain (t, &s, 1, "example.test", T, &why), GQ_OK);
+  CHECK_EQ (gq_trust_verify_chain (t, &s, 1, "example.test", T + 80000, &why),
+            GQ_OK);
+  /* Before it began, and after it ended.  */
+  CHECK_EQ (gq_trust_verify_chain (t, &s, 1, "example.test", T - 7200, &why),
+            GQ_ERR_CERT);
+  CHECK_EQ (why, GQ_CERT_EXPIRED);
+  CHECK_EQ (gq_trust_verify_chain (t, &s, 1, "example.test", T + 2 * 86400,
+                                   &why), GQ_ERR_CERT);
+  CHECK_EQ (why, GQ_CERT_EXPIRED);
+  /* Expired by the system's clock, and good at the time it is told.  */
+  CHECK_EQ (gq_trust_verify_chain (t, &sp, 1, "example.test", T - 5400, &why),
+            GQ_OK);
+  CHECK_EQ (gq_trust_verify_chain (t, &sp, 1, "example.test", T, &why),
+            GQ_ERR_CERT);
+  CHECK_EQ (why, GQ_CERT_EXPIRED);
+  /* The anchor ended an hour from T, the leaf did not.  */
+  CHECK_EQ (gq_trust_verify_chain (ts, &sl, 1, "example.test", T, &why), GQ_OK);
+  CHECK_EQ (gq_trust_verify_chain (ts, &sl, 1, "example.test", T + 7200, &why),
+            GQ_ERR_CERT);
+  CHECK_EQ (why, GQ_CERT_EXPIRED);
+  /* A time of 0 is long before any of them: fail closed, not "now".  */
+  CHECK_EQ (gq_trust_verify_chain (t, &s, 1, "example.test", 0, &why),
+            GQ_ERR_CERT);
+  CHECK_EQ (why, GQ_CERT_EXPIRED);
+
+  gnutls_free (d.data);
+  gnutls_free (dp.data);
+  gnutls_free (dl.data);
+  gnutls_free (dc.data);
+  gnutls_free (dsc.data);
+  gq_trust_free (t);
+  gq_trust_free (ts);
+  tst_free_cert (&ca);
+  tst_free_cert (&short_ca);
+  tst_free_cert (&leaf);
+  tst_free_cert (&past);
+  tst_free_cert (&late);
 }
 
 int
@@ -540,6 +622,7 @@ main (void)
   CHECK_EQ (make_cert (&leaf, "example.test", "example.test", &ca, -3600,
                        86400, GNUTLS_DIG_SHA256), 0);
   test_add_der (&ca, &leaf);
+  test_time ();
   CHECK_EQ (make_cert (&expired, "example.test", "example.test", &ca, -7200,
                        -3600, GNUTLS_DIG_SHA256), 0);
 
@@ -559,10 +642,10 @@ main (void)
   CHECK_EQ (verify (t, &expired, "example.test", &why), GQ_ERR_CERT);
   CHECK_EQ (why, GQ_CERT_EXPIRED);
 
-  CHECK_EQ (gq_trust_verify_chain (t, &junk, 1, NULL, &why), GQ_ERR_CERT);
+  CHECK_EQ (gq_trust_verify_chain (t, &junk, 1, NULL, tst_now_s (), &why), GQ_ERR_CERT);
   CHECK_EQ (why, GQ_CERT_MALFORMED);
 
-  CHECK_EQ (gq_trust_verify_chain (t, NULL, 0, NULL, &why), GQ_ERR_INVAL);
+  CHECK_EQ (gq_trust_verify_chain (t, NULL, 0, NULL, tst_now_s (), &why), GQ_ERR_INVAL);
 
   /* SHA-1 signatures must be refused.  Some GnuTLS builds refuse to even
      create one; then there is nothing to test.  */

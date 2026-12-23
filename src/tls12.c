@@ -24,7 +24,6 @@
 
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 #include <quickstep/status.h>
 #include <quickstep/policy.h>
@@ -65,9 +64,7 @@ static const uint16_t cert_sigs[] = {
 uint64_t
 g12_now_ms (const gq_tls12 *t)
 {
-  if (t->cfg.hooks.now_ms)
-    return t->cfg.hooks.now_ms (t->cfg.hooks.user);
-  return (uint64_t) time (NULL) * 1000;
+  return t->now_ns / 1000000;
 }
 
 int
@@ -592,7 +589,8 @@ gq_tls12_client_offer (const gq_tls_config *cfg, uint16_t *suites,
 }
 
 int
-gq_tls12_client_adopt (gq_tls12 *t, const uint8_t *hello, size_t len)
+gq_tls12_client_adopt (gq_tls12 *t, const uint8_t *hello, size_t len,
+                       uint64_t now_ns)
 {
   size_t sid, i;
   gq_client_hello ch;
@@ -601,6 +599,7 @@ gq_tls12_client_adopt (gq_tls12 *t, const uint8_t *hello, size_t len)
   if (t == NULL || t->server || t->st != S12_NEW || hello == NULL
       || len < 4 + 2 + 32 + 1 || hello[0] != GQ_HS_CLIENT_HELLO)
     return GQ_ERR_INVAL;
+  t->now_ns = now_ns;
   sid = hello[38];
   if (sid > 32 || 39 + sid > len)
     return GQ_ERR_INVAL;
@@ -656,10 +655,11 @@ gq_tls12_client_adopt (gq_tls12 *t, const uint8_t *hello, size_t len)
 }
 
 int
-gq_tls12_start (gq_tls12 *t)
+gq_tls12_start (gq_tls12 *t, uint64_t now_ns)
 {
   if (t == NULL || t->server || t->st != S12_NEW)
     return GQ_ERR_INVAL;
+  t->now_ns = now_ns;
   TRY (g12_rnd (t, t->client_random, 32));
   if (session_usable (t))
     {
@@ -892,7 +892,7 @@ c_on_certificate (gq_tls12 *t, gq_slice msg, gq_slice body)
     {
       enum gq_cert_error why;
 
-      if (gq_trust_verify_chain (t->cfg.trust, chain, n, t->cfg.server_name,
+      if (gq_trust_verify_chain (t->cfg.trust, chain, n, t->cfg.server_name, g12_now_ms (t) / 1000,
                                  &why) != GQ_OK)
         return g12_fail (t, gqi_cert_error_alert (why), GQ_ERR_CERT);
     }
@@ -1161,11 +1161,12 @@ body_len (const uint8_t *p)
 }
 
 int
-gq_tls12_feed (gq_tls12 *t, const uint8_t **buf, size_t *len)
+gq_tls12_feed (gq_tls12 *t, const uint8_t **buf, size_t *len, uint64_t now_ns)
 {
   if (t == NULL || buf == NULL || len == NULL || t->st == S12_NEW
       || t->st == S12_FAILED)
     return GQ_ERR_INVAL;
+  t->now_ns = now_ns;
 
   while (*len > 0)
     {

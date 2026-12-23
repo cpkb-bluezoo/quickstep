@@ -110,8 +110,9 @@ int gq_tlsa_usable (const gq_tlsa *r);
 int gq_tlsa_match (const gq_tlsa *r, gq_slice cert);
 
 /* Authenticate CHAIN (N DER certificates, the leaf first, as the server sent
-   them) against the N_RECS records, as above.  TRUST and NAME are used for
-   the usages that validate a chain: TRUST may be NULL when the records have
+   them) against the N_RECS records, as above.  NOW_S is the time in seconds
+   since the epoch that the validations are made at (trust.h).  TRUST and
+   NAME are used for the usages that validate a chain: TRUST may be NULL when the records have
    none of PKIX-TA and PKIX-EE, NAME may not be NULL for a chain that is to
    validate, which is DANE-TA, PKIX-EE and PKIX-TA.
 
@@ -123,7 +124,8 @@ int gq_tlsa_match (const gq_tlsa *r, gq_slice cert);
    of more than 32 certificates.  */
 int gq_dane_verify (const gq_tlsa *recs, size_t n_recs, const gq_slice *chain,
                     size_t n, const gq_trust *trust, const char *name,
-                    size_t *matched, enum gq_cert_error *why);
+                    uint64_t now_s, size_t *matched,
+                    enum gq_cert_error *why);
 
 #ifdef __cplusplus
 }

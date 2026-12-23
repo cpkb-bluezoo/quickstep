@@ -123,16 +123,10 @@ peer_init (struct peer *p, enum kind k)
   p->ev.closed = ev_closed;
 }
 
-/* The engines' wall clock, and the time the session below was received:
-   fixed, so that nothing depends on the date.  */
-#define TEST_NOW_MS UINT64_C (1700000000000)
-
-static uint64_t
-test_now_ms (void *user)
-{
-  (void) user;
-  return TEST_NOW_MS;
-}
+/* The time the engines are told, and the time the session below was
+   received.  One value for the run, taken from the clock, since the
+   certificates are made relative to it.  */
+#define TEST_NOW_MS (tst_now_ns () / 1000000)
 
 static gq_tls_config
 client_cfg (void)
@@ -142,7 +136,6 @@ client_cfg (void)
   memset (&c, 0, sizeof c);
   c.server_name = "example.test";
   c.trust = fx_trust;
-  c.hooks.now_ms = test_now_ms;
   return c;
 }
 
@@ -155,7 +148,6 @@ server_cfg (void)
   c.credentials.chain = fx_ec.chain;
   c.credentials.n_chain = 1;
   c.credentials.key = fx_ec.key;
-  c.hooks.now_ms = test_now_ms;
   return c;
 }
 
@@ -174,9 +166,9 @@ peer_recv (struct peer *p, const uint8_t *d, size_t n)
 {
   switch (p->kind)
     {
-    case K13: return gq_tlsconn_receive (p->c13, d, n);
-    case K12: return gq_tls12conn_receive (p->c12, d, n);
-    default: return gq_tlsauto_receive (p->ca, d, n);
+    case K13: return gq_tlsconn_receive (p->c13, d, n, tst_now_ns ());
+    case K12: return gq_tls12conn_receive (p->c12, d, n, tst_now_ns ());
+    default: return gq_tlsauto_receive (p->ca, d, n, tst_now_ns ());
     }
 }
 
@@ -235,16 +227,16 @@ make_client (struct peer *p, enum kind k, unsigned auto_versions)
     {
     case K13:
       CHECK_EQ (gq_tlsconn_client_new (&p->c13, &cfg, &p->ev), GQ_OK);
-      CHECK_EQ (gq_tlsconn_start (p->c13), GQ_OK);
+      CHECK_EQ (gq_tlsconn_start (p->c13, tst_now_ns ()), GQ_OK);
       break;
     case K12:
       CHECK_EQ (gq_tls12conn_client_new (&p->c12, &cfg, &p->ev), GQ_OK);
-      CHECK_EQ (gq_tls12conn_start (p->c12), GQ_OK);
+      CHECK_EQ (gq_tls12conn_start (p->c12, tst_now_ns ()), GQ_OK);
       break;
     default:
       CHECK_EQ (gq_tlsauto_client_new (&p->ca, &cfg, &p->ev, auto_versions),
                 GQ_OK);
-      CHECK_EQ (gq_tlsauto_start (p->ca), GQ_OK);
+      CHECK_EQ (gq_tlsauto_start (p->ca, tst_now_ns ()), GQ_OK);
       break;
     }
 }
@@ -450,7 +442,7 @@ test_big_hello_fallback (void)
       peer_init (&c, KAUTO);
       make_server (&s, k ? S_BARE12 : S_AUTO12);
       CHECK_EQ (gq_tlsauto_client_new (&c.ca, &cfg, &c.ev, 0), GQ_OK);
-      CHECK_EQ (gq_tlsauto_start (c.ca), GQ_OK);
+      CHECK_EQ (gq_tlsauto_start (c.ca, tst_now_ns ()), GQ_OK);
       CHECK (c.out.n > 4096 + 5);
       pump (&c, &s, 100000);
       CHECK (c.connected && s.connected);
@@ -614,7 +606,7 @@ test_hello_over_one_record (void)
       peer_init (&c, KAUTO);
       make_server (&s, k ? S_BARE12 : S_AUTO12);
       CHECK_EQ (gq_tlsauto_client_new (&c.ca, &cfg, &c.ev, 0), GQ_OK);
-      CHECK_EQ (gq_tlsauto_start (c.ca), GQ_OK);
+      CHECK_EQ (gq_tlsauto_start (c.ca, tst_now_ns ()), GQ_OK);
       CHECK (c.out.n > 12000);
       pump (&c, &s, 100000);
       CHECK (c.connected && s.connected);
@@ -709,16 +701,16 @@ make_vp_client (struct peer *p, enum kind k, unsigned auto_versions,
     {
     case K13:
       CHECK_EQ (gq_tlsconn_client_new (&p->c13, &cfg, &p->ev), GQ_OK);
-      CHECK_EQ (gq_tlsconn_start (p->c13), GQ_OK);
+      CHECK_EQ (gq_tlsconn_start (p->c13, tst_now_ns ()), GQ_OK);
       break;
     case K12:
       CHECK_EQ (gq_tls12conn_client_new (&p->c12, &cfg, &p->ev), GQ_OK);
-      CHECK_EQ (gq_tls12conn_start (p->c12), GQ_OK);
+      CHECK_EQ (gq_tls12conn_start (p->c12, tst_now_ns ()), GQ_OK);
       break;
     default:
       CHECK_EQ (gq_tlsauto_client_new (&p->ca, &cfg, &p->ev, auto_versions),
                 GQ_OK);
-      CHECK_EQ (gq_tlsauto_start (p->ca), GQ_OK);
+      CHECK_EQ (gq_tlsauto_start (p->ca, tst_now_ns ()), GQ_OK);
       break;
     }
 }

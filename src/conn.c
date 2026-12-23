@@ -1496,7 +1496,7 @@ client_setup (gq_conn *c, int use_token)
   make_sink (c, &sink);
   r = gq_tls_client_new (&c->tls, &c->ctls, &sink);
   if (r == GQ_OK)
-    r = gq_tls_start (c->tls);
+    r = gq_tls_start (c->tls, conn_wall_seconds (c) * 1000000000u);
   return r;
 }
 

@@ -107,7 +107,7 @@ gq_trust_add_der (gq_trust *t, const void *der, size_t len)
 int
 gq_trust_verify_chain_for (const gq_trust *t, const gq_slice *chain, size_t n,
                            const char *hostname, enum gq_cert_purpose purpose,
-                           enum gq_cert_error *why)
+                           uint64_t now_s, enum gq_cert_error *why)
 {
   enum gq_cert_error reason = GQ_CERT_OTHER;
   int r;
@@ -116,7 +116,7 @@ gq_trust_verify_chain_for (const gq_trust *t, const gq_slice *chain, size_t n,
     *why = GQ_CERT_OTHER;
   if (t == NULL || chain == NULL || n == 0 || n > 32)
     return GQ_ERR_INVAL;
-  r = gqb_trust_verify (t->b, chain, n, hostname, purpose, &reason);
+  r = gqb_trust_verify (t->b, chain, n, hostname, purpose, now_s, &reason);
   if (why)
     *why = reason;
   return r;
@@ -124,10 +124,11 @@ gq_trust_verify_chain_for (const gq_trust *t, const gq_slice *chain, size_t n,
 
 int
 gq_trust_verify_chain (const gq_trust *t, const gq_slice *chain, size_t n,
-                       const char *hostname, enum gq_cert_error *why)
+                       const char *hostname, uint64_t now_s,
+                       enum gq_cert_error *why)
 {
   return gq_trust_verify_chain_for (t, chain, n, hostname, GQ_PURPOSE_SERVER,
-                                    why);
+                                    now_s, why);
 }
 
 #else /* !HAVE_X509 */
@@ -135,9 +136,10 @@ gq_trust_verify_chain (const gq_trust *t, const gq_slice *chain, size_t n,
 int
 gq_trust_verify_chain_for (const gq_trust *t, const gq_slice *chain, size_t n,
                            const char *hostname, enum gq_cert_purpose purpose,
-                           enum gq_cert_error *why)
+                           uint64_t now_s, enum gq_cert_error *why)
 {
   (void) t; (void) chain; (void) n; (void) hostname; (void) purpose;
+  (void) now_s;
   if (why)
     *why = GQ_CERT_OTHER;
   return GQ_ERR_UNAVAILABLE;
@@ -176,9 +178,10 @@ gq_trust_add_der (gq_trust *t, const void *der, size_t len)
 
 int
 gq_trust_verify_chain (const gq_trust *t, const gq_slice *chain, size_t n,
-                       const char *hostname, enum gq_cert_error *why)
+                       const char *hostname, uint64_t now_s,
+                       enum gq_cert_error *why)
 {
-  (void) t; (void) chain; (void) n; (void) hostname;
+  (void) t; (void) chain; (void) n; (void) hostname; (void) now_s;
   if (why)
     *why = GQ_CERT_OTHER;
   return GQ_ERR_UNAVAILABLE;

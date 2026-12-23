@@ -480,7 +480,7 @@ s_on_certificate (gq_tls12 *t, gq_slice msg, gq_slice body)
           enum gq_cert_error why;
 
           if (gq_trust_verify_chain_for (t->scfg.client_trust, chain, n, NULL,
-                                         GQ_PURPOSE_CLIENT, &why) != GQ_OK)
+                                         GQ_PURPOSE_CLIENT, g12_now_ms (t) / 1000, &why) != GQ_OK)
             return g12_fail (t, gqi_cert_error_alert (why), GQ_ERR_CERT);
         }
       if (gq_pubkey_from_cert (&t->peer_key, chain[0].data, chain[0].len)

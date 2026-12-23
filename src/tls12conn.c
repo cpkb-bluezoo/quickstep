@@ -33,6 +33,7 @@ struct gq_tls12conn
 {
   gq_tls12 *tls;
   int server;
+  uint64_t now_ns;		/* The time of the call in progress.  */
   gq_record12 rec;
   gq_tlsconn_events ev;
   gq_tls12_sink sink;
@@ -253,7 +254,7 @@ gq_tls12conn_free (gq_tls12conn *c)
 }
 
 int
-gq_tls12conn_start (gq_tls12conn *c)
+gq_tls12conn_start (gq_tls12conn *c, uint64_t now_ns)
 {
   int r;
 
@@ -261,20 +262,23 @@ gq_tls12conn_start (gq_tls12conn *c)
     return GQ_ERR_INVAL;
   if (c->server)
     return GQ_OK;
-  r = gq_tls12_start (c->tls);
+  c->now_ns = now_ns;
+  r = gq_tls12_start (c->tls, now_ns);
   if (r != GQ_OK)
     finish (c, r, gq_tls12_alert (c->tls));
   return r;
 }
 
 int
-gq_tls12conn_client_adopt (gq_tls12conn *c, const uint8_t *hello, size_t len)
+gq_tls12conn_client_adopt (gq_tls12conn *c, const uint8_t *hello, size_t len,
+                           uint64_t now_ns)
 {
   int r;
 
   if (c == NULL || c->closed || c->server)
     return GQ_ERR_INVAL;
-  r = gq_tls12_client_adopt (c->tls, hello, len);
+  c->now_ns = now_ns;
+  r = gq_tls12_client_adopt (c->tls, hello, len, now_ns);
   if (r != GQ_OK)
     finish (c, r, gq_tls12_alert (c->tls));
   return r;
@@ -308,7 +312,7 @@ on_record (void *u, unsigned type, const uint8_t *data, size_t len)
   switch (type)
     {
     case GQ_CT_HANDSHAKE:
-      r = gq_tls12_feed (c->tls, &p, &l);
+      r = gq_tls12_feed (c->tls, &p, &l, c->now_ns);
       if (r != GQ_OK)
         {
           finish (c, r, gq_tls12_alert (c->tls));
@@ -364,10 +368,12 @@ on_record (void *u, unsigned type, const uint8_t *data, size_t len)
 }
 
 int
-gq_tls12conn_receive (gq_tls12conn *c, const uint8_t *data, size_t len)
+gq_tls12conn_receive (gq_tls12conn *c, const uint8_t *data, size_t len,
+                      uint64_t now_ns)
 {
   if (c == NULL || (data == NULL && len > 0) || c->closed || c->in_receive)
     return GQ_ERR_INVAL;
+  c->now_ns = now_ns;
   c->in_receive = 1;
 
   while (len > 0 && !c->closed)

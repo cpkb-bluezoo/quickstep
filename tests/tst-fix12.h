@@ -49,7 +49,7 @@ make_ident (struct ident *id, enum tst_key kind, const char *cn,
 {
   gnutls_datum_t pem, d;
 
-  CHECK_EQ (tst_make_cert_eku (&id->c, kind, cn, san, &fx_ca, -3600, 86400,
+  CHECK_EQ (tst_make_cert_eku (&id->c, kind, cn, san, &fx_ca, -3600, 3650L * 86400,
                                GNUTLS_DIG_SHA256, eku), 0);
   gnutls_x509_crt_export2 (id->c.crt, GNUTLS_X509_FMT_DER, &d);
   id->der_len = d.size;
@@ -69,7 +69,7 @@ fx_setup (void)
   gnutls_datum_t pem;
 
   CHECK_EQ (tst_make_cert (&fx_ca, TST_ECDSA256, "Test CA", NULL, NULL, -3600,
-                           86400, GNUTLS_DIG_SHA256), 0);
+                           3650L * 86400, GNUTLS_DIG_SHA256), 0);
   CHECK_EQ (gq_trust_new (&fx_trust), GQ_OK);
   gnutls_x509_crt_export2 (fx_ca.crt, GNUTLS_X509_FMT_PEM, &pem);
   CHECK_EQ (gq_trust_add_pem (fx_trust, pem.data, pem.size), GQ_OK);

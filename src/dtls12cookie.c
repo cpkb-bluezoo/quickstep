@@ -22,7 +22,6 @@
 
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 #include <quickstep/status.h>
 #include <quickstep/crypto.h>
@@ -45,17 +44,11 @@
 #define COOKIE_MAX_AGE_S 120
 #define COOKIE_MAX_AHEAD_S 60
 
-static uint32_t
-cookie_now_s (void)
-{
-  return (uint32_t) time (NULL);
-}
-
 static int
-cookie_age_ok (uint32_t issued_s)
+cookie_age_ok (uint32_t issued_s, uint32_t now_s)
 {
   /* Modular, so that it goes on working past 2106.  */
-  int32_t age = (int32_t) (cookie_now_s () - issued_s);
+  int32_t age = (int32_t) (now_s - issued_s);
 
   return age >= -COOKIE_MAX_AHEAD_S && age <= COOKIE_MAX_AGE_S;
 }
@@ -145,7 +138,7 @@ int
 gq_dtls12_listen (gq_dtls_cookies *ck, const uint8_t *binding, size_t bl,
                   const uint8_t *dgram, size_t len, uint8_t *reply,
                   size_t reply_cap, size_t *reply_len,
-                  gq_dtls12_prime *prime)
+                  gq_dtls12_prime *prime, uint64_t now_ns)
 {
   struct first x;
   const uint8_t *p;
@@ -191,7 +184,7 @@ gq_dtls12_listen (gq_dtls_cookies *ck, const uint8_t *binding, size_t bl,
       issued = 0;
       for (k = 0; k < COOKIE_TIME_LEN; k++)
         issued = (issued << 8) | cookie.data[k];
-      if (cookie_age_ok (issued)
+      if (cookie_age_ok (issued, (uint32_t) (now_ns / 1000000000))
           && tag_of (ck->cur, binding, bl, random.data, sid, suites, issued,
                      want + COOKIE_TIME_LEN) == GQ_OK
           && gq_ct_equal (want + COOKIE_TIME_LEN, cookie.data + COOKIE_TIME_LEN,
@@ -200,7 +193,7 @@ gq_dtls12_listen (gq_dtls_cookies *ck, const uint8_t *binding, size_t bl,
           prime->e0_seq = x.rec.seq + 1;
           return GQ_DTLS_LISTEN_ACCEPT;
         }
-      if (ck->have_prev && cookie_age_ok (issued)
+      if (ck->have_prev && cookie_age_ok (issued, (uint32_t) (now_ns / 1000000000))
           && tag_of (ck->prev, binding, bl, random.data, sid, suites, issued,
                      want + COOKIE_TIME_LEN) == GQ_OK
           && gq_ct_equal (want + COOKIE_TIME_LEN, cookie.data + COOKIE_TIME_LEN,
@@ -213,7 +206,7 @@ gq_dtls12_listen (gq_dtls_cookies *ck, const uint8_t *binding, size_t bl,
 
   /* Otherwise a HelloVerifyRequest with the cookie for this hello, in a
      record numbered like the ClientHello's.  */
-  issued = cookie_now_s ();
+  issued = (uint32_t) (now_ns / 1000000000);
   for (k = 0; k < COOKIE_TIME_LEN; k++)
     want[k] = (uint8_t) (issued >> (8 * (COOKIE_TIME_LEN - 1 - k)));
   TRY (tag_of (ck->cur, binding, bl, random.data, sid, suites, issued,

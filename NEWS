@@ -2,6 +2,22 @@ quickstep NEWS - history of user-visible changes.
 
 * Noteworthy changes in the next release
 
+** The library no longer reads a clock.  Every call that takes input takes the
+time with it, as NOW_NS, nanoseconds since the Unix epoch on a clock that does
+not go backwards: gq_tls_start and gq_tls_feed, gq_tls12_start, gq_tls12_feed
+and gq_tls12_client_adopt, gq_tlsconn_start and gq_tlsconn_receive,
+gq_tls12conn_start, gq_tls12conn_client_adopt and gq_tls12conn_receive,
+gq_tlsauto_start and gq_tlsauto_receive, and the DTLS 1.3 and 1.2 start,
+receive and timeout calls and the three listeners.  The time decides when a
+certificate is valid as well as the timers, tickets and cookies.  The hooks
+member now_ms of gq_tls_hooks is gone, the DTLS retransmission timers and
+gq_dtls_deadline are in nanoseconds, and gq_trust_verify_chain,
+gq_trust_verify_chain_for and gq_dane_verify take the time in seconds and
+check every certificate's validity against it, with GnuTLS's own clock check
+turned off, so a time of 0 trusts nothing.  The TLS and DTLS cookie ages and
+the tickets no longer fall back to time().  QUIC connections still take their
+time in microseconds with the wall_seconds hook; that follows.
+
 ** TLS 1.3 (also over DTLS 1.3 and QUIC): DANE (RFC 6698, RFC 7671), a
 client that authenticates the server by TLSA records the application got from
 a DNSSEC-secure lookup.  gq_tls_config gains tlsa and n_tlsa; with records no

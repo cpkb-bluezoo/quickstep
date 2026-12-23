@@ -59,16 +59,17 @@ int gq_tls12conn_server_new (gq_tls12conn **out,
 void gq_tls12conn_free (gq_tls12conn *c);
 
 /* Client: send the ClientHello.  A no-op for servers.  */
-int gq_tls12conn_start (gq_tls12conn *c);
+int gq_tls12conn_start (gq_tls12conn *c, uint64_t now_ns);
 
 /* Client: instead of gq_tls12conn_start, continue from a combined ClientHello
    already sent (see gq_tls12_client_adopt).  */
 int gq_tls12conn_client_adopt (gq_tls12conn *c, const uint8_t *hello,
-                               size_t len);
+                               size_t len, uint64_t now_ns);
 
 /* Feed bytes from the transport, in any chunking.  Returns GQ_OK, or the
    negative status the connection closed with.  */
-int gq_tls12conn_receive (gq_tls12conn *c, const uint8_t *data, size_t len);
+int gq_tls12conn_receive (gq_tls12conn *c, const uint8_t *data, size_t len,
+                          uint64_t now_ns);
 
 /* Send application data (after the connected callback).  */
 int gq_tls12conn_send (gq_tls12conn *c, const uint8_t *data, size_t len);

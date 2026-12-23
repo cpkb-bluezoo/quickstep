@@ -300,7 +300,7 @@ take (struct env *e, enum gq_level level, uint8_t *out)
 static void
 env_start (struct env *e)
 {
-  CHECK_EQ (gq_tls_start (e->tls), GQ_OK);
+  CHECK_EQ (gq_tls_start (e->tls, tst_now_ns ()), GQ_OK);
   e->chlen = take (e, GQ_LEVEL_INITIAL, e->ch);
   CHECK (e->chlen > 4);
 }
@@ -326,7 +326,7 @@ feed (struct env *e, enum gq_level level, const uint8_t *d, size_t n,
       const uint8_t *p = d;
       size_t l = k;
 
-      r = gq_tls_feed (e->tls, level, &p, &l);
+      r = gq_tls_feed (e->tls, level, &p, &l, tst_now_ns ());
       d += k;
       n -= k;
     }
@@ -606,7 +606,7 @@ expect_fail_ (struct env *e, int status, int r, unsigned alert, int line)
     const uint8_t *p = b;
     size_t l = 4;
 
-    CHECK_EQ (gq_tls_feed (e->tls, GQ_LEVEL_HANDSHAKE, &p, &l), GQ_ERR_INVAL);
+    CHECK_EQ (gq_tls_feed (e->tls, GQ_LEVEL_HANDSHAKE, &p, &l, tst_now_ns ()), GQ_ERR_INVAL);
   }
 }
 
@@ -1139,7 +1139,7 @@ test_sequencing_failures (void)
   e = env_new ();
   e->lg.fail_send = 1;
   env_create (e);
-  r = gq_tls_start (e->tls);
+  r = gq_tls_start (e->tls, tst_now_ns ());
   CHECK_EQ (r, GQ_ERR_HANDLER);
   CHECK_EQ (e->lg.alert, GQ_ALERT_INTERNAL_ERROR);
   env_free (e);
@@ -1502,10 +1502,10 @@ test_creation_rules (void)
     const uint8_t *p = b;
     size_t l = 4;
 
-    CHECK_EQ (gq_tls_feed (t, GQ_LEVEL_INITIAL, &p, &l), GQ_ERR_INVAL);
+    CHECK_EQ (gq_tls_feed (t, GQ_LEVEL_INITIAL, &p, &l, tst_now_ns ()), GQ_ERR_INVAL);
   }
-  CHECK_EQ (gq_tls_start (t), GQ_OK);
-  CHECK_EQ (gq_tls_start (t), GQ_ERR_INVAL);
+  CHECK_EQ (gq_tls_start (t, tst_now_ns ()), GQ_OK);
+  CHECK_EQ (gq_tls_start (t, tst_now_ns ()), GQ_ERR_INVAL);
   CHECK_EQ (gq_tls_key_update (t, 0), GQ_ERR_INVAL);
   gq_tls_free (t);
 }
@@ -2160,7 +2160,7 @@ test_ech_config_rules (void)
     s.hash = GQ_HASH_SHA256;
     s.psk_len = 32;
     s.lifetime = 3600;
-    s.received_ms = (uint64_t) time (NULL) * 1000;
+    s.received_ms = tst_now_ns () / 1000000;
     s.server_name_len = 12;
     memcpy (s.server_name, "example.test", 12);
 
