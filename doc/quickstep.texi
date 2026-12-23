@@ -2309,8 +2309,10 @@ and ignores the one it receives.  Set @code{disable_spin_bit} in
 @code{gq_conn_config} to do that for every connection.
 
 @heading Not done
-The server's preferred_address, multipath, and choosing among several
-local addresses are left to the application.
+Multipath, and choosing among several local addresses when sending, are left
+to the application.  (The server's preferred address is done, above: the
+function that names it is given each client's path, so it can choose for
+that client.)
 
 @node Running a server
 @chapter Running a server
@@ -2581,8 +2583,7 @@ portability shims are written here or taken from the system.  Open:
 (The timer interface was
 decided: a ``next timeout'' query, for connections and endpoints alike.)
 
-Not implemented anywhere yet: the server's
-preferred_address, multipath, and DTLS 1.3 connection IDs.
+Not implemented anywhere yet: multipath, and DTLS 1.3 connection IDs.
 
 @subheading Planned
 @itemize @bullet
@@ -2597,9 +2598,8 @@ the final FIPS forms must be checked first, and so must its licence.
 Asynchronous crypto offload, below, would sit behind the same header.
 
 @item
-Gaps found by comparing with Gumdrop and Hopf: the server's
-preferred_address;
-asynchronous crypto offload; and a DANE/TLSA verifier.
+Gaps found by comparing with Gumdrop and Hopf: asynchronous crypto offload;
+and a DANE/TLSA verifier.
 Whether to send Retry by default is also open.  Done since: STREAMS_BLOCKED (a
 connection that cannot open a stream for the peer's limit says so, once for
 each refusal and again if the packet is lost), the QUIC keep-alive PING
