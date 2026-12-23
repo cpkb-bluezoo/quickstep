@@ -17,8 +17,8 @@
 ## <https://www.gnu.org/licenses/>.
 
 AM_CPPFLAGS = -I$(top_srcdir)/include
-AM_CFLAGS = $(STD_CFLAGS) $(WARN_CFLAGS) $(GNUTLS_CFLAGS)
-LDADD = $(top_builddir)/src/libquickstep.la $(GNUTLS_LIBS)
+AM_CFLAGS = $(STD_CFLAGS) $(WARN_CFLAGS) $(TESTGNUTLS_CFLAGS)
+LDADD = $(top_builddir)/src/libquickstep.la $(TESTGNUTLS_LIBS)
 
 UNIT_TESTS = test-varint test-frame test-crypto test-policy test-trust \
   test-packet test-protect test-tparams test-kx test-mldsa test-sign \

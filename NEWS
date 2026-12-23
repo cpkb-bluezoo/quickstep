@@ -2,6 +2,25 @@ quickstep NEWS - history of user-visible changes.
 
 * Noteworthy changes in the next release
 
+** A second crypto backend, AWS-LC.  configure --with-crypto=awslc builds the
+library against AWS-LC alone, with neither libgcrypt nor GnuTLS linked
+(--with-x509 follows it unless given: gnutls, awslc or no, in any
+combination).  It does hashes, HMAC, AEAD, header protection, key exchange,
+ML-KEM, ML-DSA, certificates, keys and chain validation, and is checked by the
+same suite less the two tests that are libgcrypt's own.  Nothing needs
+starting with it, so gq_crypto_start only checks the profile and
+GQ_ERR_NOT_STARTED is never returned; the FIPS profile is that of the build (a
+FIPS build of AWS-LC runs it, any other refuses it with GQ_ERR_UNSUPPORTED);
+and ML-DSA signatures are hedged, so a signature with randomness given by the
+caller is refused with GQ_ERR_UNSUPPORTED, which only the standard's
+known-answer tests ask for.  A host given as an address is now matched with a
+certificate's iPAddress names by both X.509 backends (the test of it is new).
+The licence of AWS-LC (Apache-2.0) is compatible with the GPL version 3 or
+later and not with version 2.  Needs AWS-LC 1.50 or later, built from its
+source and found through pkg-config.  Tests and programs that make
+certificates still use GnuTLS.  quickstep.pc names libcrypto, which OpenSSL's
+pkg-config file also has.
+
 ** A private key can sign elsewhere.  gq_privkey_external makes a key that
 holds nothing but the signature schemes it can make, for a key in a hardware
 module or a key service; a TLS 1.3 server given one stops at CertificateVerify

@@ -39,8 +39,10 @@ main (void)
   uint8_t buf[32], out[32];
   gq_kx_key key;
 
+#ifdef GQ_CRYPTO_GCRYPT
   /* Not started: the calls that need a primitive refuse, and nothing
-     starts it for them.  */
+     starts it for them.  (AWS-LC needs no start, and starts itself safely
+     from any thread: its calls work and its profile is that of its build.)  */
   CHECK_EQ (gq_random (buf, sizeof buf), GQ_ERR_NOT_STARTED);
   CHECK_EQ (gq_random_key (buf, sizeof buf), GQ_ERR_NOT_STARTED);
   CHECK_EQ (gq_hash_compute (GQ_HASH_SHA256, "a", 1, out, 32),
@@ -50,11 +52,18 @@ main (void)
   CHECK_EQ (gq_kx_generate (GQ_GROUP_SECP256R1, &key), GQ_ERR_NOT_STARTED);
   CHECK_EQ (gq_random (buf, sizeof buf), GQ_ERR_NOT_STARTED);
   CHECK_EQ (gq_crypto_active_profile (), GQ_CRYPTO_NONE);
+#else
+  CHECK_EQ (gq_random (buf, sizeof buf), GQ_OK);
+  CHECK_EQ (gq_hash_compute (GQ_HASH_SHA256, "a", 1, out, 32), GQ_OK);
+  CHECK_EQ (gq_crypto_active_profile (), GQ_CRYPTO_DEFAULT);
+#endif
 
   /* A profile that does not exist is a mistake, started or not.  */
   CHECK_EQ (gq_crypto_start ((enum gq_crypto_profile) 99), GQ_ERR_INVAL);
   CHECK_EQ (gq_crypto_start (GQ_CRYPTO_NONE), GQ_ERR_INVAL);
+#ifdef GQ_CRYPTO_GCRYPT
   CHECK_EQ (gq_random (buf, sizeof buf), GQ_ERR_NOT_STARTED);
+#endif
 
   /* Started: it works, and starting again is harmless.  */
   CHECK_EQ (gq_crypto_start (GQ_CRYPTO_DEFAULT), GQ_OK);

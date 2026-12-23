@@ -44,6 +44,13 @@ static uint8_t msg[16384 + 512], ctx[512], sig[GQI_MLDSA_SIG_MAX + 8],
   want_sk[GQI_MLDSA_SK_MAX + 8], rnd[32], seed[32];
 static char pem[16384];
 
+/* Can the backend sign with randomness the caller gives?  libgcrypt can;
+   AWS-LC draws its own, so the vectors that fix it, and the check that the
+   same randomness gives the same signature, cannot be run on it: what is
+   left of signing there is that its signatures verify (the vectors of
+   verification, and the round trips, run as they are).  */
+static int have_rnd = 1;
+
 static const unsigned schemes[] = { GQ_SIG_MLDSA44, GQ_SIG_MLDSA65,
                                     GQ_SIG_MLDSA87 };
 
@@ -95,6 +102,8 @@ kat_siggen (unsigned scheme, int external, const char *const *sk_hex,
 {
   size_t n, mlen, clen = 0, slen;
 
+  if (!have_rnd)
+    return;
   CHECK_EQ (tst_unhex_parts (sk_hex, sk, sizeof sk),
             gqi_mldsa_sk_len (scheme));
   mlen = tst_unhex_parts (msg_hex, msg, sizeof msg);
@@ -240,11 +249,17 @@ roundtrip (unsigned scheme)
 
   /* Randomness: the same gives the same signature.  */
   memset (rnd, 7, sizeof rnd);
-  CHECK_EQ (gqi_mldsa_sign (scheme, sk, NULL, 0, m, sizeof m, rnd, a,
-                            sizeof a, &na), GQ_OK);
-  CHECK_EQ (gqi_mldsa_sign (scheme, sk, NULL, 0, m, sizeof m, rnd, b,
-                            sizeof b, &nb), GQ_OK);
-  CHECK (na == nb && memcmp (a, b, na) == 0);
+  if (have_rnd)
+    {
+      CHECK_EQ (gqi_mldsa_sign (scheme, sk, NULL, 0, m, sizeof m, rnd, a,
+                                sizeof a, &na), GQ_OK);
+      CHECK_EQ (gqi_mldsa_sign (scheme, sk, NULL, 0, m, sizeof m, rnd, b,
+                                sizeof b, &nb), GQ_OK);
+      CHECK (na == nb && memcmp (a, b, na) == 0);
+    }
+  else
+    CHECK_EQ (gqi_mldsa_sign (scheme, sk, NULL, 0, m, sizeof m, NULL, a,
+                              sizeof a, &na), GQ_OK);
 
   /* A changed message, signature or key does not verify.  */
   CHECK_EQ (gqi_mldsa_verify (scheme, pk, plen, NULL, 0, m, sizeof m - 1, a,
@@ -736,6 +751,20 @@ main (void)
   /* A libgcrypt without ML-DSA is a build we cannot test; it is not one the
      floor of 1.12.0 allows.  */
   CHECK (gqi_mldsa_usable ());
+  {
+    /* Ask the backend once, with a key it made.  */
+    uint8_t kseed[32] = { 1 }, kpk[GQI_MLDSA_PK_MAX], ksk[GQI_MLDSA_SK_MAX],
+      ksig[GQI_MLDSA_SIG_MAX], krnd[32] = { 0 };
+    size_t kn;
+
+    CHECK_EQ (gqi_mldsa_keygen (GQ_SIG_MLDSA44, kseed, kpk, ksk), GQ_OK);
+    have_rnd = gqi_mldsa_sign_internal (GQ_SIG_MLDSA44, ksk, kseed, 1, krnd,
+                                        ksig, sizeof ksig, &kn)
+               != GQ_ERR_UNSUPPORTED;
+    if (!have_rnd)
+      fprintf (stderr, "note: this backend cannot sign with the caller's "
+               "randomness; the signing vectors are skipped\n");
+  }
   test_nist_vectors ();
   test_roundtrips ();
   test_rfc9881_keys ();

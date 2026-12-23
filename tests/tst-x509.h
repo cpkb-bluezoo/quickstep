@@ -61,6 +61,19 @@ tst_gnutls_mldsa (void)
 #endif
 }
 
+/* Can the X.509 backend of the library do ML-DSA?  This is not the same
+   question as the last one when the library uses AWS-LC, which has it, and
+   GnuTLS, which makes the fixtures, may not.  */
+static inline int
+tst_x509_mldsa (void)
+{
+#ifdef GQ_X509_AWSLC
+  return 1;
+#else
+  return tst_gnutls_mldsa ();
+#endif
+}
+
 enum tst_key
 {
   TST_ECDSA256, TST_ECDSA384, TST_ED25519, TST_RSA2048, TST_RSA1024,

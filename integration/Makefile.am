@@ -26,8 +26,8 @@
 ## there.
 
 AM_CPPFLAGS = -I$(top_srcdir)/include
-AM_CFLAGS = $(STD_CFLAGS) $(WARN_CFLAGS) $(GNUTLS_CFLAGS)
-LDADD = $(top_builddir)/src/libquickstep.la $(GNUTLS_LIBS)
+AM_CFLAGS = $(STD_CFLAGS) $(WARN_CFLAGS) $(TESTGNUTLS_CFLAGS)
+LDADD = $(top_builddir)/src/libquickstep.la $(TESTGNUTLS_LIBS)
 
 INTEGRATION_PROGS = integ-stderr
 INTEGRATION_TESTS = integ-stderr

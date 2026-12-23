@@ -100,14 +100,20 @@ libquickstep_la_SOURCES = \
 if CRYPTO_GCRYPT
 libquickstep_la_SOURCES += be_gcrypt.c
 endif
+if CRYPTO_AWSLC
+libquickstep_la_SOURCES += be_awslc.c
+endif
 if X509_GNUTLS
 libquickstep_la_SOURCES += be_gnutls.c
+endif
+if X509_AWSLC
+libquickstep_la_SOURCES += be_awslc_x509.c
 endif
 
 libquickstep_la_CPPFLAGS = -I$(top_srcdir)/include \
   -DLOCALEDIR=\"$(localedir)\"
-libquickstep_la_CFLAGS = $(STD_CFLAGS) $(WARN_CFLAGS) $(LIBGCRYPT_CFLAGS) $(GNUTLS_CFLAGS) $(ZLIB_CFLAGS) $(BROTLI_CFLAGS)
-libquickstep_la_LIBADD = $(LIBGCRYPT_LIBS) $(GNUTLS_LIBS) $(ZLIB_LIBS) $(BROTLI_LIBS) $(LTLIBINTL)
+libquickstep_la_CFLAGS = $(STD_CFLAGS) $(WARN_CFLAGS) $(LIBGCRYPT_CFLAGS) $(AWSLC_CFLAGS) $(GNUTLS_CFLAGS) $(ZLIB_CFLAGS) $(BROTLI_CFLAGS)
+libquickstep_la_LIBADD = $(LIBGCRYPT_LIBS) $(AWSLC_LIBS) $(GNUTLS_LIBS) $(ZLIB_LIBS) $(BROTLI_LIBS) $(LTLIBINTL)
 libquickstep_la_LDFLAGS = -version-info $(LIBQUICKSTEP_LTVERSION) \
   -export-symbols-regex '^gq_'
 

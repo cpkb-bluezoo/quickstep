@@ -564,13 +564,13 @@ test_mldsa_libgcrypt (void)
   /* With libgcrypt turned off, a certificate of ML-DSA is still read (and
      is still the same key) but a key cannot be loaded or used without a
      GnuTLS backend.  */
-  CHECK_EQ (gqi_sigscheme_available (GQ_SIG_MLDSA65, 0), tst_gnutls_mldsa ());
+  CHECK_EQ (gqi_sigscheme_available (GQ_SIG_MLDSA65, 0), tst_x509_mldsa ());
   {
     gq_privkey *priv = NULL;
 
     tst_cat_parts ((const char *const[]) { RFC9881_MLDSA65_SEED_PEM }, pem,
                    sizeof pem);
-    if (!tst_gnutls_mldsa ())
+    if (!tst_x509_mldsa ())
       CHECK_EQ (gqi_privkey_from_pem (&priv, pem, strlen (pem), 0),
                 GQ_ERR_CERT);
   }
@@ -586,7 +586,7 @@ test_mldsa_libgcrypt (void)
     CHECK_EQ (gqi_pubkey_from_cert (&pub, der, dl, 1), GQ_OK);
     gq_pubkey_free (pub);
     pub = NULL;
-    if (!tst_gnutls_mldsa ())
+    if (!tst_x509_mldsa ())
       CHECK_EQ (gqi_pubkey_from_cert (&pub, der, dl, 0), GQ_ERR_CERT);
     gq_pubkey_free (pub);
   }

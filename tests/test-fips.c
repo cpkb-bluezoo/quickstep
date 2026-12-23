@@ -81,14 +81,20 @@ main (void)
   const uint16_t *l;
   int r;
 
-#ifdef HAVE_X509
+#if defined (HAVE_X509) && !defined (GQ_X509_AWSLC)
   if (!gnutls_fips140_mode_enabled ())
     {
       /* Refused, and libgcrypt left as it was: the application can still
          start the default profile.  */
       CHECK_EQ (gq_crypto_start (GQ_CRYPTO_FIPS), GQ_ERR_UNSUPPORTED);
+#ifdef GQ_CRYPTO_GCRYPT
       CHECK_EQ (gq_crypto_active_profile (), GQ_CRYPTO_NONE);
       CHECK_EQ (gq_random (buf, sizeof buf), GQ_ERR_NOT_STARTED);
+#else
+      /* AWS-LC needs no start: it runs, in the profile of its build.  */
+      CHECK_EQ (gq_crypto_active_profile (), GQ_CRYPTO_DEFAULT);
+      CHECK_EQ (gq_random (buf, sizeof buf), GQ_OK);
+#endif
       CHECK_EQ (gq_crypto_start (GQ_CRYPTO_DEFAULT), GQ_OK);
       CHECK (gq_policy_allows_suite (GQ_TLS_1_3,
                                      GQ_TLS_CHACHA20_POLY1305_SHA256));
@@ -99,12 +105,17 @@ main (void)
     }
 #endif
 
+#ifdef GQ_CRYPTO_GCRYPT
   CHECK_EQ (gq_random (buf, sizeof buf), GQ_ERR_NOT_STARTED);
+#endif
   r = gq_crypto_start (GQ_CRYPTO_FIPS);
   if (r != GQ_OK)
     {
-      fprintf (stderr, "test-fips: libgcrypt has no FIPS mode (%d)\n", r);
-      return getenv ("GQ_EXPECT_FIPS") ? 1 : 77;
+      /* Refused for what it is, and not for another reason.  */
+      CHECK_EQ (r, GQ_ERR_UNSUPPORTED);
+      fprintf (stderr, "test-fips: the crypto library has no FIPS mode (%d)\n",
+               r);
+      return getenv ("GQ_EXPECT_FIPS") || tst_failures ? 1 : 77;
     }
   CHECK_EQ (gq_crypto_active_profile (), GQ_CRYPTO_FIPS);
   CHECK_EQ (gq_random (buf, sizeof buf), GQ_OK);

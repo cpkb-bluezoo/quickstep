@@ -377,12 +377,50 @@ make_cn_only (struct tst_cert *out, const char *cn, const struct tst_cert *ca)
                                 0);
 }
 
+/* Leaf for a server known by an address: a DNS name and the loopback
+   addresses of both families, as the interop runner's certificates have.  */
+static int
+make_ip_leaf (struct tst_cert *out, const struct tst_cert *ca)
+{
+  static const unsigned char v4[4] = { 127, 0, 0, 1 };
+  static const unsigned char v6[16] = { 0, 0, 0, 0, 0, 0, 0, 0,
+                                        0, 0, 0, 0, 0, 0, 0, 1 };
+  time_t now = time (NULL);
+  unsigned char serial[4] = { 8, 8, 8, 8 };
+  int r;
+
+  gnutls_x509_privkey_init (&out->key);
+  r = gnutls_x509_privkey_generate (out->key, GNUTLS_PK_ECDSA,
+                                    GNUTLS_CURVE_TO_BITS
+                                    (GNUTLS_ECC_CURVE_SECP256R1), 0);
+  if (r < 0)
+    return r;
+  gnutls_x509_crt_init (&out->crt);
+  gnutls_x509_crt_set_version (out->crt, 3);
+  gnutls_x509_crt_set_key (out->crt, out->key);
+  gnutls_x509_crt_set_serial (out->crt, serial, sizeof serial);
+  gnutls_x509_crt_set_activation_time (out->crt, now - 3600);
+  gnutls_x509_crt_set_expiration_time (out->crt, now + 86400);
+  gnutls_x509_crt_set_dn_by_oid (out->crt, GNUTLS_OID_X520_COMMON_NAME, 0,
+                                 "address", 7);
+  gnutls_x509_crt_set_subject_alt_name (out->crt, GNUTLS_SAN_DNSNAME,
+                                        "server", 6, GNUTLS_FSAN_SET);
+  gnutls_x509_crt_set_subject_alt_name (out->crt, GNUTLS_SAN_IPADDRESS, v4,
+                                        sizeof v4, GNUTLS_FSAN_APPEND);
+  gnutls_x509_crt_set_subject_alt_name (out->crt, GNUTLS_SAN_IPADDRESS, v6,
+                                        sizeof v6, GNUTLS_FSAN_APPEND);
+  gnutls_x509_crt_set_key_purpose_oid (out->crt, GNUTLS_KP_TLS_WWW_SERVER, 0);
+  return gnutls_x509_crt_sign2 (out->crt, ca->crt, ca->key, GNUTLS_DIG_SHA256,
+                                0);
+}
+
 /* Which names a certificate stands for, and which certificates may stand
    between it and the anchor.  */
 static void
 test_names_and_paths (void)
 {
-  struct tst_cert ca, wild, plain, cnonly, midok, midbad, under_ok, under_bad;
+  struct tst_cert ca, wild, plain, cnonly, midok, midbad, under_ok, under_bad,
+    ipc;
   gq_trust *t;
   enum gq_cert_error why;
   gnutls_datum_t d[3];
@@ -401,6 +439,18 @@ test_names_and_paths (void)
   CHECK_EQ (verify (t, &wild, "example.test", &why), GQ_ERR_CERT);
   CHECK_EQ (verify (t, &wild, "a.example.other", &why), GQ_ERR_CERT);
   CHECK_EQ (verify (t, &wild, "", &why) == GQ_OK, 0);
+
+  /* A server known by an address: the address is matched with the
+     certificate's iPAddress names, in both families, and no other is.  */
+  CHECK_EQ (make_ip_leaf (&ipc, &ca), 0);
+  CHECK_EQ (verify (t, &ipc, "server", &why), GQ_OK);
+  CHECK_EQ (verify (t, &ipc, "127.0.0.1", &why), GQ_OK);
+  CHECK_EQ (verify (t, &ipc, "::1", &why), GQ_OK);
+  CHECK_EQ (verify (t, &ipc, "127.0.0.2", &why), GQ_ERR_CERT);
+  CHECK_EQ (why, GQ_CERT_HOSTNAME);
+  CHECK_EQ (verify (t, &ipc, "::2", &why), GQ_ERR_CERT);
+  CHECK_EQ (why, GQ_CERT_HOSTNAME);
+  CHECK_EQ (verify (t, &ipc, "127.0.0", &why), GQ_ERR_CERT);
 
   /* A DNS name is not an address, and an address is not a DNS name.  */
   CHECK_EQ (make_cert (&plain, "p", "example.test", &ca, -3600, 86400,
@@ -441,6 +491,7 @@ test_names_and_paths (void)
   tst_free_cert (&under_ok);
   tst_free_cert (&under_bad);
   tst_free_cert (&wild);
+  tst_free_cert (&ipc);
   tst_free_cert (&plain);
   tst_free_cert (&cnonly);
 
@@ -683,6 +734,23 @@ main (void)
                                   GNUTLS_KEY_KEY_CERT_SIGN), 0);
     CHECK_EQ (verify (t, &ku_leaf, "example.test", &why), GQ_ERR_CERT);
     CHECK_EQ (why, GQ_CERT_OTHER);
+    tst_free_cert (&ku_leaf);
+
+    /* A key that may encipher, as an RSA key exchange certificate's does,
+       but not sign, is as little use to a handshake that signs: some
+       libraries let it pass for a server, so this is the library's own
+       rule.  */
+    CHECK_EQ (make_server_leaf_ku (&ku_leaf, "example.test", &ca,
+                                  GNUTLS_KEY_KEY_ENCIPHERMENT), 0);
+    CHECK_EQ (verify (t, &ku_leaf, "example.test", &why), GQ_ERR_CERT);
+    CHECK_EQ (why, GQ_CERT_OTHER);
+    tst_free_cert (&ku_leaf);
+
+    /* And one that may sign is fine, with others beside it.  */
+    CHECK_EQ (make_server_leaf_ku (&ku_leaf, "example.test", &ca,
+                                  GNUTLS_KEY_DIGITAL_SIGNATURE
+                                  | GNUTLS_KEY_KEY_ENCIPHERMENT), 0);
+    CHECK_EQ (verify (t, &ku_leaf, "example.test", &why), GQ_OK);
     tst_free_cert (&ku_leaf);
   }
 

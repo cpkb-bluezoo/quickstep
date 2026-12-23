@@ -74,10 +74,39 @@ dnl (src/be_NAME.c).  --with-crypto picks the library for the primitives;
 dnl --with-x509 picks the one for certificates, keys and chain validation.
 dnl A backend that does both (an OpenSSL-style library) is one choice of
 dnl each.  Adding one means adding a case here and a file to src/.
+dnl AWS-LC is one library for both: it is found once, by the check below,
+dnl whichever of --with-crypto and --with-x509 asks for it.  Its pkg-config
+dnl file is called libcrypto, as OpenSSL's is, so a program that has OpenSSL
+dnl installed as well needs PKG_CONFIG_PATH to name AWS-LC's first: the
+dnl declarations checked are ones OpenSSL does not have, so that it is never
+dnl taken for it.
+AC_DEFUN([GQ_FIND_AWSLC],
+  [AS_IF([test "x$gq_found_awslc" != xyes],
+     [PKG_CHECK_MODULES([AWSLC], [libcrypto],
+        [], [AC_MSG_ERROR([AWS-LC not found (its libcrypto.pc must be on PKG_CONFIG_PATH)])])
+      gq_save_CPPFLAGS=$CPPFLAGS
+      CPPFLAGS="$CPPFLAGS $AWSLC_CFLAGS"
+      AC_CHECK_DECLS([FIPS_module_name, NID_MLKEM768, NID_MLDSA65,
+                      EVP_PKEY_CTX_kem_set_params,
+                      EVP_PKEY_CTX_pqdsa_set_params,
+                      X509_STORE_CTX_set_time_posix],
+        [], [AC_MSG_ERROR([the libcrypto found is not a recent AWS-LC (version 1.50 or later, with ML-KEM and ML-DSA)])],
+        [[#include <openssl/crypto.h>
+#include <openssl/evp.h>
+#include <openssl/nid.h>
+#include <openssl/x509.h>]])
+      CPPFLAGS=$gq_save_CPPFLAGS
+      dnl A static libcrypto of AWS-LC wants the thread library.
+      gq_save_LIBS=$LIBS
+      AC_SEARCH_LIBS([pthread_create], [pthread])
+      AWSLC_LIBS="$AWSLC_LIBS $LIBS"
+      LIBS=$gq_save_LIBS
+      gq_found_awslc=yes])])
+
 AC_ARG_WITH([crypto],
   [AS_HELP_STRING([--with-crypto=LIB],
      [crypto library for hashes, ciphers, key exchange and ML-DSA:
-      gcrypt @<:@default=gcrypt@:>@])],
+      gcrypt or awslc @<:@default=gcrypt@:>@])],
   [], [with_crypto=gcrypt])
 AS_CASE([$with_crypto],
   [gcrypt],
@@ -88,16 +117,25 @@ AS_CASE([$with_crypto],
        [], [AC_MSG_ERROR([libgcrypt >= 1.12.0 is required])])
      AC_DEFINE([GQ_CRYPTO_GCRYPT], [1],
        [Define if the crypto backend is libgcrypt])],
-  [AC_MSG_ERROR([unknown crypto backend '$with_crypto' (known: gcrypt)])])
+  [awslc],
+    [GQ_FIND_AWSLC
+     AC_DEFINE([GQ_CRYPTO_AWSLC], [1],
+       [Define if the crypto backend is AWS-LC])],
+  [AC_MSG_ERROR([unknown crypto backend '$with_crypto' (known: gcrypt, awslc)])])
 AM_CONDITIONAL([CRYPTO_GCRYPT], [test "x$with_crypto" = xgcrypt])
+AM_CONDITIONAL([CRYPTO_AWSLC], [test "x$with_crypto" = xawslc])
 
 dnl Certificate loading, signatures with certificate keys and path
 dnl validation (src/sign.c, src/trust.c).
 AC_ARG_WITH([x509],
   [AS_HELP_STRING([--with-x509=LIB],
      [library for X.509 keys, signatures and validation:
-      gnutls, or no for none @<:@default=gnutls@:>@])],
-  [], [with_x509=gnutls])
+      gnutls, awslc, or no for none @<:@default=awslc with
+      --with-crypto=awslc, else gnutls@:>@])],
+  [], [with_x509=default])
+AS_IF([test "x$with_x509" = xdefault],
+  [AS_IF([test "x$with_crypto" = xawslc],
+     [with_x509=awslc], [with_x509=gnutls])])
 AS_CASE([$with_x509],
   [gnutls],
     [PKG_CHECK_MODULES([GNUTLS], [gnutls >= 3.8.0],
@@ -117,14 +155,56 @@ AS_CASE([$with_x509],
      dnl The tests and interop programs build their certificates with
      dnl GnuTLS, so they need it whichever backend the library uses.
      AC_DEFINE([HAVE_GNUTLS], [1], [Define if GnuTLS is available to the tests])],
+  [awslc],
+    [GQ_FIND_AWSLC
+     AC_DEFINE([HAVE_X509], [1], [Define if an X.509 backend is built])
+     AC_DEFINE([GQ_X509_AWSLC], [1], [Define if the X.509 backend is AWS-LC])
+     dnl The tests and interop programs still build their certificates
+     dnl with GnuTLS, which makes the keys and certificates they need
+     dnl independently of the library under test.
+     PKG_CHECK_MODULES([GNUTLS], [gnutls >= 3.8.0],
+       [AC_DEFINE([HAVE_GNUTLS], [1],
+          [Define if GnuTLS is available to the tests])],
+       [AC_MSG_ERROR([GnuTLS >= 3.8.0 is needed to build the tests and programs against AWS-LC; use --with-x509=no to build without certificate validation])])
+     dnl Whether it has ML-DSA matters to the tests, which make their
+     dnl ML-DSA certificates with it when it can.
+     gq_save_CPPFLAGS=$CPPFLAGS
+     CPPFLAGS="$CPPFLAGS $GNUTLS_CFLAGS"
+     AC_CHECK_DECLS([GNUTLS_PK_MLDSA65, GNUTLS_SIGN_MLDSA65,
+                    GNUTLS_PKCS_MLDSA_SEED, GNUTLS_PKCS_MLDSA_EXPANDED],
+                    [], [],
+                    [[#include <gnutls/gnutls.h>
+#include <gnutls/x509.h>]])
+     CPPFLAGS=$gq_save_CPPFLAGS
+     dnl The library itself does not use it: keep its flags for the tests.
+     TESTGNUTLS_CFLAGS=$GNUTLS_CFLAGS
+     TESTGNUTLS_LIBS=$GNUTLS_LIBS
+     GNUTLS_CFLAGS=
+     GNUTLS_LIBS=],
   [no], [],
-  [AC_MSG_ERROR([unknown X.509 backend '$with_x509' (known: gnutls, no)])])
+  [AC_MSG_ERROR([unknown X.509 backend '$with_x509' (known: gnutls, awslc, no)])])
+dnl The flags of the programs that make certificates with GnuTLS.
+AS_IF([test "x$with_x509" = xgnutls],
+  [TESTGNUTLS_CFLAGS=$GNUTLS_CFLAGS
+   TESTGNUTLS_LIBS=$GNUTLS_LIBS])
+AC_SUBST([TESTGNUTLS_CFLAGS])
+AC_SUBST([TESTGNUTLS_LIBS])
+dnl What the installed library needs of the libraries it uses.
+CRYPTO_PC_REQUIRES=
+AS_CASE([$with_crypto],
+  [gcrypt], [CRYPTO_PC_REQUIRES=libgcrypt],
+  [awslc], [CRYPTO_PC_REQUIRES=libcrypto])
+dnl AWS-LC may be only the X.509 half, beside libgcrypt.
+AS_IF([test "x$with_x509" = xawslc && test "x$with_crypto" != xawslc],
+  [CRYPTO_PC_REQUIRES="$CRYPTO_PC_REQUIRES libcrypto"])
 GNUTLS_PC_REQUIRES=
 AS_IF([test "x$with_x509" = xgnutls], [GNUTLS_PC_REQUIRES=gnutls])
+AC_SUBST([CRYPTO_PC_REQUIRES])
 AC_SUBST([GNUTLS_PC_REQUIRES])
 AM_CONDITIONAL([X509_GNUTLS], [test "x$with_x509" = xgnutls])
+AM_CONDITIONAL([X509_AWSLC], [test "x$with_x509" = xawslc])
 AM_CONDITIONAL([HAVE_X509], [test "x$with_x509" != xno])
-AM_CONDITIONAL([HAVE_GNUTLS], [test "x$with_x509" = xgnutls])
+AM_CONDITIONAL([HAVE_GNUTLS], [test "x$with_x509" = xgnutls || test "x$with_x509" = xawslc])
 
 dnl Certificate compression (RFC 8879).  The algorithms are other people's
 dnl libraries and are optional: an endpoint offers and uses only those built

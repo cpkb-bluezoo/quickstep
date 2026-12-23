@@ -38,9 +38,9 @@ Cryptography
 ------------
 
 Never implement a primitive.  Everything comes from the crypto backend
-through src/backend.h (libgcrypt, in src/be_gcrypt.c) and from the X.509
-backend (GnuTLS, in src/be_gnutls.c); nothing else includes either
-library's header.  The glue that does not depend on the library (HKDF, the
+through src/backend.h (libgcrypt, in src/be_gcrypt.c, or AWS-LC, in
+src/be_awslc.c) and from the X.509 backend (GnuTLS, in src/be_gnutls.c, or
+AWS-LC, in src/be_awslc_x509.c); nothing else includes any library's header.  The glue that does not depend on the library (HKDF, the
 transcript, ML-DSA key reading) is in src/crypto.c, mldsa.c, sign.c and
 trust.c.  New algorithms need a known-answer test from the defining RFC or NIST
 document.

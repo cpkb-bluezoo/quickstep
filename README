@@ -15,7 +15,7 @@ Status
 
 Pre-alpha.  What exists today:
 
-  crypto   libgcrypt-backed hashes, HMAC, HKDF, AES-GCM and
+  crypto   libgcrypt-backed (or AWS-LC) hashes, HMAC, HKDF, AES-GCM and
            ChaCha20-Poly1305, header protection masks
   frame    QUIC frame push parser and writer (all RFC 9000 frames plus
            RFC 9221 DATAGRAM)
@@ -107,7 +107,10 @@ Not yet written: the HTTP/3 and DoQ examples.  See the manual
 Building
 --------
 
-Requires libgcrypt >= 1.12 and, by default, GnuTLS >= 3.8.
+Requires libgcrypt >= 1.12 and, by default, GnuTLS >= 3.8.  Alternatively
+./configure --with-crypto=awslc uses AWS-LC (1.50 or later, built from its
+source and found through pkg-config) for both, with neither of those linked;
+see the manual, "Crypto backends".
 
   ./autogen.sh        # only when building from a repository checkout
   ./configure
@@ -138,7 +141,8 @@ It is released under the GPL, not the LGPL: a program that links against
 libquickstep is a combined work and must itself be distributed under the
 GPL, or a licence compatible with it, when it is distributed.  The
 libraries it builds on, libgcrypt and GnuTLS, are LGPL version 2.1 or later
-and are compatible with this.
+and are compatible with this; AWS-LC is Apache-2.0, which is compatible with
+the GPL version 3 and not version 2 (the manual says more).
 
 Copyright is held by the authors until assigned to the Free Software
 Foundation.  Contributions will need a copyright assignment before they

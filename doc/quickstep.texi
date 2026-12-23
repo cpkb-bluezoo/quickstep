@@ -103,7 +103,7 @@ Please report bugs, including documentation bugs, to
 
 @menu
 * Layers::                From codecs down to the crypto library.
-* Crypto::                libgcrypt only, no homegrown primitives.
+* Crypto::                No homegrown primitives.
 * Crypto backends::       The interface a crypto library implements.
 * Trust::                 X.509 behind an interface.
 * Key exchange and signatures::  The @file{kx.h} and @file{sign.h} facades.
@@ -125,28 +125,31 @@ Please report bugs, including documentation bugs, to
    tls / dtls  handshake engines and record layers (1.3 and 1.2)
    codec       varint, frame, packet, transport parameters, handshake msgs
    ---------------------------------------------------------------
-   crypto      hashes, HMAC, HKDF, AEAD, header protection, KEM   (libgcrypt)
-   trust       X.509 loading and chain validation                 (GnuTLS)
+   crypto      hashes, HMAC, HKDF, AEAD, header protection, KEM   (libgcrypt or AWS-LC)
+   trust       X.509 loading and chain validation                 (GnuTLS or AWS-LC)
    backend.h   what the two above ask of their libraries          (be_*.c)
    policy      the closed list of what may be negotiated
 @end example
 
 Upper layers see only @file{crypto.h}, @file{trust.h} and
-@file{policy.h}.  Nothing outside the backend files (@file{src/be_gcrypt.c}
-and @file{src/be_gnutls.c}, @ref{Crypto backends}) includes
-@file{<gcrypt.h>} or @file{<gnutls/@dots{}>}.
+@file{policy.h}.  Nothing outside the backend files (@file{src/be_gcrypt.c},
+@file{src/be_gnutls.c}, @file{src/be_awslc.c} and @file{src/be_awslc_x509.c},
+@ref{Crypto backends}) includes @file{<gcrypt.h>}, @file{<gnutls/@dots{}>} or
+@file{<openssl/@dots{}>}.
 
 @node Crypto
-@section Crypto: libgcrypt only
+@section Crypto: no homegrown primitives
 @cindex libgcrypt
 @cindex post-quantum
 
-@file{src/crypto.c} wraps libgcrypt and adds only protocol glue defined
+@file{src/crypto.c} wraps the crypto library (libgcrypt, or AWS-LC;
+@pxref{Crypto backends}) and adds only protocol glue defined
 by RFCs: HKDF-Extract and HKDF-Expand (RFC 5869, built on libgcrypt HMAC
 because TLS needs extract and expand separately), HKDF-Expand-Label
 (RFC 8446 section 7.1) and the QUIC key schedule (RFC 9001 section 5).
 Each is checked against the vectors in its RFC (@file{tests/test-crypto.c}).
-No primitive is implemented in this tree.
+No primitive is implemented in this tree.  What follows describes libgcrypt,
+the default; AWS-LC does the same jobs.
 
 @cindex SHA-512
 @cindex AES-CMAC
@@ -238,10 +241,9 @@ X25519, Ed25519, Ed448, AES-GCM, ChaCha20-Poly1305 and HKDF are all
 present.
 @end itemize
 
-If a second library is ever required for post-quantum support it goes
-behind the backend interface (@ref{Crypto backends}), selected at
-configure time, and must be licence-compatible with the GPL version 3 or
-later.
+A second library is behind the same interface: AWS-LC, which does all of
+this itself, ML-KEM and ML-DSA included, and is licence-compatible with
+the GPL version 3 or later (@ref{Crypto backends}).
 
 @node Crypto backends
 @section Crypto backends: one header, one file per library
@@ -251,13 +253,16 @@ later.
 Everything the library asks of a crypto library is named in one private
 header, @file{src/backend.h}, as @code{gqb_*} functions, and each
 supported library has one file that implements it:
-@file{src/be_gcrypt.c} for libgcrypt and @file{src/be_gnutls.c} for
-GnuTLS.  @command{configure} picks the file: @option{--with-crypto=gcrypt}
-(the only value so far, and the default) for hashes, MACs, ciphers, random
-numbers, key exchange, ML-KEM and ML-DSA, and @option{--with-x509=gnutls}
-or @option{--with-x509=no} for certificates, keys and chain validation.
-An unknown value is refused.  No public header names a type
-of either library, so a backend is invisible to applications.
+@file{src/be_gcrypt.c} for libgcrypt, @file{src/be_gnutls.c} for GnuTLS,
+and @file{src/be_awslc.c} and @file{src/be_awslc_x509.c} for the two halves
+of AWS-LC.  @command{configure} picks the files: @option{--with-crypto=gcrypt}
+(the default) or @option{--with-crypto=awslc} for hashes, MACs, ciphers,
+random numbers, key exchange, ML-KEM and ML-DSA, and
+@option{--with-x509=gnutls}, @option{--with-x509=awslc} or
+@option{--with-x509=no} for certificates, keys and chain validation, which
+follows @option{--with-crypto} if it is not given (AWS-LC for AWS-LC, else
+GnuTLS).  An unknown value is refused.  No public header names a type
+of any of these libraries, so a backend is invisible to applications.
 
 @subheading What a backend does and does not do
 
@@ -292,6 +297,59 @@ each operation costs an entropy poll with libgcrypt's own generator, and
 the header's wording is what keeps another backend from doing the same.
 @end itemize
 
+@subheading AWS-LC
+@cindex AWS-LC
+
+With @option{--with-crypto=awslc} nothing but AWS-LC is linked: neither
+libgcrypt nor GnuTLS.  The two options are independent, so libgcrypt with
+AWS-LC's certificates and AWS-LC with GnuTLS's work as well.  The library
+needs AWS-LC 1.50 or later (ML-KEM and ML-DSA are in it), which
+@command{configure} checks by what the headers declare, and so refuses an
+OpenSSL, whose @file{libcrypto.pc} has the same name.  Build AWS-LC from its
+source with CMake, Perl and Go, install it in a prefix of its own, and point
+@command{pkg-config} at it:
+
+@example
+cmake -S aws-lc -B build -DCMAKE_INSTALL_PREFIX=$HOME/awslc
+cmake --build build && cmake --install build
+PKG_CONFIG_PATH=$HOME/awslc/lib/pkgconfig ./configure --with-crypto=awslc
+@end example
+
+What is different from libgcrypt:
+
+@itemize @bullet
+@item
+Nothing needs starting.  AWS-LC initialises itself safely from any thread, so
+the calls work before @code{gq_crypto_start}, which only checks the profile,
+and @code{GQ_ERR_NOT_STARTED} is never returned.
+
+@item
+The FIPS profile is that of the build, not of a call: a FIPS build of AWS-LC
+(@option{-DFIPS=1}, shared) runs it, whichever profile is asked for, and any
+other build refuses it with @code{GQ_ERR_UNSUPPORTED}.  Its FIPS module still
+runs ChaCha20-Poly1305, X25519 and Ed25519, so it is the library's policy
+that leaves them out (@pxref{Security policy}).
+
+@item
+ML-DSA signatures are hedged: AWS-LC draws the randomness itself, so a
+signature with randomness given by the caller, which is what the standard's
+known-answer tests do, is refused with @code{GQ_ERR_UNSUPPORTED} and
+@file{test-mldsa} skips the vectors that need it.  The same file's
+verification vectors and round trips run as they are.  The two FIPS 204
+internal functions of the interface are made from AWS-LC's external-mu
+signing, with the hash of the public key taken from the private key.
+
+@item
+Host names are matched with a certificate's DNS names, and an address with
+its iPAddress names, as RFC 9525 says; a certificate with no DNS name still
+has its common name used, as with GnuTLS.  Both are pinned by
+@file{test-trust}.
+
+@item
+The tests and programs that make certificates use GnuTLS, even when the
+library does not link it, so building them still needs GnuTLS.
+@end itemize
+
 @subheading Adding a backend
 
 Write @file{src/be_NAME.c} implementing @file{backend.h}, add a case for
@@ -311,7 +369,10 @@ random numbers (@file{tests/tst-rndstats.h}), which skip.  A new backend
 should have tests of its own for the same two properties, since they
 are why the interface exists in the shape it has.  The tests that need
 certificates make them with GnuTLS, so they run only where GnuTLS is
-available, whichever backend the library was built with.
+available, whichever backend the library was built with.  (This is how AWS-LC was
+added: a build with it has 50 tests where the default has 52, the two that
+are libgcrypt's own, @file{test-mlkem} and @file{test-crypto-app}, being left
+out.)
 
 @subheading Licensing
 
@@ -327,6 +388,15 @@ particular library qualifies is its own licence's question, and should be
 settled, with the FSF where the project is to be part of GNU, before the
 backend is advertised.
 
+AWS-LC's own code is Apache-2.0 or ISC, and what it took from OpenSSL is
+Apache-2.0.  Its sources were searched for the original OpenSSL and SSLeay
+licence text with its advertising clause, which is the one that does not
+combine with the GPL: it is named in one file only, a Go generator that is not
+part of the library.  Apache-2.0 is compatible with the GPL version 3 and not
+with version 2, so a build with AWS-LC may be distributed under the GPL
+version 3 or later and not under version 2.  That is the author's reading of
+the files and not legal advice.
+
 @node Trust
 @section Trust: X.509 behind an interface
 @cindex certificates
@@ -337,7 +407,8 @@ and the platform roots.  In C the equivalent is
 @file{include/quickstep/trust.h}: a trust store, and
 @code{gq_trust_verify_chain} taking DER certificates and an optional host
 name.  The first implementation calls GnuTLS (LGPL version 2.1 or later,
-which is compatible).  Because callers only see @code{gq_trust}, a later
+which is compatible), and AWS-LC is the second (@ref{Crypto backends}).
+Because callers only see @code{gq_trust}, a later
 in-tree implementation (ASN.1 DER decoding, RFC 5280 path validation,
 RFC 9525 name matching) can replace it without touching the engines.
 
@@ -355,8 +426,9 @@ turn the check off.  The constructors refuse such a configuration
 (@code{GQ_ERR_INVAL}) unless @code{no_name_check} is set, which says in so
 many words that only the chain is checked (for example when connecting to an
 IP literal, which is no SNI), or a @code{verify_peer} callback authenticates
-the peer.  The name matching is GnuTLS's, which also accepts the subject
-common name of a certificate with no DNS subject alternative name.
+the peer.  The name matching is the X.509 backend's, and both GnuTLS and
+AWS-LC also accept the subject common name of a certificate with no DNS
+subject alternative name; an address is matched with the iPAddress names.
 
 @cindex verify_peer
 @cindex pinning
@@ -1530,7 +1602,8 @@ of what makes a deployment safe is the application's.
 
 @heading Starting up
 Call @code{gq_crypto_start (GQ_CRYPTO_DEFAULT)} once, before any thread is
-created, or initialise libgcrypt yourself.  Nothing else in the library
+created, or initialise libgcrypt yourself.  (With AWS-LC nothing needs
+starting; @pxref{Crypto backends}.)  Nothing else in the library
 starts it: until one of the two has happened, every call that needs a
 cipher, a hash or random numbers returns @code{GQ_ERR_NOT_STARTED} and starts
 nothing, so that no two threads can race to initialise libgcrypt, which it
@@ -1569,6 +1642,15 @@ or, with an X.509 backend, where that backend (GnuTLS) is not in FIPS mode,
 since the certificate checks are its; nothing is started then, and the
 application can still ask for the default.
 
+With AWS-LC the profile is a property of how the library was built: a FIPS
+build (@option{-DFIPS=1}, a shared library) is in FIPS mode from the start
+and the library runs the FIPS profile on it; any other build returns
+@code{GQ_ERR_UNSUPPORTED} for it, before anything is done.  The FIPS module of
+AWS-LC runs the algorithms listed above as non-approved services instead of
+refusing them, so it is the policy that does.  With such a build the QUIC
+interoperability smoke cases pass but for the two that ask for ChaCha20 or
+X25519.
+
 Two things the FIPS profile is not.  It is not a claim of compliance: it
 makes the library use libgcrypt's FIPS mode and nothing it refuses, and
 whether a product built on it may be called validated depends on the module,
@@ -1586,7 +1668,7 @@ Set @code{server_name} on every client that uses a trust store.  It is the
 name the certificate is checked for, as well as the SNI.  A client that has
 no name to check (an IP literal, which is no SNI) says so with
 @code{no_name_check}, or authenticates the peer itself in
-@code{verify_peer}.  Name matching is GnuTLS's: it also accepts the subject
+@code{verify_peer}.  Name matching is the X.509 backend's: it also accepts the subject
 common name of a certificate that has no DNS subject alternative name, and
 lets an IP literal match a DNS name.  Validity is checked against the time
 of the call (@pxref{Time}), never a system clock.  Revocation is never
@@ -2869,15 +2951,6 @@ Not implemented anywhere yet: multipath, and DTLS 1.3 connection IDs.
 @subheading Planned
 @itemize @bullet
 @item
-A second crypto backend, such as AWS-LC.  The interface exists and
-libgcrypt and GnuTLS are behind it (@ref{Crypto backends}); what is left is
-an implementation of @file{backend.h} for the new library, covering the
-primitives and, if it is to replace GnuTLS as well, certificate keys and
-chain validation, which are the hard part: the result codes of its
-verifier have to be mapped to ours.  Whether it has ML-KEM and ML-DSA in
-the final FIPS forms must be checked first, and so must its licence.
-
-@item
 Gaps found by comparing with Gumdrop and Hopf: none left.  Moving crypto to
 other threads is for the application, which owns them; what the library does
 for it is the external key (@pxref{External keys}), which lets the signing be
@@ -2887,7 +2960,8 @@ connection that cannot open a stream for the peer's limit says so, once for
 each refusal and again if the packet is lost), the QUIC keep-alive PING
 (@pxref{QUIC connections}), the streams-available event
 (@pxref{QUIC connections}), certificate compression
-(@pxref{Certificate compression}), and segmentation offload, which the library
+(@pxref{Certificate compression}), a second crypto backend, AWS-LC
+(@pxref{Crypto backends}), and segmentation offload, which the library
 leaves to the application and which @ref{Running a server} describes.
 @end itemize
 

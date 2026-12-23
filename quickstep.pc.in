@@ -24,7 +24,7 @@ includedir=@includedir@
 Name: quickstep
 Description: QUIC, TLS and DTLS engine
 Version: @VERSION@
-Requires.private: libgcrypt @GNUTLS_PC_REQUIRES@@COMPRESSION_PC_REQUIRES@
+Requires.private: @CRYPTO_PC_REQUIRES@ @GNUTLS_PC_REQUIRES@@COMPRESSION_PC_REQUIRES@
 Libs: -L${libdir} -lquickstep
 Libs.private: @LTLIBINTL@
 Cflags: -I${includedir}
