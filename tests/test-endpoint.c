@@ -199,6 +199,7 @@ struct net
   uint64_t now, latency;
   uint32_t rng;
   unsigned loss_pct;
+  unsigned deaf;		/* Bit N: nothing is delivered to node N.  */
   struct node node[MAXNODES];
   int retries, resets, dropped, total;
   /* The first long header datagram a client sends once it has been given
@@ -442,8 +443,18 @@ enqueue (struct net *net, struct node *from, const uint8_t *d, size_t len,
   int index = net->total++;
 
   (void) index;
-  if (from == &net->node[0] && (d[0] & 0xf0) == 0xf0)
-    net->retries++;
+  /* A Retry: type 3 in version 1, but 0 in version 2, where 3 is Handshake
+     (RFC 9369 section 3.2), which a count by the first byte alone takes for
+     one.  */
+  if (from == &net->node[0] && len >= 5 && (d[0] & 0x80))
+    {
+      uint32_t ver = (uint32_t) d[1] << 24 | (uint32_t) d[2] << 16
+        | (uint32_t) d[3] << 8 | d[4];
+
+      if ((ver == 1 && (d[0] & 0x30) == 0x30)
+          || (ver == 0x6b3343cf && (d[0] & 0x30) == 0))
+        net->retries++;
+    }
   if (from != &net->node[0] && (d[0] & 0x80) && len >= 1200 && len <= 2048
       && net->late_len == 0 && d[5] <= GQ_MAX_CID_LEN)
     {
@@ -459,7 +470,8 @@ enqueue (struct net *net, struct node *from, const uint8_t *d, size_t len,
           memcpy (net->late, d, len);
         }
     }
-  if (dest == NULL || (net->loss_pct && rnd (net) % 100 < net->loss_pct))
+  if (dest == NULL || (net->loss_pct && rnd (net) % 100 < net->loss_pct)
+      || (net->deaf >> (dest - net->node) & 1))
     {
       net->dropped++;
       return;
@@ -1516,6 +1528,180 @@ test_retry_by_default_when_busy (void)
   net_free (net);
 }
 
+/* Connections of NODE that are up.  */
+static int
+connected_on (const struct net *net, int node)
+{
+  int i, n = 0;
+
+  for (i = 0; i < net->node[node].napp; i++)
+    n += net->node[node].app[i].connected;
+  return n;
+}
+
+/* A server that does not ask for a Retry may be fed Initials from forged
+   addresses, which are taken for clients and answered with a flight that
+   costs it a signature.  It need not ask everyone for proof in case:
+   clients that are real prove their address a round trip after the first
+   Initial, and forged ones never do, so connections that are still
+   unvalidated well after that say it is happening, and Retry is asked for
+   until they have been gone for a while.  Node 1 is the forger here: the
+   server's answers to it are not delivered.  */
+static void
+adaptive_cfg (gq_endpoint_config *sc)
+{
+  memset (sc, 0, sizeof *sc);
+  sc->max_connections = 64;
+  sc->retry_above = 1000;	/* Not by count: only the signal tested.  */
+  sc->retry_stale_limit = 5;
+  sc->retry_stale_after_s = 1;
+  sc->retry_hold_s = 30;
+  sc->conn.idle_timeout_ms = 8000;
+}
+
+static void
+test_adaptive_retry_on_spoofing (void)
+{
+  gq_endpoint_config sc;
+  gq_conn_config cc;
+  struct net *net;
+  int i, before;
+
+  adaptive_cfg (&sc);
+  net = net_new (&sc, 31, NULL);
+  net->deaf = 1u << 1;
+  memset (&cc, 0, sizeof cc);
+  cc.idle_timeout_ms = 3000;
+  for (i = 0; i < 5; i++)	/* As many as the limit.  */
+    client_conn (net, 1, &cc);
+  /* Too soon to say: they have had no time to prove anything.  */
+  run (net, NULL, 500000);
+  client_conn (net, 2, NULL);
+  run (net, NULL, 300000);
+  CHECK_EQ (net->retries, 0);
+  CHECK_EQ (gq_endpoint_retry_active (net->node[0].ep), 0);
+  CHECK_EQ (connected_on (net, 2), 1);
+  /* Past the time a real client takes, five that have not proved their
+     address are the signal.  The next client is asked for proof, and gives
+     it, and is served.  */
+  run (net, NULL, 1700000);
+  client_conn (net, 2, NULL);
+  run (net, NULL, 1000000);
+  CHECK (net->retries >= 1);
+  CHECK_EQ (gq_endpoint_retry_active (net->node[0].ep), 1);
+  CHECK_EQ (connected_on (net, 2), 2);
+  /* Still being asked while it lasts.  */
+  before = net->retries;
+  run (net, NULL, 1000000);
+  client_conn (net, 2, NULL);
+  run (net, NULL, 1000000);
+  CHECK (net->retries > before);
+  CHECK_EQ (connected_on (net, 2), 3);
+  /* The forged connections have idled out, and nothing counts against the
+     next client, but it is still asked: the hold has not run out.  */
+  run (net, NULL, 8000000);
+  before = net->retries;
+  client_conn (net, 2, NULL);
+  run (net, NULL, 1000000);
+  CHECK (net->retries > before);
+  CHECK_EQ (gq_endpoint_retry_active (net->node[0].ep), 1);
+  CHECK_EQ (connected_on (net, 2), 4);
+  /* After the hold, nobody is asked.  (The clock moves only with events,
+     and there are none left once every connection has idled out.)  */
+  run (net, NULL, 20000000);
+  CHECK_EQ (gq_endpoint_connections (net->node[0].ep), 0);
+  net->now += 40000000;
+  before = net->retries;
+  client_conn (net, 2, NULL);
+  run (net, NULL, 1000000);
+  CHECK_EQ (net->retries, before);
+  CHECK_EQ (gq_endpoint_retry_active (net->node[0].ep), 0);
+  CHECK_EQ (connected_on (net, 2), 5);
+  net_free (net);
+}
+
+/* Load is not the signal: many clients at once, all real, prove their
+   addresses at once, and nobody is asked for more.  */
+static void
+test_adaptive_retry_ignores_load (void)
+{
+  gq_endpoint_config sc;
+  struct net *net;
+  int i;
+
+  adaptive_cfg (&sc);
+  net = net_new (&sc, 32, NULL);
+  for (i = 0; i < 12; i++)
+    client_conn (net, 1, NULL);
+  run (net, NULL, 2500000);
+  CHECK_EQ (connected_on (net, 1), 12);
+  client_conn (net, 2, NULL);
+  run (net, NULL, 1000000);
+  CHECK_EQ (net->retries, 0);
+  CHECK_EQ (gq_endpoint_retry_active (net->node[0].ep), 0);
+  CHECK_EQ (connected_on (net, 2), 1);
+  net_free (net);
+}
+
+/* With nothing set: a sixteenth of max_connections (at least 4) that are
+   three seconds old.  */
+static void
+test_adaptive_retry_defaults (void)
+{
+  gq_endpoint_config sc;
+  gq_conn_config cc;
+  struct net *net;
+  int i;
+
+  memset (&sc, 0, sizeof sc);
+  sc.max_connections = 64;
+  sc.retry_above = 1000;
+  net = net_new (&sc, 34, NULL);
+  net->deaf = 1u << 1;
+  memset (&cc, 0, sizeof cc);
+  cc.idle_timeout_ms = 20000;
+  for (i = 0; i < 4; i++)
+    client_conn (net, 1, &cc);
+  run (net, NULL, 2500000);
+  client_conn (net, 2, NULL);
+  run (net, NULL, 400000);
+  CHECK_EQ (net->retries, 0);
+  CHECK_EQ (connected_on (net, 2), 1);
+  run (net, NULL, 1500000);
+  client_conn (net, 2, NULL);
+  run (net, NULL, 1000000);
+  CHECK (net->retries >= 1);
+  CHECK_EQ (gq_endpoint_retry_active (net->node[0].ep), 1);
+  CHECK_EQ (connected_on (net, 2), 2);
+  net_free (net);
+}
+
+/* A limit above max_connections turns it off, as for retry_above.  */
+static void
+test_adaptive_retry_can_be_off (void)
+{
+  gq_endpoint_config sc;
+  gq_conn_config cc;
+  struct net *net;
+  int i;
+
+  adaptive_cfg (&sc);
+  sc.retry_stale_limit = sc.max_connections + 1;
+  net = net_new (&sc, 33, NULL);
+  net->deaf = 1u << 1;
+  memset (&cc, 0, sizeof cc);
+  cc.idle_timeout_ms = 3000;
+  for (i = 0; i < 20; i++)
+    client_conn (net, 1, &cc);
+  run (net, NULL, 2500000);
+  client_conn (net, 2, NULL);
+  run (net, NULL, 1000000);
+  CHECK_EQ (net->retries, 0);
+  CHECK_EQ (gq_endpoint_retry_active (net->node[0].ep), 0);
+  CHECK_EQ (connected_on (net, 2), 1);
+  net_free (net);
+}
+
 /* The client's address changes (a NAT rebinding): the server endpoint finds
    the connection by ID, not address, and the connection follows.  */
 static void
@@ -1614,6 +1800,10 @@ main (void)
   test_limits_and_refusal ();
   test_undecryptable_initial_is_forgotten ();
   test_retry_by_default_when_busy ();
+  test_adaptive_retry_on_spoofing ();
+  test_adaptive_retry_ignores_load ();
+  test_adaptive_retry_defaults ();
+  test_adaptive_retry_can_be_off ();
 #ifdef __GLIBC__
   test_timer_heap_is_bounded ();
 #endif

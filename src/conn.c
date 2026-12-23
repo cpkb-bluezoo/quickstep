@@ -1845,6 +1845,12 @@ gq_conn_early_data_accepted (const gq_conn *c)
   return c->early_accepted;
 }
 
+int
+gq_conn_peer_validated (const gq_conn *c)
+{
+  return c->role == GQ_ROLE_CLIENT || c->peer_addr_validated;
+}
+
 uint32_t
 gq_conn_version (const gq_conn *c)
 {

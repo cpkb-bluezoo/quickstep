@@ -51,6 +51,7 @@ struct entry
   int woken, dead;
   unsigned timers;		/* Heap items naming this entry.  */
   uint64_t deadline;		/* Last scheduled; 0: none.  */
+  uint64_t born;		/* ep->now when it was adopted.  */
   unsigned gen;
   size_t index;			/* In ep->conns.  */
   gq_cid cids[MAX_ENTRY_CIDS];	/* What is registered for it.  */
@@ -135,6 +136,11 @@ struct gq_endpoint
   size_t reply_head, reply_n;
   struct early early[MAX_EARLY];
   size_t n_early;
+  /* Retry because of connections that never prove their address
+     (retry_stale_limit): when they were last counted, and when there were
+     last enough of them.  */
+  int scanned, pressured;
+  uint64_t scan_at, pressure_at;
   /* Stateless reset rate limit.  */
   uint64_t reset_window;
   unsigned resets_in_window;
@@ -611,6 +617,7 @@ adopt (gq_endpoint *ep, gq_conn *c)
     return NULL;
   e->ep = ep;
   e->c = c;
+  e->born = ep->now;
   e->index = ep->n_conns;
   ep->conns[ep->n_conns++] = e;
   memset (&r, 0, sizeof r);
@@ -670,6 +677,16 @@ gq_endpoint_new (gq_endpoint **out, const gq_endpoint_config *config,
       if (ep->cfg.retry_above == 0)
         ep->cfg.retry_above = 1;
     }
+  if (ep->cfg.retry_stale_limit == 0)
+    {
+      ep->cfg.retry_stale_limit = ep->cfg.max_connections / 16;
+      if (ep->cfg.retry_stale_limit < 4)
+        ep->cfg.retry_stale_limit = 4;
+    }
+  if (ep->cfg.retry_stale_after_s == 0)
+    ep->cfg.retry_stale_after_s = 3;
+  if (ep->cfg.retry_hold_s == 0)
+    ep->cfg.retry_hold_s = 60;
   if (ep->cfg.max_resets_per_second == 0)
     ep->cfg.max_resets_per_second = 100;
   if (ep->cfg.admit.n_versions == 0 && (ep->cfg.conn.n_versions
@@ -1078,6 +1095,44 @@ conn_recv (gq_conn *c, uint64_t now, const gq_path *from, int ecn,
     gq_conn_recv_ecn (c, GQ_US_TO_NS (now), from, ecn, data, len);
 }
 
+/* Whether connections that never prove their address are piling up: the
+   unvalidated ones served for at least retry_stale_after_s seconds.  Real
+   clients prove it a round trip after their first Initial, and forged ones
+   never do, so these are what a flood of forged Initials leaves behind, and
+   unlike the count of all connections they are not what load looks like.
+   Counted when an Initial arrives, and at most once a second, so that a
+   flood does not make each datagram cost a pass over the table.  Once there
+   are enough, it holds until there have been fewer for retry_hold_s
+   seconds, so that it does not come and go with the count.  */
+static void
+update_pressure (gq_endpoint *ep, uint64_t now)
+{
+  uint64_t age = (uint64_t) ep->cfg.retry_stale_after_s * 1000000;
+  size_t i, stale = 0;
+
+  if (ep->cfg.retry_stale_limit > ep->cfg.max_connections)
+    return;			/* Off.  */
+  if (ep->scanned && now - ep->scan_at < 1000000)
+    return;
+  ep->scanned = 1;
+  ep->scan_at = now;
+  for (i = 0; i < ep->n_conns; i++)
+    {
+      const struct entry *e = ep->conns[i];
+
+      if (now - e->born >= age && !gq_conn_peer_validated (e->c))
+        stale++;
+    }
+  if (stale >= ep->cfg.retry_stale_limit)
+    {
+      ep->pressured = 1;
+      ep->pressure_at = now;
+    }
+  else if (ep->pressured
+           && now - ep->pressure_at >= (uint64_t) ep->cfg.retry_hold_s * 1000000)
+    ep->pressured = 0;
+}
+
 /* Datagram for a connection ID we do not know that looks like the start of a
    connection.  */
 static int
@@ -1100,7 +1155,9 @@ admit (gq_endpoint *ep, uint64_t now, const gq_path *from, int ecn,
       ep_ql_unrouted (ep, len, "rejected");
       return GQ_OK;
     }
-  if (ep->cfg.retry_above && ep->n_conns >= ep->cfg.retry_above)
+  update_pressure (ep, now);
+  if (ep->pressured
+      || (ep->cfg.retry_above && ep->n_conns >= ep->cfg.retry_above))
     ac.require_retry = 1;
   act = gq_quic_admit (&ep->keys, &ac, from->remote.data, from->remote.len,
                        data, len, GQ_US_TO_NS (now), reply, sizeof reply, &rl,
@@ -1405,6 +1462,12 @@ size_t
 gq_endpoint_connections (const gq_endpoint *ep)
 {
   return ep->n_conns;
+}
+
+int
+gq_endpoint_retry_active (const gq_endpoint *ep)
+{
+  return ep->pressured;
 }
 
 void

@@ -86,6 +86,20 @@ typedef struct gq_endpoint_config
      admit.require_retry to always ask).  0: half of max_connections (at
      least 1).  A value above max_connections never asks.  */
   size_t retry_above;
+  /* The same, when it is forgery that is feared and not load.  A client
+     that is real proves its address a round trip after its first Initial
+     (by answering with a Handshake packet, or by showing a token); one at a
+     forged address never does.  So the endpoint counts, at most once a
+     second and when an Initial arrives, the connections it serves that are
+     still unvalidated RETRY_STALE_AFTER_S seconds after they began (0: 3,
+     above any round trip a real client has), and once there are
+     RETRY_STALE_LIMIT of them (0: a sixteenth of max_connections, at least
+     4) it asks every client without a valid token for a Retry, until it has
+     seen fewer for RETRY_HOLD_S seconds (0: 60).  A limit above
+     max_connections never asks.  First connections cost a round trip more
+     only while that lasts, and a client with a NEW_TOKEN never pays it.  */
+  size_t retry_stale_limit;
+  unsigned retry_stale_after_s, retry_hold_s;
   /* Session tickets and 0-RTT for the server.  TICKETS makes the endpoint
      keep a ticket key ring (unless the TLS configuration has one) so
      clients can resume; EARLY_DATA also accepts early data from them, once
@@ -154,6 +168,11 @@ uint64_t gq_endpoint_timeout (gq_endpoint *ep);
 void gq_endpoint_on_timeout (gq_endpoint *ep, uint64_t now_ns);
 
 size_t gq_endpoint_connections (const gq_endpoint *ep);
+
+/* Whether the endpoint is now asking for a Retry because of retry_stale_limit,
+   as of the last Initial it looked at.  Asking because of retry_above or
+   admit.require_retry is not counted.  */
+int gq_endpoint_retry_active (const gq_endpoint *ep);
 
 /* Close every connection (CONNECTION_CLOSE); they linger in their closing
    period and are freed as they finish.  New connections are refused

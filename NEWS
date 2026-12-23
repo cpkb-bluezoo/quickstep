@@ -2,6 +2,22 @@ quickstep NEWS - history of user-visible changes.
 
 * Noteworthy changes in the next release
 
+** An endpoint asks for Retry when forged addresses pile up.  Retry stays off
+by default, which keeps the first connection of a real client a round trip
+shorter, but the endpoint now counts the connections it serves that are still
+unvalidated retry_stale_after_s seconds (default 3) after they began, when an
+Initial arrives and at most once a second; real clients prove their address a
+round trip after their first Initial and forged ones never do.  At
+retry_stale_limit of them (default a sixteenth of max_connections, at least
+4) it asks every client without a valid token for a Retry, until there have
+been fewer for retry_hold_s seconds (default 60).  A limit above
+max_connections turns it off.  This is in gq_endpoint_config, with
+gq_endpoint_retry_active to ask whether it is on and gq_conn_peer_validated
+for what a connection knows of its peer.  retry_above is as it was.  New
+fields at the end of gq_endpoint_config's address-validation group, so code
+compiled against the old header must be rebuilt; set nothing to get the
+defaults.
+
 ** The crypto library is started by the application, and there is a FIPS
 profile.  gq_crypto_init is gone, and nothing starts libgcrypt on first use any
 more (that was a race between threads that began together): call

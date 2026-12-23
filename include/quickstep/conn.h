@@ -682,6 +682,14 @@ int gq_conn_early_data_active (const gq_conn *c);
    known yet or none was offered.  */
 int gq_conn_early_data_accepted (const gq_conn *c);
 
+/* Whether the peer has shown it can receive at its address: always for a
+   client (the server's address is the one it chose); for a server once the
+   peer has answered with a Handshake packet, or came with a valid token, or
+   a packet of its was received on a path it has since validated.  A server
+   that sends to an unvalidated peer is held to the anti-amplification
+   limit.  */
+int gq_conn_peer_validated (const gq_conn *c);
+
 /* ---- Endpoint support ---- */
 
 /* What an endpoint layer needs to route datagrams to this connection: the

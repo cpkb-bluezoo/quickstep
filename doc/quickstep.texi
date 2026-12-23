@@ -1552,8 +1552,9 @@ store they share, supplied as the @code{replay_check} callback.  See
 @heading What an unauthenticated peer can cost
 A server that is willing to answer anyone can be made to spend memory and
 bandwidth for a sender who has proved nothing.  The bounds are
-@code{max_connections} and @code{retry_above} (by default half of it, past
-which a client must prove its address with a Retry), @code{datagram_queue},
+@code{max_connections}, @code{retry_above} (by default half of it, past
+which a client must prove its address with a Retry), @code{retry_stale_limit}
+(@pxref{Address validation}), @code{datagram_queue},
 @code{send_buffer}, @code{max_buffered_packets} and, for the handshake
 engines, @code{max_message_len}.  A DTLS server puts @code{gq_dtls_listen}
 in front of its associations.  A connection that has not accepted a packet
@@ -2230,7 +2231,8 @@ handshake is confirmed, unless it only switches.
 A long header datagram for an unknown ID goes through
 @code{gq_quic_admit} (@ref{Address validation}): Version Negotiation,
 Retry (always, or once @code{retry_above} connections exist, by default
-half of @code{max_connections}) or a new connection, subject to
+half of @code{max_connections}, or while forged addresses are piling up,
+below) or a new connection, subject to
 @code{max_connections}.  Nothing authenticates the sender of a first
 Initial, and its keys are public, so a connection that has not accepted a
 single packet after its first datagram is freed again at once; the
@@ -2316,6 +2318,36 @@ The client follows a Retry automatically: it verifies the integrity tag,
 keeps the token, switches to the new destination ID and Initial keys and
 sends its first flight again.  It accepts one Retry, and only before
 hearing anything else from the server.
+
+@heading Retry on demand
+@cindex Retry, on demand
+@cindex forged addresses
+
+Retry costs a new client a round trip, so an endpoint does not ask for it
+unless it has a reason: @code{admit.require_retry} always asks, and
+@code{retry_above} asks once that many connections exist, whatever they are.
+Neither says that anything is wrong.  What a flood of Initials from forged
+addresses leaves behind does: connections that never prove their address.  A
+real client does so a round trip after its first Initial, by answering with a
+Handshake packet, or by showing a token; one at a forged address never
+receives the server's answer.  The endpoint therefore counts the connections
+it serves that are still unvalidated @code{retry_stale_after_s} seconds after
+they began (@code{gq_conn_peer_validated} is what it asks each), when an
+Initial arrives and at most once a second.  Once there are
+@code{retry_stale_limit} of them, every client that comes without a valid
+token is asked for a Retry, until there have been fewer for
+@code{retry_hold_s} seconds.  @code{gq_endpoint_retry_active} says whether that is
+so now.  The defaults are three seconds, a sixteenth of
+@code{max_connections} (at least four) and sixty seconds; a limit above
+@code{max_connections} turns it off.
+
+Load alone does not set it off, since clients that are real prove their
+addresses at once, and a client with a NEW_TOKEN never pays for it.  What it
+cannot do is spare the first few forged Initials: each is answered with a
+handshake flight, and the signature in it, until enough have gone stale to be
+counted, so the limit and the age bound the cost of the start of an attack
+and not of the rest.  The count is of all connections and not of those from
+one address or prefix, since forged traffic uses many.
 
 @node Version negotiation
 @chapter Version negotiation
@@ -2769,7 +2801,8 @@ Asynchronous crypto offload, below, would sit behind the same header.
 
 @item
 Gaps found by comparing with Gumdrop and Hopf: asynchronous crypto offload.
-Whether to send Retry by default is also open.  Done since: STREAMS_BLOCKED (a
+Done since: Retry on demand (@pxref{Address validation}; Retry itself stays off
+by default), STREAMS_BLOCKED (a
 connection that cannot open a stream for the peer's limit says so, once for
 each refusal and again if the packet is lost), the QUIC keep-alive PING
 (@pxref{QUIC connections}), the streams-available event
