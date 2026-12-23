@@ -30,6 +30,8 @@
 
 #include <quickstep/status.h>
 #include <quickstep/crypto.h>
+#include <quickstep/tls.h>
+#include <quickstep/tlsmsg.h>
 
 #include "hpke.h"
 #include "tst-util.h"
@@ -297,10 +299,324 @@ test_select (void)
   CHECK_EQ (kdf, 1); CHECK_EQ (aead, 1);
 }
 
+/* ---- gq_tls_ech_keygen ---- */
+
+static void
+test_keygen (void)
+{
+  uint8_t cfg[GQ_ECH_CONFIG_MAX], sk[GQ_ECH_PRIVATE_KEY_MAX], list[GQ_ECH_CONFIG_MAX + 8];
+  uint8_t cfg2[GQ_ECH_CONFIG_MAX], sk2[GQ_ECH_PRIVATE_KEY_MAX];
+  size_t cl = sizeof cfg, sl = sizeof sk, cl2 = sizeof cfg2, sl2 = sizeof sk2;
+  gq_ech_config c;
+  gq_slice cfgs[1], l;
+  gq_wbuf w;
+  unsigned kdf, aead;
+  uint8_t info[8 + GQ_ECH_CONFIG_MAX], enc[GQI_HPKE_PK_MAX], ct[32], pt[16];
+  gqi_hpke_ctx s, r;
+  size_t n;
+
+  CHECK_EQ (gq_tls_ech_keygen (42, "public.example", 64, cfg, &cl, sk, &sl),
+            GQ_OK);
+  CHECK (cl > 0 && cl <= sizeof cfg);
+  CHECK_EQ (sl, 32);
+  CHECK_EQ (gq_ech_config_parse ((gq_slice) { cfg, cl }, &c), GQ_OK);
+  CHECK_EQ (c.config_id, 42);
+  CHECK_EQ (c.kem_id, 0x20);
+  CHECK_EQ (c.max_name_len, 64);
+  CHECK_EQ (c.public_name.len, strlen ("public.example"));
+  CHECK (memcmp (c.public_name.data, "public.example", c.public_name.len) == 0);
+  CHECK_EQ (c.public_key.len, 32);
+  /* Every suite the library has with SHA-256.  */
+  CHECK (gq_ech_config_has_suite (&c, GQI_HPKE_KDF_SHA256,
+                                  GQI_HPKE_AEAD_AES_128_GCM));
+  CHECK (gq_ech_config_has_suite (&c, GQI_HPKE_KDF_SHA256,
+                                  GQI_HPKE_AEAD_AES_256_GCM));
+  CHECK (gq_ech_config_has_suite (&c, GQI_HPKE_KDF_SHA256,
+                                  GQI_HPKE_AEAD_CHACHA20_POLY1305));
+  CHECK (gqi_ech_config_usable (&c));
+  /* A client takes it.  */
+  cfgs[0] = (gq_slice) { cfg, cl };
+  gq_wbuf_init (&w, list, sizeof list);
+  gq_build_ech_config_list (&w, cfgs, 1);
+  l = (gq_slice) { list, w.len };
+  CHECK_EQ (gqi_ech_select (l, &c, &kdf, &aead), GQ_OK);
+  CHECK_EQ (c.config_id, 42);
+  /* The private key is the public key's: what a client seals to it, it opens.  */
+  memcpy (info, "tls ech", 8);
+  memcpy (info + 8, cfg, cl);
+  CHECK_EQ (gqi_hpke_setup_s (0x20, kdf, aead, c.public_key.data, 32, info,
+                              8 + cl, enc, &s), GQ_OK);
+  CHECK_EQ (gqi_hpke_seal (&s, NULL, 0, (const uint8_t *) "hello ech", 9, ct,
+                           9 + 16), GQ_OK);
+  CHECK_EQ (gqi_hpke_setup_r (0x20, kdf, aead, enc, 32, sk, sl,
+                              c.public_key.data, 32, info, 8 + cl, &r), GQ_OK);
+  n = 9;
+  CHECK_EQ (gqi_hpke_open (&r, NULL, 0, ct, 9 + 16, pt, n), GQ_OK);
+  CHECK (memcmp (pt, "hello ech", 9) == 0);
+  gqi_hpke_wipe (&s);
+  gqi_hpke_wipe (&r);
+
+  /* Two calls make two keys.  */
+  CHECK_EQ (gq_tls_ech_keygen (42, "public.example", 64, cfg2, &cl2, sk2, &sl2),
+            GQ_OK);
+  CHECK (sl2 == sl && memcmp (sk, sk2, sl) != 0);
+
+  /* Names and sizes that will not do.  */
+  cl = sizeof cfg; sl = sizeof sk;
+  CHECK_EQ (gq_tls_ech_keygen (1, "", 10, cfg, &cl, sk, &sl), GQ_ERR_INVAL);
+  CHECK_EQ (gq_tls_ech_keygen (1, "1.2.3.4", 10, cfg, &cl, sk, &sl), GQ_ERR_INVAL);
+  CHECK_EQ (gq_tls_ech_keygen (1, "a..b", 10, cfg, &cl, sk, &sl), GQ_ERR_INVAL);
+  CHECK_EQ (gq_tls_ech_keygen (1, NULL, 10, cfg, &cl, sk, &sl), GQ_ERR_INVAL);
+  CHECK_EQ (gq_tls_ech_keygen (1, "ok.example", 256, cfg, &cl, sk, &sl),
+            GQ_ERR_INVAL);
+  CHECK_EQ (gq_tls_ech_keygen (1, "ok.example", 255, cfg, &cl, sk, &sl), GQ_OK);
+  cl = 10; sl = sizeof sk;
+  CHECK_EQ (gq_tls_ech_keygen (1, "ok.example", 10, cfg, &cl, sk, &sl),
+            GQ_ERR_BUFSIZE);
+  cl = sizeof cfg; sl = 31;
+  CHECK_EQ (gq_tls_ech_keygen (1, "ok.example", 10, cfg, &cl, sk, &sl),
+            GQ_ERR_BUFSIZE);
+}
+
+/* ---- gqi_ech_inner_expand ---- */
+
+struct xe
+{
+  unsigned type;
+  const char *value;
+  size_t len;
+};
+
+/* A ClientHello body with the extensions XS and the session ID SID.  */
+static gq_slice
+mk_ch (uint8_t *buf, size_t cap, const char *sid, size_t sid_len,
+       const struct xe *xs, size_t nx, uint8_t rnd)
+{
+  gq_wbuf w;
+  size_t i;
+  uint8_t random[32];
+
+  memset (random, rnd, sizeof random);
+  gq_wbuf_init (&w, buf, cap);
+  gq_wbuf_u16 (&w, 0x0303);
+  gq_wbuf_bytes (&w, random, 32);
+  gq_wbuf_open (&w, 1);
+  gq_wbuf_bytes (&w, sid, sid_len);
+  gq_wbuf_close (&w);
+  gq_wbuf_open (&w, 2);
+  gq_wbuf_u16 (&w, 0x1301);
+  gq_wbuf_close (&w);
+  gq_wbuf_open (&w, 1);
+  gq_wbuf_u8 (&w, 0);
+  gq_wbuf_close (&w);
+  gq_wbuf_open (&w, 2);
+  for (i = 0; i < nx; i++)
+    {
+      gq_wbuf_ext_open (&w, xs[i].type);
+      gq_wbuf_bytes (&w, xs[i].value, xs[i].len);
+      gq_wbuf_close (&w);
+    }
+  gq_wbuf_close (&w);
+  return (gq_slice) { buf, w.len };
+}
+
+#define X(t, s) { (t), (s), sizeof (s) - 1 }
+
+/* The ech_outer_extensions value: one octet of length, then the types.  */
+static const char oe_10_13_51[] = "\x06\x00\x0a\x00\x0d\x00\x33";
+
+static void
+test_expand (void)
+{
+  uint8_t ob[2048], eb[2048], padded[2200];
+  uint8_t *out = NULL;
+  size_t out_len = 0, i;
+  gq_slice outer, enc;
+  gq_client_hello ch;
+  gq_slice v;
+  static const struct xe outer_x[] = {
+    X (0, "\x00\x0e\x00\x00\x0bpublic.test"), X (10, "GROUPS"), X (13, "SIGS"),
+    X (51, "KEYSHARE"), X (0xfe0d, "\x00OUTERECH")
+  };
+  static const struct xe good_x[] = {
+    X (0, "\x00\x0c\x00\x00\x09real.test"), X (0xfd00, oe_10_13_51),
+    X (0xfe0d, "\x01")
+  };
+
+  outer = mk_ch (ob, sizeof ob, "SESSIONID", 9, outer_x, 5, 0x11);
+  enc = mk_ch (eb, sizeof eb, "", 0, good_x, 3, 0x22);
+
+  CHECK_EQ (gqi_ech_inner_expand (outer, enc, &out, &out_len), GQ_OK);
+  CHECK (out_len > 4 && out[0] == GQ_HS_CLIENT_HELLO);
+  CHECK_EQ (((size_t) out[1] << 16 | (size_t) out[2] << 8 | out[3]) + 4, out_len);
+  CHECK_EQ (gq_client_hello_parse ((gq_slice) { out + 4, out_len - 4 }, &ch),
+            GQ_OK);
+  /* The inner random, the outer session ID, and the extensions in place.  */
+  CHECK (ch.random[0] == 0x22 && ch.random[31] == 0x22);
+  CHECK_EQ (ch.session_id.len, 9);
+  CHECK (memcmp (ch.session_id.data, "SESSIONID", 9) == 0);
+  {
+    gq_slice ex = ch.extensions;
+    static const unsigned want[] = { 0, 10, 13, 51, 0xfe0d };
+    static const char *const val[] = { NULL, "GROUPS", "SIGS", "KEYSHARE", "\x01" };
+    unsigned type;
+
+    for (i = 0; i < 5; i++)
+      {
+        CHECK_EQ (gq_ext_next (&ex, &type, &v), 1);
+        CHECK_EQ (type, want[i]);
+        if (val[i])
+          CHECK (v.len == strlen (val[i]) && memcmp (v.data, val[i], v.len) == 0);
+        else
+          CHECK (v.len == 14 && memcmp (v.data + 5, "real.test", 9) == 0);
+      }
+    CHECK_EQ (gq_ext_next (&ex, &type, &v), 0);
+  }
+  free (out);
+
+  /* Padding that is zero is dropped; any other octet is refused.  */
+  memcpy (padded, eb, enc.len);
+  memset (padded + enc.len, 0, 100);
+  CHECK_EQ (gqi_ech_inner_expand (outer, (gq_slice) { padded, enc.len + 100 },
+                                  &out, &out_len), GQ_OK);
+  free (out);
+  padded[enc.len + 57] = 1;
+  out = NULL;
+  CHECK_EQ (gqi_ech_inner_expand (outer, (gq_slice) { padded, enc.len + 100 },
+                                  &out, &out_len), GQ_ERR_PROTOCOL);
+  CHECK (out == NULL);
+
+  /* The outer one may have other extensions in between, in the same order.  */
+  {
+    static const struct xe spread[] = {
+      X (10, "GROUPS"), X (0, "\x00\x0e\x00\x00\x0bpublic.test"), X (13, "SIGS"),
+      X (16, "ALPN"), X (51, "KEYSHARE"), X (0xfe0d, "\x00OUTERECH")
+    };
+    gq_slice o2 = mk_ch (padded, sizeof padded, "S", 1, spread, 6, 0x11);
+
+    CHECK_EQ (gqi_ech_inner_expand (o2, enc, &out, &out_len), GQ_OK);
+    free (out);
+  }
+
+  /* An encoded ClientHello with no ech_outer_extensions is copied as it is.  */
+  {
+    static const struct xe plain[] = { X (0, "\x00\x0c\x00\x00\x09real.test"),
+                                       X (10, "OWN"), X (0xfe0d, "\x01") };
+    gq_slice e2 = mk_ch (padded, sizeof padded, "", 0, plain, 3, 0x33);
+
+    CHECK_EQ (gqi_ech_inner_expand (outer, e2, &out, &out_len), GQ_OK);
+    CHECK_EQ (gq_client_hello_parse ((gq_slice) { out + 4, out_len - 4 }, &ch),
+              GQ_OK);
+    CHECK (gq_ext_find (ch.extensions, 10, &v) && v.len == 3
+           && memcmp (v.data, "OWN", 3) == 0);
+    free (out);
+  }
+}
+
+/* What a server refuses (section 5.1): each a failure, and nothing leaked.  */
+static int expand_case;
+
+static void
+expand_fails (gq_slice outer, const struct xe *xs, size_t n, int want,
+              const char *sid, size_t sid_len)
+{
+  uint8_t eb[2048];
+  uint8_t *out = NULL;
+  size_t out_len = 0;
+  gq_slice enc = mk_ch (eb, sizeof eb, sid, sid_len, xs, n, 0x22);
+
+  int r = gqi_ech_inner_expand (outer, enc, &out, &out_len);
+
+  expand_case++;
+  if (r != want)
+    fprintf (stderr, "expand_fails: case at index %d: got %d want %d\n", expand_case, r, want);
+  CHECK_EQ (r, want);
+  CHECK (out == NULL);
+}
+
+static void
+test_expand_refused (void)
+{
+  uint8_t ob[2048], ob2[2048];
+  gq_slice outer, outer_bad;
+  static const struct xe outer_x[] = {
+    X (0, "\x00\x0e\x00\x00\x0bpublic.test"), X (10, "GROUPS"), X (13, "SIGS"),
+    X (51, "KEYSHARE"), X (0xfe0d, "\x00OUTERECH")
+  };
+  static const struct xe outer_with_oe[] = {
+    X (10, "GROUPS"), X (0xfd00, oe_10_13_51), X (0xfe0d, "\x00OUTERECH")
+  };
+#define ENC1(v) { X (0xfd00, v), X (0xfe0d, "\x01") }
+
+  outer = mk_ch (ob, sizeof ob, "S", 1, outer_x, 5, 0x11);
+
+  {	/* A referenced extension that the outer one does not have.  */
+    static const struct xe e[] = ENC1 ("\x04\x00\x0a\x00\x10");
+    expand_fails (outer, e, 2, GQ_ERR_PROTOCOL, "", 0);
+  }
+  {	/* The same one twice.  */
+    static const struct xe e[] = ENC1 ("\x04\x00\x0a\x00\x0a");
+    expand_fails (outer, e, 2, GQ_ERR_PROTOCOL, "", 0);
+  }
+  {	/* In another order than the outer one has them.  */
+    static const struct xe e[] = ENC1 ("\x04\x00\x0d\x00\x0a");
+    expand_fails (outer, e, 2, GQ_ERR_PROTOCOL, "", 0);
+  }
+  {	/* encrypted_client_hello itself.  */
+    static const struct xe e[] = ENC1 ("\x02\xfe\x0d");
+    expand_fails (outer, e, 2, GQ_ERR_PROTOCOL, "", 0);
+  }
+  {	/* ech_outer_extensions itself.  */
+    static const struct xe e[] = ENC1 ("\x02\xfd\x00");
+    expand_fails (outer, e, 2, GQ_ERR_PROTOCOL, "", 0);
+  }
+  {	/* Twice in the encoded one.  */
+    static const struct xe e[] = { X (0xfd00, "\x02\x00\x0a"),
+                                   X (0xfd00, "\x02\x00\x0d"),
+                                   X (0xfe0d, "\x01") };
+    expand_fails (outer, e, 3, GQ_ERR_PROTOCOL, "", 0);
+  }
+  {	/* A session ID that was to be empty.  */
+    static const struct xe e[] = { X (0xfe0d, "\x01") };
+    expand_fails (outer, e, 1, GQ_ERR_PROTOCOL, "SID", 3);
+  }
+  /* In the outer one it is not allowed at all.  */
+  outer_bad = mk_ch (ob2, sizeof ob2, "S", 1, outer_with_oe, 3, 0x11);
+  {
+    static const struct xe e[] = ENC1 ("\x02\x00\x0a");
+    expand_fails (outer_bad, e, 2, GQ_ERR_PROTOCOL, "", 0);
+  }
+  {	/* A list that is not one: odd, empty, a length that is wrong.  */
+    static const struct xe odd[] = ENC1 ("\x03\x00\x0a\x00");
+    static const struct xe none[] = ENC1 ("\x00");
+    static const struct xe lie[] = ENC1 ("\x04\x00\x0a");
+    static const struct xe nolen[] = ENC1 ("");
+
+    expand_fails (outer, odd, 2, GQ_ERR_ENCODING, "", 0);
+    expand_fails (outer, none, 2, GQ_ERR_ENCODING, "", 0);
+    expand_fails (outer, lie, 2, GQ_ERR_ENCODING, "", 0);
+    expand_fails (outer, nolen, 2, GQ_ERR_ENCODING, "", 0);
+  }
+  {	/* Not a ClientHello at all.  */
+    uint8_t *out = NULL;
+    size_t out_len = 0;
+    static const uint8_t junk[] = { 3, 3, 0, 0 };
+
+    CHECK_EQ (gqi_ech_inner_expand (outer, (gq_slice) { junk, sizeof junk },
+                                    &out, &out_len), GQ_ERR_ENCODING);
+    CHECK_EQ (gqi_ech_inner_expand ((gq_slice) { junk, sizeof junk },
+                                    outer, &out, &out_len), GQ_ERR_ENCODING);
+    CHECK (out == NULL);
+  }
+}
+
 int
 main (void)
 {
   CHECK_EQ (gq_crypto_init (), GQ_OK);
+  test_keygen ();
+  test_expand ();
+  test_expand_refused ();
   test_public_names ();
   test_usable ();
   test_choose ();

@@ -986,6 +986,12 @@ gq_build_server_hello (gq_wbuf *w, const gq_sh_params *p)
       gq_wbuf_u16 (w, p->psk_identity);
       gq_wbuf_close (w);
     }
+  if (p->hello_retry_request && p->ech_hrr)
+    {
+      static const uint8_t zeros[8];
+
+      gq_build_ech_hrr_ext (w, zeros);
+    }
   gq_wbuf_close (w);
   gq_wbuf_close (w);
 }

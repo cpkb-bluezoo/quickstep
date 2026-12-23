@@ -24,7 +24,12 @@
 
 #include "echconfig.h"
 
+#include <stdlib.h>
+#include <string.h>
+
+#include <quickstep/crypto.h>
 #include <quickstep/status.h>
+#include <quickstep/tls.h>
 
 #include "hpke.h"
 
@@ -164,4 +169,255 @@ gqi_ech_select (gq_slice list, gq_ech_config *cfg, unsigned *kdf,
         return GQ_OK;
       }
   return r < 0 ? r : GQ_ERR_UNSUPPORTED;
+}
+
+/* ---- The acceptance signal (RFC 9849 section 7.2) ---- */
+
+int
+gqi_ech_confirm (enum gq_hash hash, size_t hlen, const uint8_t random[32],
+                 const gq_transcript *base, gq_slice msg, size_t at,
+                 const char *label, uint8_t out[8])
+{
+  gq_transcript *tmp = NULL;
+  uint8_t th[GQ_MAX_HASH_LEN], prk[GQ_MAX_HASH_LEN];
+  uint8_t *copy;
+  int r;
+
+  if (at + 8 > msg.len)
+    return GQ_ERR_INVAL;
+  copy = malloc (msg.len);
+  if (copy == NULL)
+    return GQ_ERR_NOMEM;
+  memcpy (copy, msg.data, msg.len);
+  memset (copy + at, 0, 8);
+  r = gq_transcript_copy (base, &tmp);
+  if (r == GQ_OK)
+    r = gq_transcript_update (tmp, copy, msg.len);
+  if (r == GQ_OK)
+    r = gq_transcript_hash (tmp, th, hlen);
+  gq_transcript_free (tmp);
+  free (copy);
+  if (r == GQ_OK)
+    r = gq_hkdf_extract (hash, NULL, 0, random, 32, prk, hlen);
+  if (r == GQ_OK)
+    r = gq_hkdf_expand_label (hash, prk, hlen, label, th, hlen, out, 8);
+  gq_wipe (prk, sizeof prk);
+  return r;
+}
+
+/* ---- A server's side: the ClientHelloInner from the encoded one ---- */
+
+#define EXT_ECH_OUTER_EXTENSIONS 0xfd00u
+
+/* How long the ClientHello at the front of B is: it is followed by padding in
+   an EncodedClientHelloInner, so its end has to be found, not assumed.  */
+static int
+client_hello_len (gq_slice b, size_t *n)
+{
+  size_t pos = 2 + 32, l;
+
+  if (b.len < pos + 1)
+    return GQ_ERR_ENCODING;
+  pos += 1 + b.data[pos];				/* session ID */
+  if (b.len < pos + 2)
+    return GQ_ERR_ENCODING;
+  l = ((size_t) b.data[pos] << 8) | b.data[pos + 1];	/* cipher suites */
+  pos += 2 + l;
+  if (b.len < pos + 1)
+    return GQ_ERR_ENCODING;
+  pos += 1 + b.data[pos];				/* compression */
+  if (b.len < pos + 2)
+    return GQ_ERR_ENCODING;
+  l = ((size_t) b.data[pos] << 8) | b.data[pos + 1];	/* extensions */
+  pos += 2 + l;
+  if (pos > b.len)
+    return GQ_ERR_ENCODING;
+  *n = pos;
+  return GQ_OK;
+}
+
+int
+gqi_ech_inner_expand (gq_slice outer, gq_slice encoded, uint8_t **out,
+                      size_t *out_len)
+{
+  gq_client_hello o, e;
+  gq_slice cur, scan, v;
+  unsigned type;
+  size_t n, i, cap;
+  uint8_t *buf;
+  gq_wbuf w;
+  int seen = 0, r;
+
+  *out = NULL;
+  /* What the parser says is kept: a malformed ClientHello is ENCODING and one
+     with an extension twice, say, is PROTOCOL.  */
+  r = gq_client_hello_parse (outer, &o);
+  if (r != GQ_OK)
+    return r;
+  r = client_hello_len (encoded, &n);
+  if (r != GQ_OK)
+    return r;
+  r = gq_client_hello_parse ((gq_slice) { encoded.data, n }, &e);
+  if (r != GQ_OK)
+    return r;
+  /* What follows the ClientHello is padding, and all zeros.  */
+  for (i = n; i < encoded.len; i++)
+    if (encoded.data[i] != 0)
+      return GQ_ERR_PROTOCOL;
+  /* The session ID of the encoded one is empty: the outer one's is used.  */
+  if (e.session_id.len != 0)
+    return GQ_ERR_PROTOCOL;
+  /* ech_outer_extensions is for the encoded ClientHello alone.  */
+  scan = o.extensions;
+  while ((r = gq_ext_next (&scan, &type, &v)) == 1)
+    if (type == EXT_ECH_OUTER_EXTENSIONS)
+      return GQ_ERR_PROTOCOL;
+  if (r < 0)
+    return GQ_ERR_ENCODING;
+
+  cap = 4 + outer.len + encoded.len + 8;
+  buf = malloc (cap);
+  if (buf == NULL)
+    return GQ_ERR_NOMEM;
+  gq_wbuf_init (&w, buf, cap);
+  gq_wbuf_hs_open (&w, GQ_HS_CLIENT_HELLO);
+  gq_wbuf_u16 (&w, e.legacy_version);
+  gq_wbuf_bytes (&w, e.random, 32);
+  gq_wbuf_open (&w, 1);
+  gq_wbuf_slice (&w, o.session_id);
+  gq_wbuf_close (&w);
+  gq_wbuf_open (&w, 2);
+  gq_wbuf_slice (&w, e.cipher_suites);
+  gq_wbuf_close (&w);
+  gq_wbuf_open (&w, 1);
+  gq_wbuf_u8 (&w, 0);
+  gq_wbuf_close (&w);
+  gq_wbuf_open (&w, 2);
+
+  cur = e.extensions;
+  scan = o.extensions;			/* Only ever moves forward.  */
+  for (;;)
+    {
+      const uint8_t *start = cur.data;
+
+      r = gq_ext_next (&cur, &type, &v);
+      if (r < 0)
+        {
+          free (buf);
+          return GQ_ERR_ENCODING;
+        }
+      if (r == 0)
+        break;
+      if (type != EXT_ECH_OUTER_EXTENSIONS)
+        {
+          gq_wbuf_bytes (&w, start, (size_t) (cur.data - start));
+          continue;
+        }
+      if (seen++)
+        {
+          free (buf);
+          return GQ_ERR_PROTOCOL;
+        }
+      /* OuterExtensions<2..254>: an octet of length, then the types.  */
+      if (v.len < 3 || v.len > 255 || v.data[0] != v.len - 1
+          || (v.len - 1) % 2 != 0)
+        {
+          free (buf);
+          return GQ_ERR_ENCODING;
+        }
+      for (i = 1; i < v.len; i += 2)
+        {
+          unsigned want = ((unsigned) v.data[i] << 8) | v.data[i + 1];
+
+          if (want == GQ_EXT_ENCRYPTED_CLIENT_HELLO
+              || want == EXT_ECH_OUTER_EXTENSIONS)
+            {
+              free (buf);
+              return GQ_ERR_PROTOCOL;
+            }
+          /* The next one of the outer extensions of that type, further on
+             than the last that was taken.  That one cannot be taken again,
+             which is what forbids naming an extension twice (a ClientHello
+             does not have one twice, so there is none further on).  */
+          for (;;)
+            {
+              const uint8_t *os = scan.data;
+              unsigned ot;
+              gq_slice ov;
+
+              r = gq_ext_next (&scan, &ot, &ov);
+              if (r != 1)
+                {
+                  free (buf);
+                  return r < 0 ? GQ_ERR_ENCODING : GQ_ERR_PROTOCOL;
+                }
+              if (ot == want)
+                {
+                  gq_wbuf_bytes (&w, os, (size_t) (scan.data - os));
+                  break;
+                }
+            }
+        }
+    }
+  gq_wbuf_close (&w);
+  gq_wbuf_close (&w);
+  if (gq_wbuf_status (&w) != GQ_OK)
+    {
+      free (buf);
+      return GQ_ERR_ENCODING;
+    }
+  *out = buf;
+  *out_len = w.len;
+  return GQ_OK;
+}
+
+/* ---- A key for a server ---- */
+
+int
+gq_tls_ech_keygen (uint8_t config_id, const char *public_name,
+                   unsigned max_name_length, uint8_t *config,
+                   size_t *config_len, uint8_t *private_key,
+                   size_t *private_key_len)
+{
+  /* HKDF-SHA256 with each AEAD there is.  */
+  static const uint16_t suites[] = {
+    GQI_HPKE_KDF_SHA256, GQI_HPKE_AEAD_AES_128_GCM,
+    GQI_HPKE_KDF_SHA256, GQI_HPKE_AEAD_CHACHA20_POLY1305,
+    GQI_HPKE_KDF_SHA256, GQI_HPKE_AEAD_AES_256_GCM
+  };
+  uint8_t pk[GQI_HPKE_PK_MAX], sk[GQI_HPKE_SK_MAX], buf[GQ_ECH_CONFIG_MAX];
+  size_t n, sklen = gqi_hpke_sk_len (GQI_HPKE_KEM_X25519);
+  gq_wbuf w;
+  int r;
+
+  if (public_name == NULL || config == NULL || config_len == NULL
+      || private_key == NULL || private_key_len == NULL
+      || max_name_length > 255)
+    return GQ_ERR_INVAL;
+  n = strlen (public_name);
+  if (n == 0 || n > 255
+      || !gqi_ech_public_name_ok ((gq_slice) { (const uint8_t *) public_name,
+                                               n }))
+    return GQ_ERR_INVAL;
+  r = gqi_hpke_keypair (GQI_HPKE_KEM_X25519, pk, sk);
+  if (r != GQ_OK)
+    return r;
+  gq_wbuf_init (&w, buf, sizeof buf);
+  gq_build_ech_config (&w, config_id, GQI_HPKE_KEM_X25519,
+                       (gq_slice) { pk, gqi_hpke_pk_len (GQI_HPKE_KEM_X25519) },
+                       suites, sizeof suites / (2 * sizeof suites[0]),
+                       max_name_length,
+                       (gq_slice) { (const uint8_t *) public_name, n }, NULL, 0);
+  r = gq_wbuf_status (&w);
+  if (r == GQ_OK && (w.len > *config_len || sklen > *private_key_len))
+    r = GQ_ERR_BUFSIZE;
+  if (r == GQ_OK)
+    {
+      memcpy (config, buf, w.len);
+      memcpy (private_key, sk, sklen);
+      *config_len = w.len;
+      *private_key_len = sklen;
+    }
+  gq_wipe (sk, sizeof sk);
+  return r;
 }

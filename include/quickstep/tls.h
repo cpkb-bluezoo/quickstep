@@ -427,6 +427,37 @@ enum gq_client_auth
   GQ_CLIENT_AUTH_REQUIRED	/* Ask; refuse a client that sends nothing.  */
 };
 
+/* One ECH key of a server (see gq_tls_server_config.ech_keys): an ECHConfig,
+   whole, from its version on, and the private key that goes with the public
+   one it holds.  */
+typedef struct gq_tls_ech_key
+{
+  const uint8_t *config;
+  size_t config_len;
+  const uint8_t *private_key;
+  size_t private_key_len;
+} gq_tls_ech_key;
+
+/* The most gq_tls_ech_keygen writes.  */
+#define GQ_ECH_CONFIG_MAX 384
+#define GQ_ECH_PRIVATE_KEY_MAX 32
+
+/* Make an ECH key for a server: a key pair for DHKEM(X25519), and an
+   ECHConfig that offers it with HKDF-SHA256 and each of AES-128-GCM,
+   AES-256-GCM and ChaCha20-Poly1305.  CONFIG_ID is what clients name it by;
+   PUBLIC_NAME is the host name the outer ClientHello shows and a client
+   checks the certificate for when ECH is not accepted (it has to be a host
+   name, RFC 9849 section 6.1.7); MAX_NAME_LENGTH is the longest server name
+   the server has, which clients pad to.  *CONFIG_LEN and *PRIVATE_KEY_LEN are
+   the sizes of the buffers on entry and what was written on return.
+   GQ_ERR_INVAL for a name that will not do, GQ_ERR_BUFSIZE for a buffer that
+   is short.  To publish the config an ECHConfigList is needed, a vector of
+   configs behind a two octet length.  */
+int gq_tls_ech_keygen (uint8_t config_id, const char *public_name,
+                       unsigned max_name_length, uint8_t *config,
+                       size_t *config_len, uint8_t *private_key,
+                       size_t *private_key_len);
+
 typedef struct gq_tls_server_config
 {
   /* Default credentials, used when select_credentials is NULL or when the
@@ -510,6 +541,22 @@ typedef struct gq_tls_server_config
      stateless cookie of dtlscookie.h is used instead).  */
   int dtls;
   gq_tls_hooks hooks;
+  /* Encrypted Client Hello (RFC 9849), shared mode: the server is both the
+     client-facing and the backend server.  Each key is an ECHConfig the
+     server has published (or did and still decrypts for) and the private key
+     for it; a client's ClientHelloOuter is tried against those whose
+     config_id it names, and one that opens is the ClientHello the handshake
+     goes on with.  Several at once let a key be rotated: the old one stays
+     here until clients have the new.  The memory they point to must last as
+     long as the engine.  gq_tls_ech_keygen makes one.  TLS 1.3 over a byte
+     stream only: not with dtls.  */
+  const struct gq_tls_ech_key *ech_keys;
+  size_t n_ech_keys;
+  /* What a client is told to use instead when it did not name a key we have
+     (RFC 9849 section 7.1): an ECHConfigList, with its length.  NULL: one of
+     the configurations of ech_keys, all of them in the order given.  */
+  const uint8_t *ech_retry_configs;
+  size_t ech_retry_configs_len;
   /* Key log, as gq_tls_config.keylog.  */
   void (*keylog) (void *user, const char *line);
   void *keylog_user;

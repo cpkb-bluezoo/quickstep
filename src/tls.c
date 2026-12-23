@@ -445,7 +445,8 @@ gq_tls_ech_retry_configs (const gq_tls *t, const uint8_t **list, size_t *len)
 {
   /* Only a connection that was given up because ECH was not accepted, after
      the certificate was good for the public name, has anything to believe.  */
-  if (t == NULL || list == NULL || len == NULL || t->ech != GQ_ECH_REJECTED
+  if (t == NULL || list == NULL || len == NULL || t->role != ROLE_CLIENT
+      || t->ech != GQ_ECH_REJECTED
       || t->alert != GQ_ALERT_ECH_REQUIRED)
     return GQ_ERR_INVAL;
   *list = t->ech_retry;
@@ -1180,28 +1181,8 @@ static int
 ech_confirm (const gq_tls *t, gq_slice msg, size_t at, const char *label,
              uint8_t out[8])
 {
-  gq_transcript *tmp = NULL;
-  uint8_t th[GQ_MAX_HASH_LEN], prk[GQ_MAX_HASH_LEN];
-  uint8_t *copy = malloc (msg.len);
-  int r;
-
-  if (copy == NULL)
-    return GQ_ERR_NOMEM;
-  memcpy (copy, msg.data, msg.len);
-  memset (copy + at, 0, 8);
-  r = gq_transcript_copy (ech_base (t), &tmp);
-  if (r == GQ_OK)
-    r = gq_transcript_update (tmp, copy, msg.len);
-  if (r == GQ_OK)
-    r = gq_transcript_hash (tmp, th, t->hlen);
-  gq_transcript_free (tmp);
-  free (copy);
-  if (r == GQ_OK)
-    r = gq_hkdf_extract (t->hash, NULL, 0, t->random, 32, prk, t->hlen);
-  if (r == GQ_OK)
-    r = gq_hkdf_expand_label (t->hash, prk, t->hlen, label, th, t->hlen, out, 8);
-  gq_wipe (prk, sizeof prk);
-  return r;
+  return gqi_ech_confirm (t->hash, t->hlen, t->random, ech_base (t), msg, at,
+                          label, out);
 }
 
 /* The server has answered one of the two: keep the transcript of that one.  */

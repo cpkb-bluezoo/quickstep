@@ -31,6 +31,7 @@
 #endif
 #include "tst-util.h"
 #include "certcomp.h"
+#include "hpke.h"
 
 #ifndef HAVE_GNUTLS
 
@@ -267,6 +268,7 @@ struct pair
   gq_slice calpn[2], salpn[2];
   uint8_t ctp[4], stp[4];
   gq_slice cchain[1];
+  gq_tls_ech_key ekeys[4];	/* For the server, see ech_server.  */
   uint64_t cnow, snow;		/* Fake clocks, milliseconds.  */
 };
 
@@ -2947,6 +2949,732 @@ test_no_leak_per_handshake (void)
 }
 #endif
 
+/* ------------------------------------------------------------------ */
+/* Encrypted Client Hello (RFC 9849), the server                      */
+/* ------------------------------------------------------------------ */
+
+struct ech_key
+{
+  uint8_t cfg[GQ_ECH_CONFIG_MAX], sk[GQ_ECH_PRIVATE_KEY_MAX];
+  size_t cfg_len, sk_len;
+  uint8_t list[GQ_ECH_CONFIG_MAX + 8];
+  size_t list_len;
+};
+
+static void
+ech_make (struct ech_key *k, uint8_t id, const char *public_name,
+          unsigned max_name)
+{
+  gq_slice c;
+  gq_wbuf w;
+
+  k->cfg_len = sizeof k->cfg;
+  k->sk_len = sizeof k->sk;
+  CHECK_EQ (gq_tls_ech_keygen (id, public_name, max_name, k->cfg, &k->cfg_len,
+                               k->sk, &k->sk_len), GQ_OK);
+  c = (gq_slice) { k->cfg, k->cfg_len };
+  gq_wbuf_init (&w, k->list, sizeof k->list);
+  gq_build_ech_config_list (&w, &c, 1);
+  k->list_len = w.len;
+}
+
+/* The client has the list K; the server has the keys KS (N of them).  */
+static void
+ech_client (struct pair *p, const struct ech_key *k)
+{
+  p->cc.ech_config_list = k->list;
+  p->cc.ech_config_list_len = k->list_len;
+}
+
+static void
+ech_server (struct pair *p, const struct ech_key *const *ks, size_t n)
+{
+  size_t i;
+
+  for (i = 0; i < n; i++)
+    p->ekeys[i] = (gq_tls_ech_key) { ks[i]->cfg, ks[i]->cfg_len, ks[i]->sk,
+                                     ks[i]->sk_len };
+  p->sc.ech_keys = p->ekeys;
+  p->sc.n_ech_keys = n;
+}
+
+static void
+test_ech_accepted (size_t chunk, int hrr, int cookie)
+{
+  struct pair *p = pair_new ();
+  struct ech_key k;
+  const struct ech_key *ks[1] = { &k };
+  static const uint16_t only_p384[] = { GQ_GROUP_SECP384R1 };
+
+  ech_make (&k, 7, "public.test", 32);
+  ech_client (p, &k);
+  ech_server (p, ks, 1);
+  p->calpn[0] = (gq_slice) { (const uint8_t *) "h2", 2 };
+  p->salpn[0] = (gq_slice) { (const uint8_t *) "h2", 2 };
+  p->cc.alpn = p->calpn;
+  p->cc.n_alpn = 1;
+  p->sc.alpn = p->salpn;
+  p->sc.n_alpn = 1;
+  if (hrr)
+    {
+      p->sc.groups = only_p384;
+      p->sc.n_groups = 1;
+      p->sc.hello_retry_cookie = cookie;
+    }
+  pair_create (p);
+  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (pump (p, chunk), GQ_OK);
+  check_success (p);
+  CHECK_EQ (p->c.info.ech, GQ_ECH_ACCEPTED);
+  CHECK_EQ (p->s.info.ech, GQ_ECH_ACCEPTED);
+  CHECK_EQ (gq_tls_ech_status (p->s.tls), GQ_ECH_ACCEPTED);
+  CHECK_EQ (p->s.info.hello_retry, hrr);
+  /* What the server learnt is from the ClientHelloInner: the name, and the
+     ALPN that the outer one only pointed to.  */
+  CHECK (p->s.info.server_name_len == 12
+         && strcmp (p->s.info.server_name, "example.test") == 0);
+  CHECK (p->s.info.alpn_len == 2 && memcmp (p->s.info.alpn, "h2", 2) == 0);
+  pair_free (p);
+}
+
+/* Run a pair whose server cannot open the client's ClientHelloOuter: the
+   handshake goes on with the outer one, and the client ends it.  */
+static void
+ech_rejected_run (struct pair *p, const struct ech_key *want_retry,
+                  size_t want_retry_len)
+{
+  const uint8_t *l = NULL;
+  size_t n = 99;
+
+  pair_create (p);
+  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (pump (p, 0), GQ_ERR_ECH_REJECTED);
+  CHECK_EQ (p->c.alert, 121);
+  CHECK_EQ (gq_tls_ech_status (p->c.tls), GQ_ECH_REJECTED);
+  CHECK_EQ (gq_tls_ech_status (p->s.tls),
+            p->sc.n_ech_keys ? GQ_ECH_REJECTED : GQ_ECH_NONE);
+  CHECK_EQ (gq_tls_ech_retry_configs (p->c.tls, &l, &n), GQ_OK);
+  CHECK_EQ (n, want_retry_len);
+  if (want_retry_len && n == want_retry_len)
+    CHECK (memcmp (l, want_retry->list, want_retry_len) == 0);
+}
+
+static void
+test_ech_rejected (void)
+{
+  struct pair *p;
+  struct ech_key ks, kc, kold, knew, kother;
+  const struct ech_key *one[1] = { &ks };
+  static const uint16_t only_p384[] = { GQ_GROUP_SECP384R1 };
+
+  /* The client's name is secret.test, the public one example.test, which the
+     server's certificate is good for.  */
+  /* Same config id, another key: nothing opens, and the server says which
+     configurations are current.  */
+  ech_make (&ks, 7, "example.test", 32);
+  ech_make (&kc, 7, "example.test", 32);
+  p = pair_new ();
+  p->cc.server_name = "secret.test";
+  ech_client (p, &kc);
+  ech_server (p, one, 1);
+  ech_rejected_run (p, &ks, ks.list_len);
+  pair_free (p);
+
+  /* A config id the server does not have.  */
+  ech_make (&kc, 9, "example.test", 32);
+  p = pair_new ();
+  p->cc.server_name = "secret.test";
+  ech_client (p, &kc);
+  ech_server (p, one, 1);
+  ech_rejected_run (p, &ks, ks.list_len);
+  pair_free (p);
+
+  /* A server with no keys at all knows nothing of the extension, and says
+     nothing of retrying.  */
+  p = pair_new ();
+  p->cc.server_name = "secret.test";
+  ech_client (p, &kc);
+  ech_rejected_run (p, NULL, 0);
+  pair_free (p);
+
+  /* The same after a HelloRetryRequest, which a rejected client takes for
+     the outer one's.  */
+  p = pair_new ();
+  p->cc.server_name = "secret.test";
+  ech_client (p, &kc);
+  ech_server (p, one, 1);
+  p->sc.groups = only_p384;
+  p->sc.n_groups = 1;
+  p->sc.hello_retry_cookie = 1;
+  ech_rejected_run (p, &ks, ks.list_len);
+  CHECK_EQ (p->c.info.hello_retry, 0);	/* The handshake did not complete.  */
+  pair_free (p);
+
+  /* Rotation: the server keeps the old key to open what clients with it
+     send, and tells the others of the new one only.  */
+  ech_make (&kold, 3, "example.test", 32);
+  ech_make (&knew, 4, "example.test", 32);
+  {
+    const struct ech_key *two[2] = { &kold, &knew };
+
+    p = pair_new ();
+    ech_client (p, &kold);
+    ech_server (p, two, 2);
+    p->sc.ech_retry_configs = knew.list;
+    p->sc.ech_retry_configs_len = knew.list_len;
+    p->cc.server_name = "example.test";
+    pair_create (p);
+    CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+    CHECK_EQ (pump (p, 0), GQ_OK);
+    check_success (p);
+    CHECK_EQ (p->c.info.ech, GQ_ECH_ACCEPTED);
+    pair_free (p);
+
+    ech_make (&kother, 5, "example.test", 32);
+    p = pair_new ();
+    p->cc.server_name = "secret.test";
+    ech_client (p, &kother);
+    ech_server (p, two, 2);
+    p->sc.ech_retry_configs = knew.list;
+    p->sc.ech_retry_configs_len = knew.list_len;
+    ech_rejected_run (p, &knew, knew.list_len);
+    pair_free (p);
+
+    /* With nothing said, a client is told of every key.  */
+    p = pair_new ();
+    p->cc.server_name = "secret.test";
+    ech_client (p, &kother);
+    ech_server (p, two, 2);
+    pair_create (p);
+    CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+    CHECK_EQ (pump (p, 0), GQ_ERR_ECH_REJECTED);
+    {
+      const uint8_t *l;
+      size_t n;
+      gq_slice both[2] = { { kold.cfg, kold.cfg_len }, { knew.cfg, knew.cfg_len } };
+      uint8_t want[2 * GQ_ECH_CONFIG_MAX + 8];
+      gq_wbuf w;
+
+      gq_wbuf_init (&w, want, sizeof want);
+      gq_build_ech_config_list (&w, both, 2);
+      CHECK_EQ (gq_tls_ech_retry_configs (p->c.tls, &l, &n), GQ_OK);
+      CHECK (n == w.len && l != NULL && memcmp (l, want, n) == 0);
+    }
+    pair_free (p);
+  }
+}
+
+/* Clients that did not offer a real one.  */
+static void
+test_ech_others (void)
+{
+  struct pair *p;
+  struct ech_key k;
+  const struct ech_key *one[1] = { &k };
+
+  ech_make (&k, 7, "public.test", 32);
+
+  /* A client with no ECH, to a server that has keys: nothing changes.  */
+  p = pair_new ();
+  ech_server (p, one, 1);
+  pair_create (p);
+  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (pump (p, 0), GQ_OK);
+  check_success (p);
+  CHECK_EQ (p->c.info.ech, GQ_ECH_NONE);
+  CHECK_EQ (p->s.info.ech, GQ_ECH_NONE);
+  pair_free (p);
+
+  /* A decoy: the server cannot open it, the handshake completes as one
+     without, and the retry configurations that come with it are dropped.  */
+  p = pair_new ();
+  ech_server (p, one, 1);
+  p->cc.ech_grease = 1;
+  pair_create (p);
+  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  CHECK_EQ (pump (p, 0), GQ_OK);
+  check_success (p);
+  CHECK_EQ (p->c.info.ech, GQ_ECH_GREASE);
+  CHECK_EQ (p->s.info.ech, GQ_ECH_REJECTED);
+  pair_free (p);
+}
+
+/* Configurations that are not ones fail early.  */
+static void
+test_ech_server_config (void)
+{
+  struct pair *p = pair_new ();
+  struct ech_key k;
+  gq_tls *t = NULL;
+  uint8_t junk[3] = { 1, 2, 3 };
+  /* Our version, and a length that is not the structure's.  */
+  uint8_t cut[5] = { 0xfe, 0x0d, 0, 1, 9 };
+  uint8_t other_version[GQ_ECH_CONFIG_MAX];
+  gq_tls_ech_key key;
+
+  ech_make (&k, 7, "public.test", 32);
+
+  /* Keys that are not there.  */
+  p->sc.n_ech_keys = 1;
+  CHECK_EQ (gq_tls_server_new (&t, &p->sc, &p->ssink), GQ_ERR_INVAL);
+  CHECK (t == NULL);
+
+  key = (gq_tls_ech_key) { cut, sizeof cut, k.sk, k.sk_len };
+  p->sc.ech_keys = &key;
+  CHECK_EQ (gq_tls_server_new (&t, &p->sc, &p->ssink), GQ_ERR_ENCODING);
+
+  /* A version we do not know.  */
+  memcpy (other_version, k.cfg, k.cfg_len);
+  other_version[0] = 0xfe;
+  other_version[1] = 0x0e;
+  key = (gq_tls_ech_key) { other_version, k.cfg_len, k.sk, k.sk_len };
+  CHECK_EQ (gq_tls_server_new (&t, &p->sc, &p->ssink), GQ_ERR_UNSUPPORTED);
+
+  /* A private key that is not the size of a key.  */
+  key = (gq_tls_ech_key) { k.cfg, k.cfg_len, k.sk, k.sk_len - 1 };
+  CHECK_EQ (gq_tls_server_new (&t, &p->sc, &p->ssink), GQ_ERR_INVAL);
+  key = (gq_tls_ech_key) { k.cfg, k.cfg_len, NULL, 0 };
+  CHECK_EQ (gq_tls_server_new (&t, &p->sc, &p->ssink), GQ_ERR_INVAL);
+
+  /* A list to send that is not one.  */
+  key = (gq_tls_ech_key) { k.cfg, k.cfg_len, k.sk, k.sk_len };
+  p->sc.ech_retry_configs = junk;
+  p->sc.ech_retry_configs_len = sizeof junk;
+  CHECK_EQ (gq_tls_server_new (&t, &p->sc, &p->ssink), GQ_ERR_ENCODING);
+  p->sc.ech_retry_configs = NULL;
+  p->sc.ech_retry_configs_len = 0;
+
+  /* Not over DTLS, which has no ECH yet.  */
+  p->sc.dtls = 1;
+  CHECK_EQ (gq_tls_server_new (&t, &p->sc, &p->ssink), GQ_ERR_INVAL);
+  p->sc.dtls = 0;
+
+  /* And right, it is made.  */
+  CHECK_EQ (gq_tls_server_new (&t, &p->sc, &p->ssink), GQ_OK);
+  gq_tls_free (t);
+  pair_free (p);
+}
+
+/* The server's view of what it is sent: ClientHellos that go wrong in each of
+   the ways RFC 9849 section 7 names.  */
+
+/* Where the encrypted_client_hello extension's value is in the ClientHello
+   message MSG, or NULL.  */
+static uint8_t *
+ech_value (uint8_t *msg, size_t len, size_t *vlen)
+{
+  gq_client_hello ch;
+  gq_slice ex, v;
+  unsigned type;
+
+  if (gq_client_hello_parse ((gq_slice) { msg + 4, len - 4 }, &ch) != GQ_OK)
+    return NULL;
+  ex = ch.extensions;
+  while (gq_ext_next (&ex, &type, &v) == 1)
+    if (type == GQ_EXT_ENCRYPTED_CLIENT_HELLO)
+      {
+        *vlen = v.len;
+        return msg + (size_t) (v.data - msg);
+      }
+  return NULL;
+}
+
+/* A pair with ECH, started, and the ClientHello the client made, in MSG.  */
+static struct pair *
+ech_first_hello (struct ech_key *k, uint8_t *msg, size_t *len, int hrr)
+{
+  struct pair *p = pair_new ();
+  const struct ech_key *one[1] = { k };
+  static const uint16_t only_p384[] = { GQ_GROUP_SECP384R1 };
+
+  ech_make (k, 7, "public.test", 32);
+  ech_client (p, k);
+  ech_server (p, one, 1);
+  if (hrr)
+    {
+      p->sc.groups = only_p384;
+      p->sc.n_groups = 1;
+    }
+  pair_create (p);
+  CHECK_EQ (gq_tls_start (p->c.tls), GQ_OK);
+  *len = p->c.sent_len[GQ_LEVEL_INITIAL];
+  memcpy (msg, p->c.sent[GQ_LEVEL_INITIAL], *len);
+  p->c.sent_len[GQ_LEVEL_INITIAL] = 0;
+  return p;
+}
+
+/* Cut the message MSG (whose last extension is the one at V, of VLEN octets)
+   to END, and put the lengths that hold it right: the extension's own, the
+   block of extensions and the message.  */
+static size_t
+ech_cut (uint8_t *msg, size_t len, uint8_t *v, size_t vlen, size_t new_vlen)
+{
+  gq_client_hello ch;
+  size_t end = (size_t) (v - msg) + new_vlen, ext_at;
+
+  CHECK_EQ (gq_client_hello_parse ((gq_slice) { msg + 4, len - 4 }, &ch), GQ_OK);
+  CHECK_EQ ((size_t) (v - msg) + vlen, len);	/* It is the last one.  */
+  v[-2] = (uint8_t) (new_vlen >> 8);
+  v[-1] = (uint8_t) new_vlen;
+  ext_at = (size_t) (ch.extensions.data - msg) - 2;
+  msg[ext_at] = (uint8_t) ((end - ext_at - 2) >> 8);
+  msg[ext_at + 1] = (uint8_t) (end - ext_at - 2);
+  msg[1] = (uint8_t) ((end - 4) >> 16);
+  msg[2] = (uint8_t) ((end - 4) >> 8);
+  msg[3] = (uint8_t) (end - 4);
+  return end;
+}
+
+static void
+test_ech_client_hello_failures (void)
+{
+  struct pair *p;
+  struct ech_key k;
+  uint8_t msg[16384], *v;
+  size_t len, vlen;
+  int r;
+
+  /* A type that is neither outer nor inner.  */
+  p = ech_first_hello (&k, msg, &len, 0);
+  v = ech_value (msg, len, &vlen);
+  CHECK (v != NULL);
+  v[0] = 7;
+  r = feed_end (&p->s, GQ_LEVEL_INITIAL, msg, len, 0);
+  CHECK_EQ (r, GQ_ERR_PROTOCOL);
+  CHECK_EQ (p->s.alert, 47);			/* illegal_parameter */
+  pair_free (p);
+
+  /* The inner form, which never comes from the network (section 7).  */
+  p = ech_first_hello (&k, msg, &len, 0);
+  v = ech_value (msg, len, &vlen);
+  v[0] = 1;
+  len = ech_cut (msg, len, v, vlen, 1);
+  r = feed_end (&p->s, GQ_LEVEL_INITIAL, msg, len, 0);
+  CHECK_EQ (r, GQ_ERR_PROTOCOL);
+  CHECK_EQ (p->s.alert, 47);
+  pair_free (p);
+
+  /* A structure that is cut off is malformed.  */
+  p = ech_first_hello (&k, msg, &len, 0);
+  v = ech_value (msg, len, &vlen);
+  len = ech_cut (msg, len, v, vlen, 4);
+  r = feed_end (&p->s, GQ_LEVEL_INITIAL, msg, len, 0);
+  CHECK_EQ (r, GQ_ERR_ENCODING);
+  CHECK_EQ (p->s.alert, 50);			/* decode_error */
+  pair_free (p);
+
+  /* A payload that has been touched does not open, and is no failure: the
+     server goes on with the outer ClientHello as for a client it cannot
+     read.  The same for the outer ClientHello changed elsewhere, which
+     the associated data covers (section 5.2): the random here.  */
+  p = ech_first_hello (&k, msg, &len, 0);
+  msg[len - 1] ^= 1;
+  CHECK_EQ (feed_end (&p->s, GQ_LEVEL_INITIAL, msg, len, 0), GQ_OK);
+  CHECK_EQ (gq_tls_ech_status (p->s.tls), GQ_ECH_REJECTED);
+  CHECK (p->s.sent_len[GQ_LEVEL_INITIAL] > 0);
+  pair_free (p);
+
+  p = ech_first_hello (&k, msg, &len, 0);
+  msg[4 + 2 + 3] ^= 1;
+  CHECK_EQ (feed_end (&p->s, GQ_LEVEL_INITIAL, msg, len, 0), GQ_OK);
+  CHECK_EQ (gq_tls_ech_status (p->s.tls), GQ_ECH_REJECTED);
+  pair_free (p);
+
+  /* And a payload shorter than a tag.  */
+  p = ech_first_hello (&k, msg, &len, 0);
+  v = ech_value (msg, len, &vlen);
+  /* type, kdf, aead, config_id, enc<2>, payload<2>: keep up to the payload
+     length, then give it 5 octets.  */
+  {
+    size_t at = 1 + 2 + 2 + 1, enc_len = ((size_t) v[at] << 8) | v[at + 1];
+    size_t pl_at = at + 2 + enc_len;
+
+    v[pl_at] = 0;
+    v[pl_at + 1] = 5;
+    len = ech_cut (msg, len, v, vlen, pl_at + 2 + 5);
+  }
+  CHECK_EQ (feed_end (&p->s, GQ_LEVEL_INITIAL, msg, len, 0), GQ_OK);
+  CHECK_EQ (gq_tls_ech_status (p->s.tls), GQ_ECH_REJECTED);
+  pair_free (p);
+}
+
+/* After a HelloRetryRequest the second ClientHelloOuter is held to the first
+   (section 7.1.1).  */
+static struct pair *
+ech_second_hello (struct ech_key *k, uint8_t *msg, size_t *len)
+{
+  struct pair *p;
+  uint8_t first[16384];
+  size_t flen;
+
+  p = ech_first_hello (k, first, &flen, 1);
+  CHECK_EQ (feed_end (&p->s, GQ_LEVEL_INITIAL, first, flen, 0), GQ_OK);
+  CHECK_EQ (p->s.info.hello_retry == 0 || 1, 1);
+  {
+    uint8_t hrr[16384];
+    size_t hlen = p->s.sent_len[GQ_LEVEL_INITIAL];
+
+    memcpy (hrr, p->s.sent[GQ_LEVEL_INITIAL], hlen);
+    p->s.sent_len[GQ_LEVEL_INITIAL] = 0;
+    CHECK_EQ (feed_end (&p->c, GQ_LEVEL_INITIAL, hrr, hlen, 0), GQ_OK);
+  }
+  *len = p->c.sent_len[GQ_LEVEL_INITIAL];
+  memcpy (msg, p->c.sent[GQ_LEVEL_INITIAL], *len);
+  p->c.sent_len[GQ_LEVEL_INITIAL] = 0;
+  return p;
+}
+
+static void
+test_ech_second_hello_failures (void)
+{
+  struct pair *p;
+  struct ech_key k;
+  uint8_t msg[16384], *v;
+  size_t len, vlen;
+  int r;
+
+  /* As sent, it is taken.  */
+  p = ech_second_hello (&k, msg, &len);
+  CHECK_EQ (feed_end (&p->s, GQ_LEVEL_INITIAL, msg, len, 0), GQ_OK);
+  pair_free (p);
+
+  /* Its payload does not open: decrypt_error, not a retry.  */
+  p = ech_second_hello (&k, msg, &len);
+  msg[len - 1] ^= 1;
+  r = feed_end (&p->s, GQ_LEVEL_INITIAL, msg, len, 0);
+  CHECK_EQ (r, GQ_ERR_CRYPTO);
+  CHECK_EQ (p->s.alert, 51);			/* decrypt_error */
+  pair_free (p);
+
+  /* The extension has gone (here: is one we do not know).  */
+  p = ech_second_hello (&k, msg, &len);
+  v = ech_value (msg, len, &vlen);
+  v[-4] = 0xfe;
+  v[-3] = 0x0e;
+  r = feed_end (&p->s, GQ_LEVEL_INITIAL, msg, len, 0);
+  CHECK_EQ (r, GQ_ERR_PROTOCOL);
+  CHECK_EQ (p->s.alert, 109);			/* missing_extension */
+  pair_free (p);
+
+  /* A config id that is not the first one's.  */
+  p = ech_second_hello (&k, msg, &len);
+  v = ech_value (msg, len, &vlen);
+  v[1 + 2 + 2] ^= 1;
+  r = feed_end (&p->s, GQ_LEVEL_INITIAL, msg, len, 0);
+  CHECK_EQ (r, GQ_ERR_PROTOCOL);
+  CHECK_EQ (p->s.alert, 47);
+  pair_free (p);
+
+  /* A cipher suite that is not the first one's.  */
+  p = ech_second_hello (&k, msg, &len);
+  v = ech_value (msg, len, &vlen);
+  v[1 + 2 + 1] ^= 1;	/* The AEAD.  */
+  r = feed_end (&p->s, GQ_LEVEL_INITIAL, msg, len, 0);
+  CHECK_EQ (r, GQ_ERR_PROTOCOL);
+  CHECK_EQ (p->s.alert, 47);
+  pair_free (p);
+
+  /* An enc, which only the first one has: the first ClientHello of another
+     client, put where the second is looked for.  */
+  p = ech_second_hello (&k, msg, &len);
+  {
+    struct pair *q;
+    struct ech_key k2;
+    uint8_t other[16384];
+    size_t olen;
+
+    q = ech_first_hello (&k2, other, &olen, 0);	/* Same id, other key.  */
+    r = feed_end (&p->s, GQ_LEVEL_INITIAL, other, olen, 0);
+    CHECK (r != GQ_OK);
+    CHECK_EQ (p->s.alert, 47);
+    pair_free (q);
+  }
+  pair_free (p);
+}
+
+/* A ClientHello of our own making, for a server that has the key K: the
+   encoded inner one of VARIANT, sealed into an outer one the way a client
+   does.  What a server should do with it is the point: the ClientHelloInner
+   has to be an acceptable one (section 7.1) and its encoding has to be
+   right (section 5.1).  Returns the message's length.  */
+enum forge
+{
+  FORGE_GOOD, FORGE_TLS12, FORGE_NO_ECH, FORGE_OUTER_ECH, FORGE_PADDING,
+  FORGE_NO_VERSIONS, FORGE_BAD_REF
+};
+
+static size_t
+ech_forge (const struct ech_key *k, enum forge variant, uint8_t *msg)
+{
+  uint8_t enc_body[2048], pad[2048], sealed[2048], enc[GQI_HPKE_PK_MAX];
+  uint8_t info[8 + GQ_ECH_CONFIG_MAX], pk[GQI_HPKE_PK_MAX], rnd[32];
+  static const char sni[] = "\x00\x0f\x00\x00\x0c" "example.test";
+  static const char pub[] = "\x00\x0e\x00\x00\x0b" "public.test";
+  static const uint8_t groups[] = { 0x00, 0x02, 0x00, 0x1d };
+  static const uint8_t sigs[] = { 0x00, 0x02, 0x04, 0x03 };
+  static const uint8_t share[] = { 0x00, 0x24, 0x00, 0x1d, 0x00, 0x20, 9 };
+  gq_wbuf w, o;
+  gq_ech_config c;
+  gqi_hpke_ctx ctx;
+  size_t enc_len, plain;
+  uint8_t share_full[38];
+  int i;
+
+  memset (share_full, 0, sizeof share_full);
+  memcpy (share_full, share, sizeof share);
+
+  /* The encoded ClientHelloInner.  */
+  gq_wbuf_init (&w, enc_body, sizeof enc_body);
+  gq_wbuf_u16 (&w, 0x0303);
+  memset (rnd, 0x42, sizeof rnd);
+  gq_wbuf_bytes (&w, rnd, 32);
+  gq_wbuf_open (&w, 1);
+  gq_wbuf_close (&w);				/* An empty session ID.  */
+  gq_wbuf_open (&w, 2);
+  gq_wbuf_u16 (&w, 0x1301);
+  gq_wbuf_close (&w);
+  gq_wbuf_open (&w, 1);
+  gq_wbuf_u8 (&w, 0);
+  gq_wbuf_close (&w);
+  gq_wbuf_open (&w, 2);
+  gq_wbuf_ext_open (&w, GQ_EXT_SERVER_NAME);
+  gq_wbuf_bytes (&w, sni, sizeof sni - 1);
+  gq_wbuf_close (&w);
+  if (variant != FORGE_NO_VERSIONS)
+    {
+      gq_wbuf_ext_open (&w, GQ_EXT_SUPPORTED_VERSIONS);
+      gq_wbuf_open (&w, 1);
+      gq_wbuf_u16 (&w, 0x0304);
+      if (variant == FORGE_TLS12)
+        gq_wbuf_u16 (&w, 0x0303);
+      gq_wbuf_close (&w);
+      gq_wbuf_close (&w);
+    }
+  gq_wbuf_ext_open (&w, GQ_EXT_SUPPORTED_GROUPS);
+  gq_wbuf_bytes (&w, groups, sizeof groups);
+  gq_wbuf_close (&w);
+  gq_wbuf_ext_open (&w, GQ_EXT_SIGNATURE_ALGORITHMS);
+  gq_wbuf_bytes (&w, sigs, sizeof sigs);
+  gq_wbuf_close (&w);
+  gq_wbuf_ext_open (&w, GQ_EXT_KEY_SHARE);
+  gq_wbuf_bytes (&w, share_full, sizeof share_full);
+  gq_wbuf_close (&w);
+  if (variant == FORGE_BAD_REF)
+    {
+      gq_wbuf_ext_open (&w, 0xfd00);		/* A reference to nothing.  */
+      gq_wbuf_open (&w, 1);
+      gq_wbuf_u16 (&w, 0x0010);
+      gq_wbuf_close (&w);
+      gq_wbuf_close (&w);
+    }
+  if (variant == FORGE_OUTER_ECH)
+    {
+      static const uint8_t zeros[32];
+
+      gq_build_ech_outer_ext (&w, 1, 1, 7, (gq_slice) { zeros, 32 },
+                              (gq_slice) { zeros, 32 });
+    }
+  else if (variant != FORGE_NO_ECH)
+    gq_build_ech_inner_ext (&w);
+  gq_wbuf_close (&w);
+  CHECK_EQ (gq_wbuf_status (&w), GQ_OK);
+  plain = w.len;
+  memcpy (pad, enc_body, plain);
+  memset (pad + plain, 0, 24);
+  plain += 24;
+  if (variant == FORGE_PADDING)
+    pad[plain - 3] = 1;
+
+  /* The HPKE context for the config and the first message.  */
+  CHECK_EQ (gq_ech_config_parse ((gq_slice) { k->cfg, k->cfg_len }, &c), GQ_OK);
+  memcpy (pk, c.public_key.data, c.public_key.len);
+  memcpy (info, "tls ech", 8);
+  memcpy (info + 8, k->cfg, k->cfg_len);
+  CHECK_EQ (gqi_hpke_setup_s (c.kem_id, 1, 1, pk, c.public_key.len, info,
+                              8 + k->cfg_len, enc, &ctx), GQ_OK);
+  enc_len = gqi_hpke_pk_len (c.kem_id);
+
+  /* The outer ClientHello, its payload first zeros, then what was sealed.  */
+  gq_wbuf_init (&o, msg, 16384);
+  gq_wbuf_hs_open (&o, GQ_HS_CLIENT_HELLO);
+  gq_wbuf_u16 (&o, 0x0303);
+  memset (rnd, 0x17, sizeof rnd);
+  gq_wbuf_bytes (&o, rnd, 32);
+  gq_wbuf_open (&o, 1);
+  gq_wbuf_close (&o);
+  gq_wbuf_open (&o, 2);
+  gq_wbuf_u16 (&o, 0x1301);
+  gq_wbuf_close (&o);
+  gq_wbuf_open (&o, 1);
+  gq_wbuf_u8 (&o, 0);
+  gq_wbuf_close (&o);
+  gq_wbuf_open (&o, 2);
+  gq_wbuf_ext_open (&o, GQ_EXT_SERVER_NAME);
+  gq_wbuf_bytes (&o, pub, sizeof pub - 1);
+  gq_wbuf_close (&o);
+  gq_wbuf_ext_open (&o, GQ_EXT_SUPPORTED_VERSIONS);
+  gq_wbuf_open (&o, 1);
+  gq_wbuf_u16 (&o, 0x0304);
+  gq_wbuf_close (&o);
+  gq_wbuf_close (&o);
+  {
+    uint8_t zeros[2048 + 16];
+
+    memset (zeros, 0, sizeof zeros);
+    gq_build_ech_outer_ext (&o, 1, 1, c.config_id, (gq_slice) { enc, enc_len },
+                            (gq_slice) { zeros, plain + 16 });
+  }
+  gq_wbuf_close (&o);
+  gq_wbuf_close (&o);
+  CHECK_EQ (gq_wbuf_status (&o), GQ_OK);
+  CHECK_EQ (gqi_hpke_seal (&ctx, msg + 4, o.len - 4, pad, plain, sealed,
+                           plain + 16), GQ_OK);
+  for (i = 0; i < (int) (plain + 16); i++)
+    msg[o.len - (plain + 16) + (size_t) i] = sealed[i];
+  gqi_hpke_wipe (&ctx);
+  return o.len;
+}
+
+static void
+test_ech_forged_inner (void)
+{
+  static const struct { enum forge v; int status; int alert; } cases[] = {
+    { FORGE_GOOD, GQ_OK, 0 },
+    { FORGE_TLS12, GQ_ERR_PROTOCOL, 47 },
+    { FORGE_NO_ECH, GQ_ERR_PROTOCOL, 47 },
+    { FORGE_OUTER_ECH, GQ_ERR_PROTOCOL, 47 },
+    { FORGE_PADDING, GQ_ERR_PROTOCOL, 47 },
+    { FORGE_NO_VERSIONS, GQ_ERR_PROTOCOL, 47 },
+    { FORGE_BAD_REF, GQ_ERR_PROTOCOL, 47 }
+  };
+  size_t i;
+
+  for (i = 0; i < sizeof cases / sizeof cases[0]; i++)
+    {
+      struct pair *p = pair_new ();
+      struct ech_key k;
+      const struct ech_key *one[1] = { &k };
+      uint8_t msg[16384];
+      size_t len;
+      int r;
+
+      ech_make (&k, 7, "public.test", 32);
+      ech_server (p, one, 1);
+      pair_create (p);
+      len = ech_forge (&k, cases[i].v, msg);
+      r = feed_end (&p->s, GQ_LEVEL_INITIAL, msg, len, 0);
+      if (r != cases[i].status)
+        fprintf (stderr, "forged case %d: got %d want %d\n", (int) i, r,
+                 cases[i].status);
+      CHECK_EQ (r, cases[i].status);
+      if (cases[i].alert)
+        CHECK_EQ (p->s.alert, cases[i].alert);
+      else
+        CHECK_EQ (gq_tls_ech_status (p->s.tls), GQ_ECH_ACCEPTED);
+      pair_free (p);
+    }
+}
+
 int
 main (void)
 {
@@ -2978,6 +3706,17 @@ main (void)
   test_record_size_limit ();
   test_certificate_compression ();
   test_finished_failures ();
+  test_ech_accepted (0, 0, 0);
+  test_ech_accepted (1, 0, 0);
+  test_ech_accepted (17, 0, 0);
+  test_ech_accepted (0, 1, 0);
+  test_ech_accepted (0, 1, 1);
+  test_ech_rejected ();
+  test_ech_others ();
+  test_ech_server_config ();
+  test_ech_client_hello_failures ();
+  test_ech_second_hello_failures ();
+  test_ech_forged_inner ();
   test_mutations (1200);
   test_resumption_basic ();
   test_client_checks_early_data_acceptance ();

@@ -26,7 +26,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <quickstep/crypto.h>
 #include <quickstep/tlsmsg.h>
+#include <quickstep/transcript.h>
 
 /* Is NAME a public_name a client may use (RFC 9849 section 6.1.7)?  A
    dot-separated sequence of labels of letters, digits and hyphens, none of
@@ -53,5 +55,29 @@ int gqi_ech_choose_suite (const gq_ech_config *cfg, unsigned *kdf,
    it has no config we can use (including an empty one).  */
 int gqi_ech_select (gq_slice list, gq_ech_config *cfg, unsigned *kdf,
                     unsigned *aead);
+
+/* The eight octets that confirm that a server took the ClientHelloInner
+   (RFC 9849 section 7.2), put in the ServerHello's random or an extension of
+   the HelloRetryRequest: HKDF-Expand-Label of the HKDF-Extract (with a
+   zero salt) of the ClientHelloInner's RANDOM, with LABEL, and of the hash
+   of BASE, the transcript so far, then MSG, the server's message, whose
+   eight octets at AT are taken as zeros.  BASE is not changed.  */
+int gqi_ech_confirm (enum gq_hash hash, size_t hlen, const uint8_t random[32],
+                     const gq_transcript *base, gq_slice msg, size_t at,
+                     const char *label, uint8_t out[8]);
+
+/* The reverse of RFC 9849 section 5.1, for a server: from the outer
+   ClientHello's body OUTER and the decrypted EncodedClientHelloInner ENCODED
+   (a ClientHello without a message header and with an empty session ID,
+   then zero padding), make the ClientHelloInner as a handshake message with
+   its header, in memory from malloc, with the session ID of the outer one and
+   the extensions that an ech_outer_extensions stood for put back.
+   GQ_ERR_PROTOCOL (illegal_parameter) if padding is not zero, a referenced
+   extension is not in the outer one, is referenced twice, is out of order or
+   is encrypted_client_hello or ech_outer_extensions itself, or if
+   ech_outer_extensions is in the outer ClientHello or twice in the
+   encoded one; GQ_ERR_ENCODING if either is not a ClientHello.  */
+int gqi_ech_inner_expand (gq_slice outer, gq_slice encoded, uint8_t **out,
+                          size_t *out_len);
 
 #endif /* QUICKSTEP_ECHCONFIG_H */

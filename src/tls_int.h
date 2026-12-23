@@ -145,6 +145,7 @@ struct gq_tls
   int ech, ech_real;
   gq_ech_config ech_cfg;		/* Points into cfg.ech_config_list.  */
   unsigned ech_kdf, ech_aead;
+  uint8_t ech_cid;			/* Server: the config id that opened.  */
   gqi_hpke_ctx ech_ctx;
   uint8_t ech_enc[GQI_HPKE_PK_MAX];
   size_t ech_enc_len;

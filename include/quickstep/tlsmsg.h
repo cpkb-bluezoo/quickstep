@@ -289,6 +289,11 @@ typedef struct gq_sh_params
   gq_slice cookie;		/* HelloRetryRequest only, may be empty.  */
   int psk_selected;
   uint16_t psk_identity;
+  int ech_hrr;			/* HelloRetryRequest only: add an
+				   encrypted_client_hello extension of eight
+				   zero octets, the last in the message, for
+				   the caller to overwrite (RFC 9849
+				   section 7.2.1).  */
   int dtls;			/* DTLS 1.3: legacy_version 0xfefd and
 				   supported_versions 0xfefc.  */
 } gq_sh_params;
