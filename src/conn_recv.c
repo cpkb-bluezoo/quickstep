@@ -229,9 +229,9 @@ write_key_update (gq_conn *c, int remote)
 }
 
 int
-gq_conn_update_keys (gq_conn *c, uint64_t now_us)
+gq_conn_update_keys (gq_conn *c, uint64_t now_ns)
 {
-  (void) now_us;
+  (void) now_ns;
   if (!c->handshake_confirmed || !c->sp[SP_APP].have_wk || !c->w_phase_acked
       || c->w_phase != c->r_phase)
     return GQ_ERR_INVAL;
@@ -292,7 +292,7 @@ crypto_deliver (void *user, uint64_t off, const uint8_t *data, size_t len,
   if (n == 0)
     return 0;
   r = gq_tls_feed (u->c->tls, u->level, &p, &n,
-                   conn_wall_seconds (u->c) * 1000000000u);
+                   GQ_US_TO_NS (u->c->now));
   if (r < 0)
     {
       int alert = gq_tls_alert (u->c->tls);

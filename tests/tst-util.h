@@ -226,6 +226,35 @@ tst_ms_to_ns (uint64_t ms)
   return tst_now_ns () + ms * 1000000u;
 }
 
+/* The same for the QUIC tests, whose virtual clock is in microseconds since
+   the epoch (it starts at tst_now_us, so that it is the time the connection
+   keeps inside and the certificates are valid at it): what the library is
+   told, and what it hands back (0 stays 0), and whole seconds (for the
+   admission step) as nanoseconds.  */
+static inline uint64_t
+tst_now_us (void)
+{
+  return tst_now_ns () / 1000u;
+}
+
+static inline uint64_t
+tst_us_ns (uint64_t us)
+{
+  return us * 1000u;
+}
+
+static inline uint64_t
+tst_ns_us (uint64_t ns)
+{
+  return ns / 1000u;
+}
+
+static inline uint64_t
+tst_s_ns (uint64_t s)
+{
+  return s * UINT64_C (1000000000);
+}
+
 static inline uint64_t
 tst_dl_ms (uint64_t deadline_ns)
 {

@@ -25,9 +25,15 @@
      gq_conn_send     ask for the next datagram to transmit, until none;
      gq_conn_timeout  when to call gq_conn_on_timeout next;
 
-   Time is a caller-supplied monotonic clock in MICROSECONDS.  Every call
-   that can change what to send or when takes the current time, so the
-   library behaves identically under a simulated clock in tests.
+   Time is supplied by the caller, as NOW_NS: nanoseconds since the Unix
+   epoch, on a clock that does not go backwards, the same in every call and
+   for every connection (the same time the TLS and DTLS engines take).  The
+   library reads no clock of its own, so it behaves identically under a
+   simulated one.  Every call that can change what to send or when takes the
+   current time, and the times it hands back (gq_conn_timeout) are on the
+   same clock.  It is also the time at which the peer's certificate must be
+   valid and at which tokens are issued and checked.  A connection keeps
+   microseconds inside, which is finer than anything it measures.
 
    What the connection does: the handshake (the TLS 1.3 engine in QUIC
    mode carried in CRYPTO frames over the Initial, Handshake and 1-RTT
@@ -402,9 +408,6 @@ typedef struct gq_conn_config
      VERSION (and list only it).  */
   const uint8_t *resume_params;
   size_t resume_params_len;
-  /* Wall clock in seconds, for token ages.  NULL uses time().  */
-  uint64_t (*wall_seconds) (void *user);
-  void *wall_user;
   /* Whether two addresses are those of one host, differing at most in the
      port, which the library cannot tell from their bytes.  A peer that
      turns up at another port of the same host (a NAT rebinding) is likely
@@ -478,21 +481,21 @@ enum gq_conn_state
    must have ALPN set; the connection sets the QUIC fields itself.  */
 int gq_conn_client_new (gq_conn **out, const gq_conn_config *config,
                         const gq_tls_config *tls,
-                        const gq_conn_events *events, uint64_t now_us);
+                        const gq_conn_events *events, uint64_t now_ns);
 
 /* Create a server.  The first Initial datagram, passed to gq_conn_recv,
    fixes the connection IDs and Initial keys; the endpoint layer picks
    which connection gets which datagram.  */
 int gq_conn_server_new (gq_conn **out, const gq_conn_config *config,
                         const gq_tls_server_config *tls,
-                        const gq_conn_events *events, uint64_t now_us);
+                        const gq_conn_events *events, uint64_t now_ns);
 
 /* As gq_conn_server_new, with the outcome of address validation: after a
    Retry the connection must use the ID the Retry chose, and it reports the
    original destination ID in its transport parameters.  */
 int gq_conn_server_accept (gq_conn **out, const gq_conn_config *config,
                            const gq_tls_server_config *tls,
-                           const gq_conn_events *events, uint64_t now_us,
+                           const gq_conn_events *events, uint64_t now_ns,
                            const gq_conn_accept *accept);
 
 void gq_conn_free (gq_conn *c);
@@ -502,7 +505,7 @@ void gq_conn_free (gq_conn *c);
    undecryptable packets are); a negative status only for an internal
    failure.  A protocol violation by the peer closes the connection and
    is reported through the closed event, not the return value.  */
-int gq_conn_recv (gq_conn *c, uint64_t now_us, uint8_t *data, size_t len);
+int gq_conn_recv (gq_conn *c, uint64_t now_ns, uint8_t *data, size_t len);
 
 /* The same with the network path.  gq_conn_recv_path tells the connection
    where the datagram came from (FROM may be NULL: no path information,
@@ -511,7 +514,7 @@ int gq_conn_recv (gq_conn *c, uint64_t now_us, uint8_t *data, size_t len);
    NULL); most datagrams go to the current path, but probing datagrams
    (PATH_CHALLENGE, and PATH_RESPONSE to a challenge that arrived on another
    path) go elsewhere and must be sent there exactly.  */
-int gq_conn_recv_path (gq_conn *c, uint64_t now_us, const gq_path *from,
+int gq_conn_recv_path (gq_conn *c, uint64_t now_ns, const gq_path *from,
                        uint8_t *data, size_t len);
 
 /* Explicit Congestion Notification (RFC 9000 section 13.4).  The library
@@ -530,7 +533,7 @@ enum gq_ecn
    (section 13.4.1), and one marked CE is acknowledged at once.  Returns
    GQ_ERR_INVAL if ECN is not one of gq_ecn.  gq_conn_recv and
    gq_conn_recv_path are this with GQ_ECN_NOT_ECT.  */
-int gq_conn_recv_ecn (gq_conn *c, uint64_t now_us, const gq_path *from,
+int gq_conn_recv_ecn (gq_conn *c, uint64_t now_ns, const gq_path *from,
                       int ecn, uint8_t *data, size_t len);
 
 /* Where ECN validation (RFC 9000 section 13.4.2) has got to on the path the
@@ -549,7 +552,7 @@ enum gq_ecn_state
   GQ_ECN_FAILED			/* The path loses, clears or misreports the
 				   marks: not marked any more.  */
 };
-int gq_conn_send_path (gq_conn *c, uint64_t now_us, uint8_t *out, size_t cap,
+int gq_conn_send_path (gq_conn *c, uint64_t now_ns, uint8_t *out, size_t cap,
                        size_t *len, gq_path *to);
 
 /* As gq_conn_send_path, and *ECN (a gq_ecn) is the ECN field to give the IP
@@ -560,7 +563,7 @@ int gq_conn_send_path (gq_conn *c, uint64_t now_us, uint8_t *out, size_t cap,
    gq_conn_send_path are never marked.  Only 1-RTT packets on the current
    path are, so a path that drops marked packets cannot break the
    handshake.  TO may be NULL.  */
-int gq_conn_send_ecn (gq_conn *c, uint64_t now_us, uint8_t *out, size_t cap,
+int gq_conn_send_ecn (gq_conn *c, uint64_t now_ns, uint8_t *out, size_t cap,
                       size_t *len, gq_path *to, int *ecn);
 
 /* The application's send of a datagram of SIZE bytes, built by one of the
@@ -571,7 +574,7 @@ int gq_conn_send_ecn (gq_conn *c, uint64_t now_us, uint8_t *out, size_t cap,
    to 1200 bytes and searches again below SIZE, where otherwise the
    connection would wait for several timeouts to learn the same (RFC 8899
    section 4.4).  */
-void gq_conn_send_too_big (gq_conn *c, uint64_t now_us, size_t size);
+void gq_conn_send_too_big (gq_conn *c, uint64_t now_ns, size_t size);
 
 /* The certificate chain the peer presented and that was accepted, leaf
    first, N certificates, in DER.  A client gets the server's; a server gets
@@ -594,14 +597,14 @@ int gq_conn_get_path (const gq_conn *c, gq_path *path);
    GQ_ERR_RANGE (no unused peer connection ID, or too many paths under
    validation).  Each new path needs a fresh peer connection ID so the
    paths cannot be linked (RFC 9000 section 9.5).  */
-int gq_conn_probe_path (gq_conn *c, uint64_t now_us, const gq_path *path);
+int gq_conn_probe_path (gq_conn *c, uint64_t now_ns, const gq_path *path);
 
 /* Client: migrate to PATH (RFC 9000 section 9.2): validate it, then move
    there and retire the old connection ID; the migrated event reports it.
    An already validated path is used at once.  GQ_ERR_UNAVAILABLE if the
    server forbids active migration (disable_active_migration) or this is a
    server; other errors as gq_conn_probe_path.  */
-int gq_conn_migrate (gq_conn *c, uint64_t now_us, const gq_path *path);
+int gq_conn_migrate (gq_conn *c, uint64_t now_ns, const gq_path *path);
 
 /* Client: migrate to the preferred address the server offered (see the
    preferred_address event), PATH being that address as the application
@@ -612,7 +615,7 @@ int gq_conn_migrate (gq_conn *c, uint64_t now_us, const gq_path *path);
    18.2).  GQ_ERR_UNAVAILABLE if this is a server or the server offered
    nothing usable (or it was used already); other errors as
    gq_conn_migrate.  */
-int gq_conn_migrate_preferred (gq_conn *c, uint64_t now_us,
+int gq_conn_migrate_preferred (gq_conn *c, uint64_t now_ns,
                                const gq_path *path);
 
 /* Produce the next datagram into OUT (capacity CAP, which must be at
@@ -620,20 +623,20 @@ int gq_conn_migrate_preferred (gq_conn *c, uint64_t now_us,
    gq_conn_stats reports as max_datagram_size).  *LEN is 0 when there is
    nothing to send now.  Path MTU discovery sends a probe only when CAP holds
    it, so give the configured max_udp_payload.  */
-int gq_conn_send (gq_conn *c, uint64_t now_us, uint8_t *out, size_t cap,
+int gq_conn_send (gq_conn *c, uint64_t now_ns, uint8_t *out, size_t cap,
                   size_t *len);
 
-/* The time at which gq_conn_on_timeout must be called, or 0 if no timer
-   is armed.  Besides the loss, ACK, path and idle timers this includes the
+/* The time (nanoseconds, on the clock of the calls) at which
+   gq_conn_on_timeout must be called, or 0 if no timer is armed.  Besides the loss, ACK, path and idle timers this includes the
    pacer's: when stream data is waiting for pacing credit, send again at or
    after that time (the call to gq_conn_on_timeout is harmless).  */
 uint64_t gq_conn_timeout (const gq_conn *c);
-void gq_conn_on_timeout (gq_conn *c, uint64_t now_us);
+void gq_conn_on_timeout (gq_conn *c, uint64_t now_ns);
 
 /* Close the connection with CONNECTION_CLOSE.  APPLICATION selects the
    error space.  The connection lingers in the closing state (see
    gq_conn_state) so that stray packets get the close again.  */
-int gq_conn_close (gq_conn *c, uint64_t now_us, int application,
+int gq_conn_close (gq_conn *c, uint64_t now_ns, int application,
                    uint64_t error, const char *reason);
 
 enum gq_conn_state gq_conn_state (const gq_conn *c);
@@ -707,7 +710,7 @@ typedef struct gq_conn_router
    looked for) it is a stateless reset: the connection ends (draining),
    reported through the closed event, and 1 is returned.  Otherwise nothing
    happens and 0 is returned.  */
-int gq_conn_stateless_reset (gq_conn *c, uint64_t now_us,
+int gq_conn_stateless_reset (gq_conn *c, uint64_t now_ns,
                              const uint8_t token[GQ_RESET_TOKEN_LEN]);
 
 void gq_conn_set_router (gq_conn *c, const gq_conn_router *router);
@@ -807,7 +810,7 @@ int gq_conn_datagram_send (gq_conn *c, const uint8_t *data, size_t len,
 /* Ask for our sending keys to be replaced (RFC 9001 section 6).  The
    library also does this by itself before the AEAD limits.  Returns
    GQ_ERR_INVAL when an update is not allowed yet.  */
-int gq_conn_update_keys (gq_conn *c, uint64_t now_us);
+int gq_conn_update_keys (gq_conn *c, uint64_t now_ns);
 
 /* Statistics, mostly for tests.  */
 typedef struct gq_conn_stats

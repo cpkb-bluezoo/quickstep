@@ -274,11 +274,11 @@ conn_pmtu_on_timeout (gq_conn *c, uint64_t now)
    on so that the fate of what was sent, which is not going to arrive, says
    nothing to the search.  */
 void
-gq_conn_send_too_big (gq_conn *c, uint64_t now_us, size_t size)
+gq_conn_send_too_big (gq_conn *c, uint64_t now_ns, size_t size)
 {
   if (c == NULL || size <= PMTU_BASE || c->state != GQ_CONN_ESTABLISHED)
     return;
-  c->now = now_us;
+  c->now = GQ_NS_TO_US (now_ns);
   if (size > c->pmtu_cur)
     {
       if (!c->pmtu_probe_out || size != c->pmtu_probe_size)

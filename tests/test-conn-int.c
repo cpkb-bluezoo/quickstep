@@ -70,7 +70,7 @@ forge (gq_conn *from, gq_conn *to, uint64_t now, const gq_path *from_path,
                             &out), GQ_OK);
   if (bad)
     pkt[out - 1] ^= 1;
-  gq_conn_recv_ecn (to, now, from_path, forge_ecn, pkt, out);
+  gq_conn_recv_ecn (to, tst_us_ns (now), from_path, forge_ecn, pkt, out);
 }
 
 /* A connected pair, settled: nothing more to say on either side.  */
@@ -165,13 +165,13 @@ hand_over (gq_conn *conn, gq_conn *peer, uint64_t now, int deliver)
 
   for (;;)
     {
-      CHECK_EQ (gq_conn_send_path (conn, now, buf, sizeof buf, &len, NULL),
+      CHECK_EQ (gq_conn_send_path (conn, tst_us_ns (now), buf, sizeof buf, &len, NULL),
                 GQ_OK);
       if (len == 0)
         return n;
       n++;
       if (deliver)
-        gq_conn_recv (peer, now, buf, len);
+        gq_conn_recv (peer, tst_us_ns (now), buf, len);
     }
 }
 
@@ -245,7 +245,7 @@ test_previous_keys_expire (void)
 
   p->srv.respond = 100;
   traffic (p);
-  CHECK_EQ (gq_conn_update_keys (p->cli.c, p->net.now), GQ_OK);
+  CHECK_EQ (gq_conn_update_keys (p->cli.c, tst_us_ns (p->net.now)), GQ_OK);
   traffic (p);
   CHECK_EQ (s->key_updates, 1);
   CHECK (s->have_rk_prev);
@@ -405,10 +405,10 @@ test_amplification_ignores_wrong_source (void)
   now += 5000;
   for (;;)
     {
-      CHECK_EQ (gq_conn_send_path (c, now, buf, sizeof buf, &len, NULL), GQ_OK);
+      CHECK_EQ (gq_conn_send_path (c, tst_us_ns (now), buf, sizeof buf, &len, NULL), GQ_OK);
       if (len == 0)
         break;
-      gq_conn_recv_path (s, now, &other, buf, len);
+      gq_conn_recv_path (s, tst_us_ns (now), &other, buf, len);
     }
   CHECK_EQ (s->bytes_recv, recv0);
   pair_free (p);
@@ -427,7 +427,7 @@ test_initial_waits_for_amplification_credit (void)
 
   hand_over (c, s, now, 1);
   now += 10000;
-  CHECK_EQ (gq_conn_send_path (s, now, buf, sizeof buf, &len, NULL), GQ_OK);
+  CHECK_EQ (gq_conn_send_path (s, tst_us_ns (now), buf, sizeof buf, &len, NULL), GQ_OK);
   CHECK (len >= GQ_MIN_INITIAL_DATAGRAM);
   /* An Initial is type 0 in version 1 and 1 in version 2.  */
   itype = s->version == GQ_VERSION_2 ? 1 : 0;
@@ -435,15 +435,15 @@ test_initial_waits_for_amplification_credit (void)
   s->bytes_sent = 3 * s->bytes_recv - 700;
   for (k = 0; k < 30; k++)
     {
-      t = gq_conn_timeout (s);
+      t = tst_ns_us (gq_conn_timeout (s));
       if (t == 0)
         break;
       if (t > now)
         now = t;
-      gq_conn_on_timeout (s, now);
+      gq_conn_on_timeout (s, tst_us_ns (now));
       for (;;)
         {
-          CHECK_EQ (gq_conn_send_path (s, now, buf, sizeof buf, &len, NULL),
+          CHECK_EQ (gq_conn_send_path (s, tst_us_ns (now), buf, sizeof buf, &len, NULL),
                     GQ_OK);
           if (len == 0)
             break;
@@ -474,10 +474,10 @@ test_no_probe_timer_without_credit (void)
 
   hand_over (c, s, now, 1);
   now += 10000;
-  CHECK_EQ (gq_conn_send_path (s, now, buf, sizeof buf, &len, NULL), GQ_OK);
+  CHECK_EQ (gq_conn_send_path (s, tst_us_ns (now), buf, sizeof buf, &len, NULL), GQ_OK);
   s->bytes_sent = 3 * s->bytes_recv - 20;
   hand_over (s, c, now, 0);
-  t = gq_conn_timeout (s);
+  t = tst_ns_us (gq_conn_timeout (s));
   /* Only the idle timeout (or nothing) remains.  */
   CHECK (t == 0 || t >= s->idle_deadline);
   pair_free (p);
@@ -703,7 +703,7 @@ test_reset_tokens_of_unused_ids (void)
       break;
   CHECK (i < MAX_PCID && c->p[i].has_token);
   n = reset_looking (dg, c, c->p[i].token);
-  gq_conn_recv (c, p->net.now, dg, n);
+  gq_conn_recv (c, tst_us_ns (p->net.now), dg, n);
   CHECK (c->state >= GQ_CONN_CLOSING);
   CHECK_EQ (p->cli.ci.source, GQ_CLOSE_RESET);
   pair_free (p);
@@ -715,20 +715,20 @@ test_reset_tokens_of_unused_ids (void)
   CHECK (sp != NULL);
   memcpy (token, sp->token, sizeof token);
   n = reset_looking (dg, c, token);
-  gq_conn_recv (c, p->net.now, dg, n);
+  gq_conn_recv (c, tst_us_ns (p->net.now), dg, n);
   CHECK (c->state < GQ_CONN_CLOSING);
   /* One we retired: neither.  */
   sp->retire = 2;
-  gq_conn_recv (c, p->net.now, dg, n);
+  gq_conn_recv (c, tst_us_ns (p->net.now), dg, n);
   CHECK (c->state < GQ_CONN_CLOSING);
   /* The endpoint's route to the same decision: it names the token it found
      and the connection says whether that is a reset.  */
-  CHECK_EQ (gq_conn_stateless_reset (c, p->net.now, token), 0);
+  CHECK_EQ (gq_conn_stateless_reset (c, tst_us_ns (p->net.now), token), 0);
   CHECK (c->state < GQ_CONN_CLOSING);
   for (i = 0; i < MAX_PCID; i++)
     if (c->p[i].used && c->p[i].seq == c->dcid_seq)
       break;
-  CHECK_EQ (gq_conn_stateless_reset (c, p->net.now, c->p[i].token), 1);
+  CHECK_EQ (gq_conn_stateless_reset (c, tst_us_ns (p->net.now), c->p[i].token), 1);
   CHECK (c->state >= GQ_CONN_CLOSING);
   pair_free (p);
 }
@@ -806,7 +806,7 @@ test_application_close_in_initial (void)
       f.u.connection_close.application = application;
       f.u.connection_close.error = 5;
       n = server_initial_frame (c, pkt, sizeof pkt, &f);
-      gq_conn_recv (c, p->net.now, pkt, n);
+      gq_conn_recv (c, tst_us_ns (p->net.now), pkt, n);
       CHECK_EQ (p->cli.closed, 1);
       if (application)
         {
@@ -839,7 +839,7 @@ test_client_discards_bad_server_packets (void)
   p = pair_new (NULL, NULL, 0, 1);
   c = p->cli.c;
   n = server_initial (c, pkt, sizeof pkt, 0);
-  gq_conn_recv (c, p->net.now, pkt, n);
+  gq_conn_recv (c, tst_us_ns (p->net.now), pkt, n);
   CHECK_EQ (c->st.packets_received, 1);
   CHECK (c->state < GQ_CONN_CLOSING);
   pair_free (p);
@@ -848,7 +848,7 @@ test_client_discards_bad_server_packets (void)
   p = pair_new (NULL, NULL, 0, 1);
   c = p->cli.c;
   n = server_initial (c, pkt, sizeof pkt, 16);
-  gq_conn_recv (c, p->net.now, pkt, n);
+  gq_conn_recv (c, tst_us_ns (p->net.now), pkt, n);
   CHECK_EQ (c->st.packets_received, 0);
   CHECK (c->state < GQ_CONN_CLOSING);
   pair_free (p);
@@ -865,7 +865,7 @@ test_client_discards_bad_server_packets (void)
                               sizeof tok, c->initial_dcid.data,
                               c->initial_dcid.len, 0, pkt, sizeof pkt, &w),
               GQ_OK);
-    gq_conn_recv (c, p->net.now, pkt, w);
+    gq_conn_recv (c, tst_us_ns (p->net.now), pkt, w);
     CHECK_EQ (c->retried, 1);
   }
   pair_free (p);
@@ -879,7 +879,7 @@ test_client_discards_bad_server_packets (void)
                             sizeof tok, c->initial_dcid.data,
                             c->initial_dcid.len, 0, pkt, sizeof pkt, &w),
             GQ_OK);
-  gq_conn_recv (c, p->net.now, pkt, w);
+  gq_conn_recv (c, tst_us_ns (p->net.now), pkt, w);
   CHECK_EQ (c->retried, 0);
   pair_free (p);
 }
@@ -936,10 +936,10 @@ test_client_path_not_set_by_garbage (void)
   memcpy (server.remote.data, "\x0a\x00\x00\x02\x01\xbb", 6);
   memset (junk, 0x5a, sizeof junk);
   junk[0] = 0xc0;			/* Looks long-headed, and is nothing.  */
-  gq_conn_recv_path (c, p->net.now, &forged, junk, sizeof junk);
+  gq_conn_recv_path (c, tst_us_ns (p->net.now), &forged, junk, sizeof junk);
   CHECK_EQ (c->st.packets_received, 0);
   n = server_initial (c, pkt, sizeof pkt, 0);
-  gq_conn_recv_path (c, p->net.now, &server, pkt, n);
+  gq_conn_recv_path (c, tst_us_ns (p->net.now), &server, pkt, n);
   CHECK_EQ (c->st.packets_received, 1);
   pair_free (p);
 }
@@ -971,7 +971,7 @@ test_early_failures_are_counted (void)
     {
       size_t l = 0;
 
-      CHECK_EQ (gq_conn_send (p->cli.c, p->net.now, d[n], sizeof d[n], &l),
+      CHECK_EQ (gq_conn_send (p->cli.c, tst_us_ns (p->net.now), d[n], sizeof d[n], &l),
                 GQ_OK);
       if (l == 0)
         break;
@@ -999,10 +999,10 @@ test_early_failures_are_counted (void)
   if (idx >= 0)
     {
       for (k = 0; k < (size_t) idx; k++)
-        gq_conn_recv (p->srv.c, p->net.now, d[k], dl[k]);
+        gq_conn_recv (p->srv.c, tst_us_ns (p->net.now), d[k], dl[k]);
       CHECK_EQ (p->srv.c->aead_failed, 0);
       d[idx][dl[idx] - 1] ^= 1;		/* The tag of the 0-RTT packet.  */
-      gq_conn_recv (p->srv.c, p->net.now, d[idx], dl[idx]);
+      gq_conn_recv (p->srv.c, tst_us_ns (p->net.now), d[idx], dl[idx]);
       CHECK_EQ (p->srv.c->aead_failed, 1);
     }
   pair_free (p);
@@ -1128,7 +1128,7 @@ forge_raw (gq_conn *from, gq_conn *to, uint64_t now, const uint8_t *payload,
   memcpy (pkt + hdr, pl, len);
   CHECK_EQ (gq_packet_seal (&s->wk, pn, pkt, hdr - 4, 4, len, sizeof pkt,
                             &out), GQ_OK);
-  gq_conn_recv (to, now, pkt, out);
+  gq_conn_recv (to, tst_us_ns (now), pkt, out);
 }
 
 /* A STREAM frame of LEN bytes of what the test applications expect on
@@ -1431,20 +1431,20 @@ test_tiny_long_packets_are_dropped (void)
     {
       n = tiny_initial (pkt, gq_conn_version (c), ccid[0].data, ccid[0].len,
                         fake_scid, sizeof fake_scid, len);
-      gq_conn_recv (c, p->net.now, pkt, n);
+      gq_conn_recv (c, tst_us_ns (p->net.now), pkt, n);
       CHECK (c->state < GQ_CONN_CLOSING);
       CHECK_EQ (p->cli.closed, 0);
     }
   /* Server, once the client's Initial has started it.  */
-  CHECK_EQ (gq_conn_send (c, p->net.now, first, sizeof first, &flen), GQ_OK);
+  CHECK_EQ (gq_conn_send (c, tst_us_ns (p->net.now), first, sizeof first, &flen), GQ_OK);
   CHECK (flen >= GQ_MIN_INITIAL_DATAGRAM);
-  gq_conn_recv (s, p->net.now, first, flen);
+  gq_conn_recv (s, tst_us_ns (p->net.now), first, flen);
   CHECK (s->state < GQ_CONN_CLOSING);
   for (len = 1; len < 20; len++)
     {
       n = tiny_initial (pkt, gq_conn_version (s), s->initial_dcid.data,
                         s->initial_dcid.len, ccid[0].data, ccid[0].len, len);
-      gq_conn_recv (s, p->net.now, pkt, n);
+      gq_conn_recv (s, tst_us_ns (p->net.now), pkt, n);
       CHECK (s->state < GQ_CONN_CLOSING);
       CHECK_EQ (p->srv.closed, 0);
     }
@@ -1461,7 +1461,7 @@ test_server_first_flight_padded (void)
   size_t len;
 
   hand_over (p->cli.c, p->srv.c, p->net.now, 1);
-  CHECK_EQ (gq_conn_send_path (p->srv.c, p->net.now + 5000, buf, sizeof buf,
+  CHECK_EQ (gq_conn_send_path (p->srv.c, tst_us_ns (p->net.now + 5000), buf, sizeof buf,
                                &len, NULL), GQ_OK);
   CHECK (len >= GQ_MIN_INITIAL_DATAGRAM);
   pair_free (p);
@@ -1514,7 +1514,7 @@ test_padding_not_in_1rtt (void)
   now += 10000;
   for (k = 0; k < 8; k++)
     {
-      CHECK_EQ (gq_conn_send_path (c, now, buf, sizeof buf, &len, NULL), GQ_OK);
+      CHECK_EQ (gq_conn_send_path (c, tst_us_ns (now), buf, sizeof buf, &len, NULL), GQ_OK);
       if (len == 0)
         break;
       n = datagram_packets (buf, len, size, is_long, 8);
@@ -1525,7 +1525,7 @@ test_padding_not_in_1rtt (void)
           /* A 1-RTT packet with a few control frames, not the filler.  */
           CHECK (size[n - 1] < 300);
         }
-      gq_conn_recv (s, now, buf, len);
+      gq_conn_recv (s, tst_us_ns (now), buf, len);
     }
   CHECK (found >= 1);
   pair_free (p);
@@ -1568,11 +1568,11 @@ test_handshake_probes_carry_crypto (void)
     {
       /* Packets declared lost leave the list, so go by packet number.  */
       first = s->next_pn;
-      t = gq_conn_timeout (c);
+      t = tst_ns_us (gq_conn_timeout (c));
       CHECK (t != 0);
       if (t > now)
         now = t;
-      gq_conn_on_timeout (c, now);
+      gq_conn_on_timeout (c, tst_us_ns (now));
       hand_over (c, p->srv.c, now, 0);
       for (i = 0; i < s->n_sent; i++)
         if (s->sent[i].pn >= first && s->sent[i].ack_eliciting)
@@ -1714,7 +1714,7 @@ test_pacing_deadline (void)
       run (&p->net, NULL, 500);
       if (s->pace_deadline)
         {
-          uint64_t t = gq_conn_timeout (s);
+          uint64_t t = tst_ns_us (gq_conn_timeout (s));
 
           seen++;
           CHECK (t != 0 && t <= s->pace_deadline);
@@ -1750,14 +1750,14 @@ test_qlog_clock_going_back (void)
   CHECK (gq_conn_stream_write (c, id, (const uint8_t *) "hello", 5) == 5);
   before = k->total;
   /* A call whose clock reads 5 ms before the last event.  */
-  CHECK_EQ (gq_conn_send_path (c, t - 5000, buf, sizeof buf, &len, NULL),
+  CHECK_EQ (gq_conn_send_path (c, tst_us_ns (t - 5000), buf, sizeof buf, &len, NULL),
             GQ_OK);
   CHECK (len > 0);
   CHECK (k->total > before);
   CHECK (k->last_t >= t);
   CHECK_EQ (k->bad_order, 0);
   /* And a timer serviced early.  */
-  gq_conn_on_timeout (c, t - 9000);
+  gq_conn_on_timeout (c, tst_us_ns (t - 9000));
   CHECK_EQ (k->bad_order, 0);
   pair_free (p);
 }
@@ -3644,8 +3644,8 @@ test_ecn_receive_counts (void)
   CHECK_EQ (ss->ecn_in[2], 1);
 
   /* The ACK the server sends carries the counts.  */
-  gq_conn_on_timeout (srv, now + 50000);
-  CHECK_EQ (gq_conn_send (srv, now + 50000, buf, sizeof buf, &len), GQ_OK);
+  gq_conn_on_timeout (srv, tst_us_ns (now + 50000));
+  CHECK_EQ (gq_conn_send (srv, tst_us_ns (now + 50000), buf, sizeof buf, &len), GQ_OK);
   CHECK (len > 0);
   CHECK (last_ack_ecn (&p->qlog_sink[1], "quic:packet_sent", v));
   CHECK_EQ (v[0], 3);
@@ -3663,8 +3663,8 @@ test_ecn_receive_counts (void)
   now = p->net.now;
   ecn_ping (p->cli.c, p->srv.c, now, &to_srv, GQ_ECN_NOT_ECT);
   ecn_ping (p->cli.c, p->srv.c, now, &to_srv, GQ_ECN_NOT_ECT);
-  gq_conn_on_timeout (p->srv.c, now + 50000);
-  CHECK_EQ (gq_conn_send (p->srv.c, now + 50000, buf, sizeof buf, &len),
+  gq_conn_on_timeout (p->srv.c, tst_us_ns (now + 50000));
+  CHECK_EQ (gq_conn_send (p->srv.c, tst_us_ns (now + 50000), buf, sizeof buf, &len),
             GQ_OK);
   CHECK (len > 0);
   CHECK (!last_ack_ecn (&p->qlog_sink[1], "quic:packet_sent", v));
@@ -3674,9 +3674,9 @@ test_ecn_receive_counts (void)
   p = pair_new_paths (&(gq_conn_config) { 0 }, &(gq_conn_config) { 0 }, 65);
   settle (p);
   buf[0] = 0;
-  CHECK_EQ (gq_conn_recv_ecn (p->srv.c, p->net.now, NULL, 4, buf, 1),
+  CHECK_EQ (gq_conn_recv_ecn (p->srv.c, tst_us_ns (p->net.now), NULL, 4, buf, 1),
             GQ_ERR_INVAL);
-  CHECK_EQ (gq_conn_recv_ecn (p->srv.c, p->net.now, NULL, -1, buf, 1),
+  CHECK_EQ (gq_conn_recv_ecn (p->srv.c, tst_us_ns (p->net.now), NULL, -1, buf, 1),
             GQ_ERR_INVAL);
   pair_free (p);
 }
@@ -3993,7 +3993,7 @@ test_ecn_validates_when_downloading (void)
 
   /* Over before the first probe, which waits a second from the handshake
      (the clock starts at one second).  */
-  CHECK (p->net.now < 1000000 + 900000);
+  CHECK (p->net.now < p->net.t0 + 900000);
   CHECK_EQ (ecn_state_of (p->cli.c), GQ_ECN_CAPABLE);
   CHECK_EQ (ecn_state_of (p->srv.c), GQ_ECN_CAPABLE);
   ecn_states (&p->qlog_sink[0], st, sizeof st);
@@ -4154,7 +4154,7 @@ ecn_send_three (struct pair *p, gq_conn *c, uint64_t *now, int *marked)
 
       CHECK (gq_conn_stream_write (c, id, data, sizeof data) == sizeof data);
       *now += 10000;
-      CHECK_EQ (gq_conn_send_ecn (c, *now, out, sizeof out, &len, NULL,
+      CHECK_EQ (gq_conn_send_ecn (c, tst_us_ns (*now), out, sizeof out, &len, NULL,
                                   &ecn), GQ_OK);
       CHECK (len > 0);
       if (ecn == GQ_ECN_ECT0)
@@ -4214,8 +4214,8 @@ ecn_send_three_acks (gq_conn *a, gq_conn *b, const gq_path *to_a,
       f.type = GQ_FRAME_PING;
       forge (b, a, *now, to_a, &f, 1, 0);
       *now += 30000;
-      gq_conn_on_timeout (a, *now);
-      CHECK_EQ (gq_conn_send_ecn (a, *now, out, sizeof out, &len, NULL,
+      gq_conn_on_timeout (a, tst_us_ns (*now));
+      CHECK_EQ (gq_conn_send_ecn (a, tst_us_ns (*now), out, sizeof out, &len, NULL,
                                   &ecn), GQ_OK);
       CHECK (len > 0);
       if (ecn == GQ_ECN_ECT0)
@@ -4316,7 +4316,7 @@ ecn_ack_case (enum ack_kind kind, int ack_only)
     CHECK_EQ (gq_conn_stream_open (a, 1, &id), GQ_OK);
     CHECK (gq_conn_stream_write (a, id, data, sizeof data) == sizeof data);
     now += 10000;
-    CHECK_EQ (gq_conn_send_ecn (a, now, out, sizeof out, &len, NULL, &ecn),
+    CHECK_EQ (gq_conn_send_ecn (a, tst_us_ns (now), out, sizeof out, &len, NULL, &ecn),
               GQ_OK);
     CHECK (len > 0);
     if (kind == ACK_GOOD || kind == ACK_GOOD_WITH_CE)
@@ -4815,7 +4815,7 @@ test_writer_released (void)
   for (i = 0; i < 20; i++)
     if (gq_conn_stream_write (p->cli.c, id2, buf, sizeof buf) < (long) sizeof buf)
       break;
-  CHECK_EQ (gq_conn_close (p->srv.c, p->net.now, 1, 5, "bye"), GQ_OK);
+  CHECK_EQ (gq_conn_close (p->srv.c, tst_us_ns (p->net.now), 1, 5, "bye"), GQ_OK);
   run (&p->net, NULL, 2000000);
   CHECK (p->cli.closed >= 1);
   CHECK (gq_conn_stream_write (p->cli.c, id2, buf, 10) < 0);
@@ -5249,7 +5249,7 @@ collect (gq_conn *from, uint64_t now, struct piece *out, size_t max, int split)
 
   for (guard = 0; guard < 100 && n < max; guard++)
     {
-      CHECK_EQ (gq_conn_send (from, now, buf, sizeof buf, &len), GQ_OK);
+      CHECK_EQ (gq_conn_send (from, tst_us_ns (now), buf, sizeof buf, &len), GQ_OK);
       if (len == 0)
         break;
       if (split)
@@ -5273,7 +5273,7 @@ deliver (gq_conn *to, uint64_t now, struct piece *pc, size_t n, int reverse)
     {
       struct piece *x = &pc[reverse ? n - 1 - i : i];
 
-      gq_conn_recv (to, now, x->d, x->len);
+      gq_conn_recv (to, tst_us_ns (now), x->d, x->len);
     }
 }
 
@@ -5468,7 +5468,7 @@ test_buffer_is_bounded (void)
   for (i = 0; i < 40; i++)
     {
       len = junk_short (p->srv.c, junk, (uint8_t) i);
-      gq_conn_recv (p->srv.c, p->net.now, junk, len);
+      gq_conn_recv (p->srv.c, tst_us_ns (p->net.now), junk, len);
     }
   CHECK_EQ (p->srv.c->n_held, 5);
   gq_conn_get_stats (p->srv.c, &st);
@@ -5477,7 +5477,7 @@ test_buffer_is_bounded (void)
   CHECK_EQ (qsink_count (&p->qlog_sink[1], "quic:packet_buffered"), 5);
   /* Not one of our connection IDs: not worth holding.  */
   junk[1] ^= 0xff;
-  gq_conn_recv (p->srv.c, p->net.now, junk, len);
+  gq_conn_recv (p->srv.c, tst_us_ns (p->net.now), junk, len);
   CHECK_EQ (p->srv.c->n_held, 5);
   CHECK_EQ (count_dropped (&p->qlog_sink[1], "connection_unknown"), 1);
   /* Finish the handshake: the keys come, the junk does not open and goes.  */
@@ -5523,7 +5523,7 @@ test_buffer_freed_with_the_keys (void)
       memset (junk + n, (int) (i + 1), 64);
       n += 64;
       CHECK_EQ (gq_long_header_parse (junk, n, &h), GQ_OK);
-      gq_conn_recv (c, p->net.now, junk, n);
+      gq_conn_recv (c, tst_us_ns (p->net.now), junk, n);
     }
   CHECK_EQ (c->n_held, 3);
   conn_discard_space (c, SP_HANDSHAKE);
@@ -5766,7 +5766,7 @@ test_preferred_address_migration (void)
   CHECK_EQ (p->cli.bad + p->srv.bad, 0);
   CHECK (qsink_count (&p->qlog_sink[0], "quic:migration_state_updated") >= 3);
   /* Once; and no second go at it.  */
-  CHECK_EQ (gq_conn_migrate_preferred (p->cli.c, p->net.now, &cur),
+  CHECK_EQ (gq_conn_migrate_preferred (p->cli.c, tst_us_ns (p->net.now), &cur),
             GQ_ERR_INVAL);
   pair_free (p);
 }
@@ -5831,7 +5831,7 @@ test_preferred_address_with_disable_active_migration (void)
   CHECK (addr_same (&cur.remote, &p->net.S2));
   np.local = p->net.L[1];
   np.remote = p->net.S2;
-  CHECK_EQ (gq_conn_migrate (p->cli.c, p->net.now, &np), GQ_ERR_UNAVAILABLE);
+  CHECK_EQ (gq_conn_migrate (p->cli.c, tst_us_ns (p->net.now), &np), GQ_ERR_UNAVAILABLE);
   pair_free (p);
 }
 
@@ -5860,12 +5860,12 @@ test_preferred_address_declined_then_taken (void)
   /* A server cannot.  */
   np.local = p->net.S2;
   np.remote = p->net.L[0];
-  CHECK_EQ (gq_conn_migrate_preferred (p->srv.c, p->net.now, &np),
+  CHECK_EQ (gq_conn_migrate_preferred (p->srv.c, tst_us_ns (p->net.now), &np),
             GQ_ERR_UNAVAILABLE);
   /* Later, the client does.  */
   np.local = p->net.L[0];
   np.remote = p->net.S2;
-  CHECK_EQ (gq_conn_migrate_preferred (p->cli.c, p->net.now, &np), GQ_OK);
+  CHECK_EQ (gq_conn_migrate_preferred (p->cli.c, tst_us_ns (p->net.now), &np), GQ_OK);
   run (&p->net, NULL, 1000000);
   CHECK_EQ (gq_conn_get_path (p->cli.c, &cur), GQ_OK);
   CHECK (addr_same (&cur.remote, &p->net.S2));
@@ -5878,7 +5878,7 @@ test_preferred_address_declined_then_taken (void)
   CHECK_EQ (p->cli.pref_events, 0);
   np.local = p->net.L[0];
   np.remote = p->net.S2;
-  CHECK_EQ (gq_conn_migrate_preferred (p->cli.c, p->net.now, &np),
+  CHECK_EQ (gq_conn_migrate_preferred (p->cli.c, tst_us_ns (p->net.now), &np),
             GQ_ERR_UNAVAILABLE);
   pair_free (p);
 }

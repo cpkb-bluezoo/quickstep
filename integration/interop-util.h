@@ -43,6 +43,12 @@ integ_now_ns (void)
   return (uint64_t) ts.tv_sec * 1000000000u + (uint64_t) ts.tv_nsec;
 }
 
+/* The programs keep their own timers in microseconds (or milliseconds) of
+   the real-time clock, so that it is the epoch time the library asks for,
+   and convert at each call.  */
+#define INTEG_NS_OF_US(us) ((us) * UINT64_C (1000))
+#define INTEG_US_OF_NS(ns) ((ns) / UINT64_C (1000))
+
 /* PEM certificate file to DER slices.  */
 static int
 load_chain (const char *path, gq_slice **out, size_t *n)

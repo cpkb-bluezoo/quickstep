@@ -22,7 +22,6 @@
 
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 #include <quickstep/status.h>
 #include <quickstep/crypto.h>
@@ -30,6 +29,7 @@
 #include <quickstep/endpoint.h>
 
 #include "qlog.h"
+#include "timeconv.h"
 
 #define MAX_REPLIES 16
 #define MAX_ENTRY_CIDS 14
@@ -407,7 +407,7 @@ heap_pop (gq_endpoint *ep)
 static void
 reschedule (gq_endpoint *ep, struct entry *e)
 {
-  uint64_t d = gq_conn_timeout (e->c);
+  uint64_t d = GQ_NS_TO_US (gq_conn_timeout (e->c));
 
   if (d == e->deadline)
     return;
@@ -799,7 +799,7 @@ gq_endpoint_free (gq_endpoint *ep)
 }
 
 int
-gq_endpoint_connect (gq_endpoint *ep, uint64_t now_us,
+gq_endpoint_connect (gq_endpoint *ep, uint64_t now_ns,
                      const gq_tls_config *tls, const gq_conn_config *conn,
                      const gq_path *path, const gq_conn_events *events,
                      gq_conn **out)
@@ -814,7 +814,7 @@ gq_endpoint_connect (gq_endpoint *ep, uint64_t now_us,
   conn_config (ep, conn, &cc);
   if (path)
     cc.path = *path;
-  r = gq_conn_client_new (&c, &cc, tls, events, now_us);
+  r = gq_conn_client_new (&c, &cc, tls, events, now_ns);
   if (r != GQ_OK)
     return r;
   e = adopt (ep, c);
@@ -1072,9 +1072,9 @@ conn_recv (gq_conn *c, uint64_t now, const gq_path *from, int ecn,
            uint8_t *data, size_t len)
 {
   if (ecn < 0)
-    gq_conn_recv_path (c, now, from, data, len);
+    gq_conn_recv_path (c, GQ_US_TO_NS (now), from, data, len);
   else
-    gq_conn_recv_ecn (c, now, from, ecn, data, len);
+    gq_conn_recv_ecn (c, GQ_US_TO_NS (now), from, ecn, data, len);
 }
 
 /* Datagram for a connection ID we do not know that looks like the start of a
@@ -1087,7 +1087,6 @@ admit (gq_endpoint *ep, uint64_t now, const gq_path *from, int ecn,
   gq_conn_accept acc;
   uint8_t reply[REPLY_MAX];
   size_t rl = 0;
-  uint64_t wall;
   int act;
   gq_conn_events cev;
   gq_conn_config cc;
@@ -1102,11 +1101,9 @@ admit (gq_endpoint *ep, uint64_t now, const gq_path *from, int ecn,
     }
   if (ep->cfg.retry_above && ep->n_conns >= ep->cfg.retry_above)
     ac.require_retry = 1;
-  wall = ep->cfg.conn.wall_seconds
-         ? ep->cfg.conn.wall_seconds (ep->cfg.conn.wall_user)
-         : (uint64_t) time (NULL);
   act = gq_quic_admit (&ep->keys, &ac, from->remote.data, from->remote.len,
-                       data, len, wall, reply, sizeof reply, &rl, &acc);
+                       data, len, GQ_US_TO_NS (now), reply, sizeof reply, &rl,
+                       &acc);
   if (act == GQ_ADMIT_REPLY)
     queue_reply (ep, from, reply, rl);
   if (act != GQ_ADMIT_ACCEPT)
@@ -1133,7 +1130,8 @@ admit (gq_endpoint *ep, uint64_t now, const gq_path *from, int ecn,
       return GQ_OK;
     }
   conn_config (ep, NULL, &cc);
-  if (gq_conn_server_accept (&c, &cc, &ep->scfg, &cev, now, &acc)
+  if (gq_conn_server_accept (&c, &cc, &ep->scfg, &cev, GQ_US_TO_NS (now),
+                             &acc)
       != GQ_OK)
     return GQ_ERR_NOMEM;
   e = adopt (ep, c);
@@ -1251,7 +1249,7 @@ endpoint_recv (gq_endpoint *ep, uint64_t now_us, const gq_path *from, int ecn,
                                                           - GQ_RESET_TOKEN_LEN,
                                          GQ_RESET_TOKEN_LEN);
 
-              if (t && gq_conn_stateless_reset (t->e->c, now_us,
+              if (t && gq_conn_stateless_reset (t->e->c, GQ_US_TO_NS (now_us),
                                                 data + len
                                                 - GQ_RESET_TOKEN_LEN))
                 {
@@ -1274,19 +1272,19 @@ endpoint_recv (gq_endpoint *ep, uint64_t now_us, const gq_path *from, int ecn,
 }
 
 int
-gq_endpoint_recv (gq_endpoint *ep, uint64_t now_us, const gq_path *from,
+gq_endpoint_recv (gq_endpoint *ep, uint64_t now_ns, const gq_path *from,
                   uint8_t *data, size_t len)
 {
-  return endpoint_recv (ep, now_us, from, -1, data, len);
+  return endpoint_recv (ep, GQ_NS_TO_US (now_ns), from, -1, data, len);
 }
 
 int
-gq_endpoint_recv_ecn (gq_endpoint *ep, uint64_t now_us, const gq_path *from,
+gq_endpoint_recv_ecn (gq_endpoint *ep, uint64_t now_ns, const gq_path *from,
                       int ecn, uint8_t *data, size_t len)
 {
   if (ecn < GQ_ECN_NOT_ECT || ecn > GQ_ECN_CE)
     return GQ_ERR_INVAL;
-  return endpoint_recv (ep, now_us, from, ecn, data, len);
+  return endpoint_recv (ep, GQ_NS_TO_US (now_ns), from, ecn, data, len);
 }
 
 /* ECN, if not NULL, is where the codepoint of the datagram goes, and the
@@ -1318,8 +1316,9 @@ endpoint_send (gq_endpoint *ep, uint64_t now_us, uint8_t *out, size_t cap,
   while (ep->wake_n)
     {
       struct entry *e = ep->wake[ep->wake_head];
-      int r = ecn ? gq_conn_send_ecn (e->c, now_us, out, cap, len, to, ecn)
-                  : gq_conn_send_path (e->c, now_us, out, cap, len, to);
+      uint64_t now_ns = GQ_US_TO_NS (now_us);
+      int r = ecn ? gq_conn_send_ecn (e->c, now_ns, out, cap, len, to, ecn)
+                  : gq_conn_send_path (e->c, now_ns, out, cap, len, to);
 
       if (r != GQ_OK)
         return r;
@@ -1346,17 +1345,17 @@ endpoint_send (gq_endpoint *ep, uint64_t now_us, uint8_t *out, size_t cap,
 }
 
 int
-gq_endpoint_send (gq_endpoint *ep, uint64_t now_us, uint8_t *out, size_t cap,
+gq_endpoint_send (gq_endpoint *ep, uint64_t now_ns, uint8_t *out, size_t cap,
                   size_t *len, gq_path *to)
 {
-  return endpoint_send (ep, now_us, out, cap, len, to, NULL);
+  return endpoint_send (ep, GQ_NS_TO_US (now_ns), out, cap, len, to, NULL);
 }
 
 int
-gq_endpoint_send_ecn (gq_endpoint *ep, uint64_t now_us, uint8_t *out,
+gq_endpoint_send_ecn (gq_endpoint *ep, uint64_t now_ns, uint8_t *out,
                       size_t cap, size_t *len, gq_path *to, int *ecn)
 {
-  return endpoint_send (ep, now_us, out, cap, len, to, ecn);
+  return endpoint_send (ep, GQ_NS_TO_US (now_ns), out, cap, len, to, ecn);
 }
 
 uint64_t
@@ -1367,15 +1366,17 @@ gq_endpoint_timeout (gq_endpoint *ep)
       struct timer *t = &ep->heap[0];
 
       if (!t->e->dead && t->gen == t->e->gen && t->e->deadline == t->at)
-        return t->at;
+        return GQ_US_TO_NS (t->at);
       heap_pop (ep);
     }
   return 0;
 }
 
 void
-gq_endpoint_on_timeout (gq_endpoint *ep, uint64_t now_us)
+gq_endpoint_on_timeout (gq_endpoint *ep, uint64_t now_ns)
 {
+  uint64_t now_us = GQ_NS_TO_US (now_ns);
+
   ep->now = now_us;
   while (ep->heap_n)
     {
@@ -1391,7 +1392,7 @@ gq_endpoint_on_timeout (gq_endpoint *ep, uint64_t now_us)
       if (stale)
         continue;
       e->deadline = 0;
-      gq_conn_on_timeout (e->c, now_us);
+      gq_conn_on_timeout (e->c, now_ns);
       mark_woken (ep, e);
       reschedule (ep, e);
       if (gq_conn_state (e->c) == GQ_CONN_DONE)
@@ -1406,7 +1407,7 @@ gq_endpoint_connections (const gq_endpoint *ep)
 }
 
 void
-gq_endpoint_close (gq_endpoint *ep, uint64_t now_us, int application,
+gq_endpoint_close (gq_endpoint *ep, uint64_t now_ns, int application,
                    uint64_t error, const char *reason)
 {
   size_t i;
@@ -1414,7 +1415,7 @@ gq_endpoint_close (gq_endpoint *ep, uint64_t now_us, int application,
   ep->closed = 1;
   for (i = 0; i < ep->n_conns; i++)
     {
-      gq_conn_close (ep->conns[i]->c, now_us, application, error, reason);
+      gq_conn_close (ep->conns[i]->c, now_ns, application, error, reason);
       mark_woken (ep, ep->conns[i]);
       reschedule (ep, ep->conns[i]);
     }

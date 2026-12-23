@@ -887,9 +887,9 @@ probe_path (gq_conn *c, uint64_t now_us, const gq_path *path, int64_t want)
 }
 
 int
-gq_conn_probe_path (gq_conn *c, uint64_t now_us, const gq_path *path)
+gq_conn_probe_path (gq_conn *c, uint64_t now_ns, const gq_path *path)
 {
-  return probe_path (c, now_us, path, -1);
+  return probe_path (c, GQ_NS_TO_US (now_ns), path, -1);
 }
 
 /* Validate PATH and move to it, with the connection ID of sequence number
@@ -917,22 +917,22 @@ migrate (gq_conn *c, uint64_t now_us, const gq_path *path, int64_t want)
 }
 
 int
-gq_conn_migrate (gq_conn *c, uint64_t now_us, const gq_path *path)
+gq_conn_migrate (gq_conn *c, uint64_t now_ns, const gq_path *path)
 {
   if (c->role != GQ_ROLE_CLIENT
       || (c->have_peer_tp
           && gq_tp_has (&c->peer_tp, GQ_TP_DISABLE_ACTIVE_MIGRATION)))
     return GQ_ERR_UNAVAILABLE;
-  return migrate (c, now_us, path, -1);
+  return migrate (c, GQ_NS_TO_US (now_ns), path, -1);
 }
 
 /* The server's preferred address is the one move that a server which
    forbids active migration allows (RFC 9000 section 18.2); its connection ID
    goes with it.  */
 int
-gq_conn_migrate_preferred (gq_conn *c, uint64_t now_us, const gq_path *path)
+gq_conn_migrate_preferred (gq_conn *c, uint64_t now_ns, const gq_path *path)
 {
   if (c->role != GQ_ROLE_CLIENT || !c->pref_offered)
     return GQ_ERR_UNAVAILABLE;
-  return migrate (c, now_us, path, 1);
+  return migrate (c, GQ_NS_TO_US (now_ns), path, 1);
 }

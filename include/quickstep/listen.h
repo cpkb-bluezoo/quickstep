@@ -89,13 +89,15 @@ enum gq_admit_action
 };
 
 /* ADDR is the client's address as opaque bytes (at most 64), bound into
-   tokens.  NOW_S is wall-clock seconds.  On GQ_ADMIT_REPLY, *REPLY_LEN
+   tokens.  NOW_NS is the time, as in every call of the library
+   (nanoseconds since the epoch); a token's age is taken from it.  On
+   GQ_ADMIT_REPLY, *REPLY_LEN
    bytes were written to OUT (capacity CAP, at least 1200 is plenty).  On
    GQ_ADMIT_ACCEPT, *ACCEPT is filled.  Returns the action, or a negative
    status for an internal failure.  DATA is not modified.  */
 int gq_quic_admit (const gq_token_keys *keys, const gq_admit_config *cfg,
                    const uint8_t *addr, size_t addr_len, const uint8_t *data,
-                   size_t len, uint64_t now_s, uint8_t *out, size_t cap,
+                   size_t len, uint64_t now_ns, uint8_t *out, size_t cap,
                    size_t *reply_len, gq_conn_accept *accept);
 
 #ifdef __cplusplus

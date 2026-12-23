@@ -462,9 +462,18 @@ how old it is.  @code{gq_trust_verify_chain} and @code{gq_dane_verify} take
 the time in seconds, and check the validity period of every certificate,
 including the anchor, against it.
 
-QUIC connections still take their time in microseconds and keep a separate
-@code{wall_seconds} hook for tokens; making them take this nanosecond time
-too is next.
+QUIC takes the same time.  Every @code{gq_conn_*} and @code{gq_endpoint_*}
+call that can change what is sent or when takes @var{now_ns} (and
+@code{gq_quic_admit} too, which ages its tokens by it), and the times handed
+back, @code{gq_conn_timeout} and @code{gq_endpoint_timeout}, are on the same
+clock, in nanoseconds, with 0 for no timer.  A connection keeps microseconds
+inside, which is finer than anything it measures, and converts at each call;
+a time passed in is truncated to the microsecond, and one handed back is a
+whole number of microseconds, so calling @code{gq_conn_on_timeout} with the
+time it returned always fires the timer.  There is no wall-clock hook: the
+age of a token and the validity of a certificate come from this time.  Round
+trip times and the other durations a connection reports
+(@code{gq_conn_get_stats}) are still in microseconds.
 
 @node Source layout
 @section Source layout
@@ -1612,8 +1621,8 @@ Ask for the next datagram to transmit; call until it yields none.
 When to call @code{gq_conn_on_timeout} next.
 @end table
 
-Time is a caller-supplied monotonic clock in microseconds, so tests run
-the same code under a simulated clock.  Application events (connected,
+Time is the caller's (@pxref{Time}): every call takes it in nanoseconds
+since the epoch, so tests run the same code under a simulated clock.  Application events (connected,
 stream opened, stream data, reset, stop sending, closed, connection ID
 issued and retired) reach the caller through callbacks that run inside
 the call that caused them.
@@ -2012,7 +2021,8 @@ no callback set, logging costs one pointer test where an event would be.
 The draft defines the events, their fields and their units, and leaves the
 serialization open.  This one is lines of text, for the standard Unix tools,
 and not JSON, so that nothing in the library writes or reads it.  An event
-is a time (microseconds, on the clock given to the connection), a name and
+is a time (microseconds since the epoch, from the time given to the
+connection), a name and
 the draft's fields flattened to @code{key=value}:
 
 @example

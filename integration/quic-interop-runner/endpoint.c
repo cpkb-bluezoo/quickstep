@@ -381,10 +381,7 @@ congestion_control_name (void)
 static uint64_t
 now_us (void)
 {
-  struct timespec ts;
-
-  clock_gettime (CLOCK_MONOTONIC, &ts);
-  return (uint64_t) ts.tv_sec * 1000000 + (uint64_t) ts.tv_nsec / 1000;
+  return integ_now_ns () / 1000;
 }
 
 static void
@@ -889,7 +886,7 @@ net_flush (gq_endpoint *ep, struct net *n)
       int ecn = GQ_ECN_NOT_ECT;
 
       memset (&to, 0, sizeof to);
-      if (gq_endpoint_send_ecn (ep, now_us (), out, sizeof out, &len, &to,
+      if (gq_endpoint_send_ecn (ep, INTEG_NS_OF_US (now_us ()), out, sizeof out, &len, &to,
                                 &ecn) != GQ_OK
           || len == 0)
         break;
@@ -916,7 +913,7 @@ net_service (gq_endpoint *ep, struct net *n, int ms)
 {
   static uint8_t buf[65536];
   struct pollfd pfd[2];
-  uint64_t t = gq_endpoint_timeout (ep), now = now_us ();
+  uint64_t t = INTEG_US_OF_NS (gq_endpoint_timeout (ep)), now = now_us ();
   int k, w, nfd = 1;
 
   if (t)
@@ -957,15 +954,15 @@ net_service (gq_endpoint *ep, struct net *n, int ms)
             path.local = w ? n->local2 : n->local;
             sa_to_addr ((struct sockaddr *) &from, &path.remote);
             if (ecn < 0)
-              gq_endpoint_recv (ep, now_us (), &path, buf, (size_t) got);
+              gq_endpoint_recv (ep, INTEG_NS_OF_US (now_us ()), &path, buf, (size_t) got);
             else
-              gq_endpoint_recv_ecn (ep, now_us (), &path, ecn, buf,
+              gq_endpoint_recv_ecn (ep, INTEG_NS_OF_US (now_us ()), &path, ecn, buf,
                                     (size_t) got);
           }
       }
-  t = gq_endpoint_timeout (ep);
+  t = INTEG_US_OF_NS (gq_endpoint_timeout (ep));
   if (t && t <= now_us ())
-    gq_endpoint_on_timeout (ep, now_us ());
+    gq_endpoint_on_timeout (ep, INTEG_NS_OF_US (now_us ()));
 }
 
 /* ---- Connections and their streams, for both roles ---- */
@@ -1294,7 +1291,7 @@ cli_preferred (void *u, const gq_preferred_address *pa)
     }
   np.local = n->local;
   sa_to_addr ((struct sockaddr *) &ss, &np.remote);
-  r = gq_conn_migrate_preferred (cs->c, now_us (), &np);
+  r = gq_conn_migrate_preferred (cs->c, INTEG_NS_OF_US (now_us ()), &np);
   say ("PREFERRED_ADDRESS %s\n", r == GQ_OK ? "migrating" : "not taken");
 }
 
@@ -1631,7 +1628,7 @@ client_pump (struct cs *cs)
   /* The keyupdate case: rekey once the transfer is under way.  The library
      refuses until the handshake is confirmed, so ask again until it takes.  */
   if (r->tc == TC_KEYUPDATE && !cs->updated && cs->received >= KEY_UPDATE_AFTER
-      && gq_conn_update_keys (cs->c, now_us ()) == GQ_OK)
+      && gq_conn_update_keys (cs->c, INTEG_NS_OF_US (now_us ())) == GQ_OK)
     {
       cs->updated = 1;
       say ("KEY_UPDATE\n");
@@ -1787,7 +1784,7 @@ client_session (struct run *r, const gq_trust *trust, size_t first,
     }
   set_events (&ev, cs);
   ev.stream_data = client_data;
-  if (gq_endpoint_connect (ep, now_us (), &tc, &cc, &path, &ev, &conn) != GQ_OK)
+  if (gq_endpoint_connect (ep, INTEG_NS_OF_US (now_us ()), &tc, &cc, &path, &ev, &conn) != GQ_OK)
     {
       fprintf (stderr, "cannot start a connection to %s\n", u->host);
       gq_endpoint_free (ep);
@@ -1818,7 +1815,7 @@ client_session (struct run *r, const gq_trust *trust, size_t first,
           if (!want_ticket || r->saved.have || now - wait_from > 3000000)
             {
               if (cs->c)
-                gq_conn_close (cs->c, now, 1, 0, "done");
+                gq_conn_close (cs->c, INTEG_NS_OF_US (now), 1, 0, "done");
               closing = 1;
               wait_from = now;
             }

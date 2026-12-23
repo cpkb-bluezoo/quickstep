@@ -73,8 +73,8 @@ typedef struct gq_endpoint_events
 
 typedef struct gq_endpoint_config
 {
-  /* Defaults for every connection (versions, limits, connection ID length,
-     wall clock).  The reset_token hook is the endpoint's.  */
+  /* Defaults for every connection (versions, limits, connection ID length).
+     The reset_token hook is the endpoint's.  */
   gq_conn_config conn;
   /* Serve with this TLS configuration (must outlive the endpoint); NULL for
      an endpoint that only connects.  */
@@ -120,7 +120,7 @@ void gq_endpoint_free (gq_endpoint *ep);
    defaults (NULL keeps them; its connection ID length is ignored).  PATH is
    where the server is (may be NULL if the first datagram received defines
    it).  The ClientHello is queued: call gq_endpoint_send.  */
-int gq_endpoint_connect (gq_endpoint *ep, uint64_t now_us,
+int gq_endpoint_connect (gq_endpoint *ep, uint64_t now_ns,
                          const gq_tls_config *tls, const gq_conn_config *conn,
                          const gq_path *path, const gq_conn_events *events,
                          gq_conn **out);
@@ -128,36 +128,37 @@ int gq_endpoint_connect (gq_endpoint *ep, uint64_t now_us,
 /* A datagram arrived on FROM (it is modified: packets are decrypted in
    place).  Returns GQ_OK whatever became of it; a negative status only for
    an internal failure.  */
-int gq_endpoint_recv (gq_endpoint *ep, uint64_t now_us, const gq_path *from,
+int gq_endpoint_recv (gq_endpoint *ep, uint64_t now_ns, const gq_path *from,
                       uint8_t *data, size_t len);
 
 /* As gq_endpoint_recv, with the ECN field of the datagram (a gq_ecn; see
    gq_conn_recv_ecn).  GQ_ERR_INVAL if it is not one.  */
-int gq_endpoint_recv_ecn (gq_endpoint *ep, uint64_t now_us, const gq_path *from,
+int gq_endpoint_recv_ecn (gq_endpoint *ep, uint64_t now_ns, const gq_path *from,
                           int ecn, uint8_t *data, size_t len);
 
 /* The next datagram to transmit into OUT (CAP at least 2048) for path *TO;
    *LEN is 0 when there is none.  Datagrams the endpoint itself answers with
    (Version Negotiation, Retry, stateless reset) come first, then those of
    connections in turn.  */
-int gq_endpoint_send (gq_endpoint *ep, uint64_t now_us, uint8_t *out,
+int gq_endpoint_send (gq_endpoint *ep, uint64_t now_ns, uint8_t *out,
                       size_t cap, size_t *len, gq_path *to);
 
 /* As gq_endpoint_send, and *ECN is the ECN field to give the datagram (see
    gq_conn_send_ecn): what the endpoint answers by itself is never marked.  */
-int gq_endpoint_send_ecn (gq_endpoint *ep, uint64_t now_us, uint8_t *out,
+int gq_endpoint_send_ecn (gq_endpoint *ep, uint64_t now_ns, uint8_t *out,
                           size_t cap, size_t *len, gq_path *to, int *ecn);
 
-/* When to call gq_endpoint_on_timeout next; 0 if no timer is armed.  */
+/* When to call gq_endpoint_on_timeout next (nanoseconds, on the clock of
+   the calls); 0 if no timer is armed.  */
 uint64_t gq_endpoint_timeout (gq_endpoint *ep);
-void gq_endpoint_on_timeout (gq_endpoint *ep, uint64_t now_us);
+void gq_endpoint_on_timeout (gq_endpoint *ep, uint64_t now_ns);
 
 size_t gq_endpoint_connections (const gq_endpoint *ep);
 
 /* Close every connection (CONNECTION_CLOSE); they linger in their closing
    period and are freed as they finish.  New connections are refused
    afterwards.  */
-void gq_endpoint_close (gq_endpoint *ep, uint64_t now_us, int application,
+void gq_endpoint_close (gq_endpoint *ep, uint64_t now_ns, int application,
                         uint64_t error, const char *reason);
 
 /* Replace the token key (Retry and NEW_TOKEN); tokens from before still

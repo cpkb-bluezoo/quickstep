@@ -22,7 +22,6 @@
 
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 #include "conn_int.h"
 
@@ -265,9 +264,7 @@ conn_imm_on_timeout (gq_conn *c, uint64_t now)
 uint64_t
 conn_wall_seconds (const gq_conn *c)
 {
-  if (c->cfg.wall_seconds)
-    return c->cfg.wall_seconds (c->cfg.wall_user);
-  return (uint64_t) time (NULL);
+  return c->now / 1000000;
 }
 
 static int
@@ -361,9 +358,10 @@ conn_reset_token_live (const gq_conn *c, const uint8_t *token)
 }
 
 int
-gq_conn_stateless_reset (gq_conn *c, uint64_t now_us,
+gq_conn_stateless_reset (gq_conn *c, uint64_t now_ns,
                          const uint8_t token[GQ_RESET_TOKEN_LEN])
 {
+  uint64_t now_us = GQ_NS_TO_US (now_ns);
   gq_conn_close_info info;
 
   if (token == NULL || !conn_reset_token_live (c, token))
@@ -557,9 +555,10 @@ conn_fail (gq_conn *c, uint64_t code, const char *reason)
 }
 
 int
-gq_conn_close (gq_conn *c, uint64_t now_us, int application, uint64_t error,
+gq_conn_close (gq_conn *c, uint64_t now_ns, int application, uint64_t error,
                const char *reason)
 {
+  uint64_t now_us = GQ_NS_TO_US (now_ns);
   gq_conn_close_info info;
   size_t n = reason ? strlen (reason) : 0;
 
@@ -1496,14 +1495,14 @@ client_setup (gq_conn *c, int use_token)
   make_sink (c, &sink);
   r = gq_tls_client_new (&c->tls, &c->ctls, &sink);
   if (r == GQ_OK)
-    r = gq_tls_start (c->tls, conn_wall_seconds (c) * 1000000000u);
+    r = gq_tls_start (c->tls, GQ_US_TO_NS (c->now));
   return r;
 }
 
 int
 gq_conn_client_new (gq_conn **out, const gq_conn_config *config,
                     const gq_tls_config *tls, const gq_conn_events *events,
-                    uint64_t now_us)
+                    uint64_t now_ns)
 {
   gq_conn *c;
   int r;
@@ -1511,7 +1510,7 @@ gq_conn_client_new (gq_conn **out, const gq_conn_config *config,
   if (out == NULL || tls == NULL || tls->n_alpn == 0)
     return GQ_ERR_INVAL;
   *out = NULL;
-  c = conn_alloc (GQ_ROLE_CLIENT, config, events, now_us, NULL);
+  c = conn_alloc (GQ_ROLE_CLIENT, config, events, GQ_NS_TO_US (now_ns), NULL);
   if (c == NULL)
     return GQ_ERR_NOMEM;
   if (!gq_version_supported (c->version))
@@ -1626,7 +1625,7 @@ conn_abandon (gq_conn *c, uint64_t error, const char *reason)
 int
 gq_conn_server_accept (gq_conn **out, const gq_conn_config *config,
                        const gq_tls_server_config *tls,
-                       const gq_conn_events *events, uint64_t now_us,
+                       const gq_conn_events *events, uint64_t now_ns,
                        const gq_conn_accept *acc)
 {
   gq_conn *c;
@@ -1634,7 +1633,7 @@ gq_conn_server_accept (gq_conn **out, const gq_conn_config *config,
   if (out == NULL || tls == NULL || tls->n_alpn == 0)
     return GQ_ERR_INVAL;
   *out = NULL;
-  c = conn_alloc (GQ_ROLE_SERVER, config, events, now_us,
+  c = conn_alloc (GQ_ROLE_SERVER, config, events, GQ_NS_TO_US (now_ns),
                   acc && acc->retry_scid.len ? &acc->retry_scid : NULL);
   if (c == NULL)
     return GQ_ERR_NOMEM;
@@ -1667,9 +1666,9 @@ gq_conn_server_accept (gq_conn **out, const gq_conn_config *config,
 int
 gq_conn_server_new (gq_conn **out, const gq_conn_config *config,
                     const gq_tls_server_config *tls,
-                    const gq_conn_events *events, uint64_t now_us)
+                    const gq_conn_events *events, uint64_t now_ns)
 {
-  return gq_conn_server_accept (out, config, tls, events, now_us, NULL);
+  return gq_conn_server_accept (out, config, tls, events, now_ns, NULL);
 }
 
 /* Server: trial Initial keys before the packet is authenticated.  */
@@ -1919,32 +1918,33 @@ recv_datagram (gq_conn *c, uint64_t now_us, const gq_path *from, int ecn,
 }
 
 int
-gq_conn_recv_ecn (gq_conn *c, uint64_t now_us, const gq_path *from, int ecn,
+gq_conn_recv_ecn (gq_conn *c, uint64_t now_ns, const gq_path *from, int ecn,
                   uint8_t *data, size_t len)
 {
   if (ecn < GQ_ECN_NOT_ECT || ecn > GQ_ECN_CE)
     return GQ_ERR_INVAL;
-  return recv_datagram (c, now_us, from, ecn, data, len);
+  return recv_datagram (c, GQ_NS_TO_US (now_ns), from, ecn, data, len);
 }
 
 int
-gq_conn_recv_path (gq_conn *c, uint64_t now_us, const gq_path *from,
+gq_conn_recv_path (gq_conn *c, uint64_t now_ns, const gq_path *from,
                    uint8_t *data, size_t len)
 {
-  return recv_datagram (c, now_us, from, -1, data, len);
+  return recv_datagram (c, GQ_NS_TO_US (now_ns), from, -1, data, len);
 }
 
 
 int
-gq_conn_recv (gq_conn *c, uint64_t now_us, uint8_t *data, size_t len)
+gq_conn_recv (gq_conn *c, uint64_t now_ns, uint8_t *data, size_t len)
 {
-  return gq_conn_recv_path (c, now_us, NULL, data, len);
+  return gq_conn_recv_path (c, now_ns, NULL, data, len);
 }
 
 int
-gq_conn_send_path (gq_conn *c, uint64_t now_us, uint8_t *out, size_t cap,
+gq_conn_send_path (gq_conn *c, uint64_t now_ns, uint8_t *out, size_t cap,
                    size_t *len, gq_path *to)
 {
+  uint64_t now_us = GQ_NS_TO_US (now_ns);
   int r;
 
   *len = 0;
@@ -1962,28 +1962,29 @@ gq_conn_send_path (gq_conn *c, uint64_t now_us, uint8_t *out, size_t cap,
 }
 
 int
-gq_conn_send_ecn (gq_conn *c, uint64_t now_us, uint8_t *out, size_t cap,
+gq_conn_send_ecn (gq_conn *c, uint64_t now_ns, uint8_t *out, size_t cap,
                   size_t *len, gq_path *to, int *ecn)
 {
   int r;
 
   c->tx_ecn_ok = 1;
   c->tx_ecn = GQ_ECN_NOT_ECT;
-  r = gq_conn_send_path (c, now_us, out, cap, len, to);
+  r = gq_conn_send_path (c, now_ns, out, cap, len, to);
   c->tx_ecn_ok = 0;
   *ecn = *len ? c->tx_ecn : GQ_ECN_NOT_ECT;
   return r;
 }
 
 int
-gq_conn_send (gq_conn *c, uint64_t now_us, uint8_t *out, size_t cap,
+gq_conn_send (gq_conn *c, uint64_t now_ns, uint8_t *out, size_t cap,
               size_t *len)
 {
-  return gq_conn_send_path (c, now_us, out, cap, len, NULL);
+  return gq_conn_send_path (c, now_ns, out, cap, len, NULL);
 }
 
-uint64_t
-gq_conn_timeout (const gq_conn *c)
+/* When the next timer is due, in microseconds, or 0.  */
+static uint64_t
+conn_timeout_us (const gq_conn *c)
 {
   uint64_t t = 0;
   int i;
@@ -2007,9 +2008,16 @@ gq_conn_timeout (const gq_conn *c)
   return t;
 }
 
-void
-gq_conn_on_timeout (gq_conn *c, uint64_t now_us)
+uint64_t
+gq_conn_timeout (const gq_conn *c)
 {
+  return GQ_US_TO_NS (conn_timeout_us (c));
+}
+
+void
+gq_conn_on_timeout (gq_conn *c, uint64_t now_ns)
+{
+  uint64_t now_us = GQ_NS_TO_US (now_ns);
   int i;
 
   c->now = now_us;

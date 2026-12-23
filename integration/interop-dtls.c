@@ -91,21 +91,21 @@ struct state
   uint32_t rng;
 };
 
-#define D_START(s, now) gq_dtlsauto_start ((s)->d, now)
-#define D_RECEIVE(s, b, n, now) gq_dtlsauto_receive ((s)->d, b, n, now)
+/* The program's times are milliseconds of the real-time clock, and the
+   library takes nanoseconds.  */
+#define MS_NS(ms) ((ms) * UINT64_C (1000000))
+#define D_START(s, now) gq_dtlsauto_start ((s)->d, MS_NS (now))
+#define D_RECEIVE(s, b, n, now) gq_dtlsauto_receive ((s)->d, b, n, MS_NS (now))
 #define D_SEND(s, b, n) gq_dtlsauto_send ((s)->d, b, n)
 #define D_CLOSE(s) gq_dtlsauto_close ((s)->d)
 #define D_FREE(s) gq_dtlsauto_free ((s)->d)
-#define D_DEADLINE(s) gq_dtlsauto_deadline ((s)->d)
-#define D_TIMEOUT(s, now) gq_dtlsauto_timeout ((s)->d, now)
+#define D_DEADLINE(s) (gq_dtlsauto_deadline ((s)->d) / UINT64_C (1000000))
+#define D_TIMEOUT(s, now) gq_dtlsauto_timeout ((s)->d, MS_NS (now))
 
 static uint64_t
 now_ms (void)
 {
-  struct timespec ts;
-
-  clock_gettime (CLOCK_MONOTONIC, &ts);
-  return (uint64_t) ts.tv_sec * 1000 + (uint64_t) ts.tv_nsec / 1000000;
+  return integ_now_ns () / 1000000;
 }
 
 /* Deterministic loss.  */

@@ -59,8 +59,8 @@
        frames.1.frame_type=stream frames.1.stream_id=0 frames.1.fin=true
        frames.1.raw.length=1200
 
-   (all on one line).  The time is microseconds on the clock the caller gives
-   the connection.  The name is the draft's, with its namespace.
+   (all on one line).  The time is microseconds since the epoch, from the time the
+   caller gives the connection.  The name is the draft's, with its namespace.
 
    The fields are the members of the event's data in the draft, flattened:
 

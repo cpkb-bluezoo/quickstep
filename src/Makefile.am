@@ -34,6 +34,7 @@ libquickstep_la_SOURCES = \
   qlog.c \
   conn_qlog.c \
   qlog.h \
+  timeconv.h \
   backend.h \
   crypto.c \
   crypto_int.h \

@@ -101,10 +101,7 @@ struct app
 static uint64_t
 now_us (void)
 {
-  struct timespec ts;
-
-  clock_gettime (CLOCK_MONOTONIC, &ts);
-  return (uint64_t) ts.tv_sec * 1000000 + (uint64_t) ts.tv_nsec / 1000;
+  return integ_now_ns () / 1000;
 }
 
 static struct xfer *
@@ -502,7 +499,7 @@ flush_out (struct app *a)
       int i, fd = a->fds[0];
 
       memset (&to, 0, sizeof to);
-      if (gq_conn_send_path (a->c, now_us (), buf, sizeof buf, &len, &to)
+      if (gq_conn_send_path (a->c, INTEG_NS_OF_US (now_us ()), buf, sizeof buf, &len, &to)
           != GQ_OK || len == 0)
         break;
       if (lose (a))
@@ -521,7 +518,7 @@ flush_out (struct app *a)
       if (sendto (fd, buf, len, 0, (struct sockaddr *) &dest, dl) < 0)
         {
           if (errno == EMSGSIZE)
-            gq_conn_send_too_big (a->c, now_us (), len);
+            gq_conn_send_too_big (a->c, INTEG_NS_OF_US (now_us ()), len);
           else if (errno != EAGAIN && errno != ENOBUFS)
             break;
         }
@@ -542,7 +539,7 @@ try_migrate (struct app *a)
     return;
   np.local = a->laddr[1];
   to_addr (&a->peer, &np.remote);
-  if (gq_conn_migrate (a->c, now_us (), &np) == GQ_OK)
+  if (gq_conn_migrate (a->c, INTEG_NS_OF_US (now_us ()), &np) == GQ_OK)
     a->mig_done = 1;
   else
     {
@@ -568,8 +565,8 @@ static int
 new_conn (struct app *a, struct cfgs *g)
 {
   if (a->server)
-    return gq_conn_server_new (&a->c, &a->cfg, &g->sc, &a->ev, now_us ());
-  return gq_conn_client_new (&a->c, &a->cfg, &g->cc, &a->ev, now_us ());
+    return gq_conn_server_new (&a->c, &a->cfg, &g->sc, &a->ev, INTEG_NS_OF_US (now_us ()));
+  return gq_conn_client_new (&a->c, &a->cfg, &g->cc, &a->ev, INTEG_NS_OF_US (now_us ()));
 }
 
 /* Run until the connection is done or something completes.  */
@@ -591,7 +588,7 @@ loop (struct app *a, struct cfgs *g, int timeout_s, int one_shot)
           try_migrate (a);
           pump (a);
           flush_out (a);
-          t = gq_conn_timeout (a->c);
+          t = INTEG_US_OF_NS (gq_conn_timeout (a->c));
           if (t)
             wait_ms = t > now ? (int) ((t - now + 999) / 1000) : 0;
           if (wait_ms > 100)
@@ -603,7 +600,7 @@ loop (struct app *a, struct cfgs *g, int timeout_s, int one_shot)
         {
           /* Everything arrived: close politely and let the peer see it.  */
           if (a->c && gq_conn_state (a->c) < GQ_CONN_CLOSING)
-            gq_conn_close (a->c, now, 1, 0, "done");
+            gq_conn_close (a->c, INTEG_NS_OF_US (now), 1, 0, "done");
           flush_out (a);
           return 0;
         }
@@ -636,7 +633,7 @@ loop (struct app *a, struct cfgs *g, int timeout_s, int one_shot)
                 {
                   gq_conn_stats st;
 
-                  gq_conn_recv_path (a->c, now_us (), &rpath, buf, (size_t) n);
+                  gq_conn_recv_path (a->c, INTEG_NS_OF_US (now_us ()), &rpath, buf, (size_t) n);
                   if (getenv ("GQ_DEBUG"))
                     {
                       gq_conn_get_stats (a->c, &st);
@@ -646,7 +643,7 @@ loop (struct app *a, struct cfgs *g, int timeout_s, int one_shot)
             }
         }
       if (a->c)
-        gq_conn_on_timeout (a->c, now_us ());
+        gq_conn_on_timeout (a->c, INTEG_NS_OF_US (now_us ()));
       if (a->closed && a->c && gq_conn_state (a->c) == GQ_CONN_DONE)
         return one_shot ? 0 : 0;
     }
@@ -757,7 +754,7 @@ serve (struct app *tmpl, struct cfgs *g, int timeout_s, int max_conns)
 
       for (ca = sv.conns; ca; ca = ca->next)
         pump (ca);
-      while (gq_endpoint_send (ep, now, out, sizeof out, &len, &to) == GQ_OK
+      while (gq_endpoint_send (ep, INTEG_NS_OF_US (now), out, sizeof out, &len, &to) == GQ_OK
              && len)
         {
           struct sockaddr_storage dest;
@@ -776,16 +773,16 @@ serve (struct app *tmpl, struct cfgs *g, int timeout_s, int max_conns)
           gq_endpoint_free (ep);
           return 2;
         }
-      t = gq_endpoint_timeout (ep);
+      t = INTEG_US_OF_NS (gq_endpoint_timeout (ep));
       if (t)
         wait_ms = t > now ? (int) ((t - now + 999) / 1000) : 0;
       if (wait_ms > 50)
         wait_ms = 50;
       n = wait_datagram (tmpl, wait_ms, buf, sizeof buf, &from, &fl, &rp);
       if (n > 0 && !lose (tmpl))
-        gq_endpoint_recv (ep, now_us (), &rp, buf, (size_t) n);
-      if ((t = gq_endpoint_timeout (ep)) != 0 && t <= now_us ())
-        gq_endpoint_on_timeout (ep, now_us ());
+        gq_endpoint_recv (ep, INTEG_NS_OF_US (now_us ()), &rp, buf, (size_t) n);
+      if ((t = INTEG_US_OF_NS (gq_endpoint_timeout (ep))) != 0 && t <= now_us ())
+        gq_endpoint_on_timeout (ep, INTEG_NS_OF_US (now_us ()));
     }
   gq_endpoint_free (ep);
   return 0;
@@ -1024,7 +1021,7 @@ main (int argc, char **argv)
                 x->out = fopen (op, "wb");
                 opened++;
                 if (a.key_update && opened == npaths / 2 + 1)
-                  gq_conn_update_keys (a.c, now_us ());
+                  gq_conn_update_keys (a.c, INTEG_NS_OF_US (now_us ()));
                 continue;
               }
             try_migrate (&a);
@@ -1036,9 +1033,9 @@ main (int argc, char **argv)
                                          &rp);
 
               if (n > 0 && !lose (&a))
-                gq_conn_recv_path (a.c, now_us (), &rp, buf, (size_t) n);
+                gq_conn_recv_path (a.c, INTEG_NS_OF_US (now_us ()), &rp, buf, (size_t) n);
             }
-            gq_conn_on_timeout (a.c, now_us ());
+            gq_conn_on_timeout (a.c, INTEG_NS_OF_US (now_us ()));
             if (gq_conn_state (a.c) >= GQ_CONN_CLOSING)
               break;
           }
@@ -1054,7 +1051,7 @@ main (int argc, char **argv)
             {
               flush_out (&a);
               usleep (10000);
-              gq_conn_on_timeout (a.c, now_us ());
+              gq_conn_on_timeout (a.c, INTEG_NS_OF_US (now_us ()));
             }
         }
       for (k = 0; k < a.nx; k++)

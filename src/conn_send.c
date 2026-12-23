@@ -1251,7 +1251,7 @@ finish_datagram (gq_conn *c, uint64_t now, pk **pks, const uint64_t *pns,
      (RFC 9001 section 6.1); an endpoint that only acknowledges has sent
      nothing to be acknowledged, so it asks for one.  */
   if (c->sp[SP_APP].next_pn - c->w_first_pn > c->cfg.key_update_packets
-      && gq_conn_update_keys (c, now) != GQ_OK && !c->w_phase_acked
+      && gq_conn_update_keys (c, GQ_US_TO_NS (now)) != GQ_OK && !c->w_phase_acked
       && c->w_phase == c->r_phase && c->handshake_confirmed
       && !c->phase_ping_sent)
     c->phase_ping = 1;

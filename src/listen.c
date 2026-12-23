@@ -80,9 +80,10 @@ build_invalid_token (const gq_long_header *h, uint8_t *out, size_t cap,
 int
 gq_quic_admit (const gq_token_keys *keys, const gq_admit_config *cfg,
                const uint8_t *addr, size_t addr_len, const uint8_t *data,
-               size_t len, uint64_t now_s, uint8_t *out, size_t cap,
+               size_t len, uint64_t now_ns, uint8_t *out, size_t cap,
                size_t *reply_len, gq_conn_accept *acc)
 {
+  uint64_t now_s = now_ns / 1000000000u;
   gq_long_header h;
   gq_token_info info;
   uint32_t retry_life = cfg && cfg->retry_lifetime_s ? cfg->retry_lifetime_s

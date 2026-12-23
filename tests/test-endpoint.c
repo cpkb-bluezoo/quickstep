@@ -300,7 +300,7 @@ ev_preferred (void *u, const gq_preferred_address *pa)
     return;
   np.local = a->node->addr;
   np.remote = a->node->net->addr2;
-  a->pref_take = gq_conn_migrate_preferred (a->c, a->node->net->now, &np)
+  a->pref_take = gq_conn_migrate_preferred (a->c, tst_us_ns (a->node->net->now), &np)
                  == GQ_OK ? 0 : -1;
 }
 
@@ -589,7 +589,7 @@ flush (struct net *net)
         {
           memset (&to, 0, sizeof to);
           ecn = -1;
-          CHECK_EQ (gq_endpoint_send_ecn (n->ep, net->now, buf, sizeof buf,
+          CHECK_EQ (gq_endpoint_send_ecn (n->ep, tst_us_ns (net->now), buf, sizeof buf,
                                           &len, &to, &ecn), GQ_OK);
           if (len == 0)
             break;
@@ -621,7 +621,7 @@ run (struct net *net, int (*done) (struct net *), uint64_t budget)
       for (i = 0; i < MAXNODES; i++)
         if (net->node[i].ep)
           {
-            uint64_t tt = gq_endpoint_timeout (net->node[i].ep);
+            uint64_t tt = tst_ns_us (gq_endpoint_timeout (net->node[i].ep));
 
             if (tt && (t == 0 || tt < t))
               t = tt;
@@ -642,17 +642,17 @@ run (struct net *net, int (*done) (struct net *), uint64_t budget)
                    (size_t) (net->nq - best - 1) * sizeof net->q[0]);
           net->nq--;
           if (net->node[p.to].ep)
-            gq_endpoint_recv_ecn (net->node[p.to].ep, net->now, &p.from,
+            gq_endpoint_recv_ecn (net->node[p.to].ep, tst_us_ns (net->now), &p.from,
                                   p.ecn, p.d, p.len);
           continue;
         }
       for (i = 0; i < MAXNODES; i++)
         if (net->node[i].ep)
           {
-            uint64_t tt = gq_endpoint_timeout (net->node[i].ep);
+            uint64_t tt = tst_ns_us (gq_endpoint_timeout (net->node[i].ep));
 
             if (tt && tt <= net->now)
-              gq_endpoint_on_timeout (net->node[i].ep, net->now);
+              gq_endpoint_on_timeout (net->node[i].ep, tst_us_ns (net->now));
           }
     }
   return done ? done (net) : 0;
@@ -679,12 +679,6 @@ setup_tls (void)
   scfg.n_alpn = 1;
 }
 
-static uint64_t
-sim_wall (void *u)
-{
-  /* From the real date, since the certificates are made relative to it.  */
-  return tst_now_s () + ((struct net *) u)->now / 1000000;
-}
 
 static struct net *
 net_new (const gq_endpoint_config *server_cfg, uint32_t seed,
@@ -694,7 +688,7 @@ net_new (const gq_endpoint_config *server_cfg, uint32_t seed,
   gq_endpoint_config sc, cc;
   gq_endpoint_events se, ce;
 
-  net->now = 1000000;
+  net->now = tst_now_us () + 1000000;
   net->latency = 10000;
   net->rng = seed;
   net->node[0].net = net->node[1].net = net->node[2].net = net;
@@ -707,8 +701,6 @@ net_new (const gq_endpoint_config *server_cfg, uint32_t seed,
   if (server_cfg)
     sc = *server_cfg;
   sc.server = &scfg;
-  sc.conn.wall_seconds = sim_wall;
-  sc.conn.wall_user = net;
   sc.conn.qlog = esink_cb;
   sc.conn.qlog_user = &net->qs[0];
   memset (&se, 0, sizeof se);
@@ -718,8 +710,6 @@ net_new (const gq_endpoint_config *server_cfg, uint32_t seed,
   se.done = ep_done;
   CHECK_EQ (gq_endpoint_new (&net->node[0].ep, &sc, &se), GQ_OK);
   memset (&cc, 0, sizeof cc);
-  cc.conn.wall_seconds = sim_wall;
-  cc.conn.wall_user = net;
   cc.conn.qlog = esink_cb;
   cc.conn.qlog_user = &net->qs[1];
   memset (&ce, 0, sizeof ce);
@@ -780,7 +770,7 @@ client_conn (struct net *net, int node, const gq_conn_config *cfg)
         }
       cfg = &own;
     }
-  r = gq_endpoint_connect (n->ep, net->now, &ccfg, cfg, &path, &ev, &a->c);
+  r = gq_endpoint_connect (n->ep, tst_us_ns (net->now), &ccfg, cfg, &path, &ev, &a->c);
   CHECK_EQ (r, GQ_OK);
   return a;
 }
@@ -875,7 +865,7 @@ run_early_data (int reorder, int limit, int expect_early)
   path.local = net->node[1].addr;
   path.remote = net->node[0].addr;
   net->early_first = reorder;
-  CHECK_EQ (gq_endpoint_connect (net->node[1].ep, net->now, &tls2, &cc, &path,
+  CHECK_EQ (gq_endpoint_connect (net->node[1].ep, tst_us_ns (net->now), &tls2, &cc, &path,
                                  &ev, &b->c), GQ_OK);
   {
     uint64_t id;
@@ -934,12 +924,12 @@ test_many_connections (void)
   for (i = 0; i < net->node[1].napp; i++)
     CHECK_EQ (net->node[1].app[i].closed, 0);
   /* Everyone closes politely; the endpoints end up empty.  */
-  gq_endpoint_close (net->node[1].ep, net->now, 1, 0, "bye");
-  gq_endpoint_close (net->node[2].ep, net->now, 1, 0, "bye");
+  gq_endpoint_close (net->node[1].ep, tst_us_ns (net->now), 1, 0, "bye");
+  gq_endpoint_close (net->node[2].ep, tst_us_ns (net->now), 1, 0, "bye");
   run (net, NULL, 30000000);
   CHECK_EQ (gq_endpoint_connections (net->node[0].ep), 0);
   CHECK_EQ (gq_endpoint_connections (net->node[1].ep), 0);
-  CHECK_EQ (gq_endpoint_timeout (net->node[0].ep), 0);
+  CHECK_EQ (tst_ns_us (gq_endpoint_timeout (net->node[0].ep)), 0);
   net_free (net);
 }
 
@@ -1046,8 +1036,6 @@ test_preferred_address (void)
   se.accept = ep_refuse;
   sc.server = &scfg;
   sc.conn.preferred_address = NULL;
-  sc.conn.wall_seconds = sim_wall;
-  sc.conn.wall_user = net;
   sc.conn.qlog = esink_cb;
   sc.conn.qlog_user = &net->qs[0];
   net->node[0].ep = NULL;
@@ -1182,8 +1170,6 @@ test_stateless_reset (void)
   se.user = &net->node[0];
   se.accept = ep_refuse;
   sc.server = &scfg;
-  sc.conn.wall_seconds = sim_wall;
-  sc.conn.wall_user = net;
   sc.conn.qlog = esink_cb;
   sc.conn.qlog_user = &net->qs[0];
   net->node[0].ep = NULL;
@@ -1232,9 +1218,9 @@ test_stateless_reset (void)
       {
         memset (pkt, 0x40 | i, sizeof pkt);
         pkt[0] = 0x40;
-        gq_endpoint_recv (net->node[0].ep, net->now, &from, pkt, sizeof pkt);
+        gq_endpoint_recv (net->node[0].ep, tst_us_ns (net->now), &from, pkt, sizeof pkt);
       }
-    while (gq_endpoint_send (net->node[0].ep, net->now, out, sizeof out, &len,
+    while (gq_endpoint_send (net->node[0].ep, tst_us_ns (net->now), out, sizeof out, &len,
                              &to) == GQ_OK && len)
       {
         CHECK (len < sizeof pkt && len >= 21);	/* Smaller than the trigger.  */
@@ -1248,15 +1234,15 @@ test_stateless_reset (void)
                           "header.packet_type=stateless_reset"), 3);
     /* The window moves on.  */
     net->now += 1500000;
-    gq_endpoint_recv (net->node[0].ep, net->now, &from, pkt, sizeof pkt);
-    CHECK (gq_endpoint_send (net->node[0].ep, net->now, out, sizeof out, &len,
+    gq_endpoint_recv (net->node[0].ep, tst_us_ns (net->now), &from, pkt, sizeof pkt);
+    CHECK (gq_endpoint_send (net->node[0].ep, tst_us_ns (net->now), out, sizeof out, &len,
                              &to) == GQ_OK && len > 0);
     /* Too small to answer, and garbage of every shape, is ignored.  */
     for (i = 1; i < 60; i++)
       {
         memset (pkt, 0x55, sizeof pkt);
         pkt[0] = (uint8_t) (i & 1 ? 0xc0 : 0x00);
-        gq_endpoint_recv (net->node[0].ep, net->now, &from, pkt, (size_t) i);
+        gq_endpoint_recv (net->node[0].ep, tst_us_ns (net->now), &from, pkt, (size_t) i);
       }
   }
   net_free (net);
@@ -1318,7 +1304,7 @@ test_idle_timeouts (void)
   CHECK_EQ (gq_endpoint_connections (net->node[1].ep)
             + gq_endpoint_connections (net->node[2].ep), 0);
   CHECK_EQ (gq_endpoint_connections (net->node[0].ep), 0);
-  CHECK_EQ (gq_endpoint_timeout (net->node[0].ep), 0);
+  CHECK_EQ (tst_ns_us (gq_endpoint_timeout (net->node[0].ep)), 0);
   net_free (net);
 }
 
@@ -1338,7 +1324,7 @@ test_late_initial (void)
   CHECK (run (net, all_clients_done, 60000000));
   CHECK (net->late_len >= 1200);
   CHECK_EQ (net->node[0].accepted, 1);
-  gq_conn_close (a->c, net->now, 1, 0, "done");
+  gq_conn_close (a->c, tst_us_ns (net->now), 1, 0, "done");
   for (i = 0; i < 20 && gq_endpoint_connections (net->node[0].ep); i++)
     run (net, NULL, 500000);
   CHECK_EQ (gq_endpoint_connections (net->node[0].ep), 0);
@@ -1346,7 +1332,7 @@ test_late_initial (void)
   memset (&from, 0, sizeof from);
   from.local = net->node[0].addr;
   from.remote = net->node[1].ext;
-  gq_endpoint_recv (net->node[0].ep, net->now, &from, net->late,
+  gq_endpoint_recv (net->node[0].ep, tst_us_ns (net->now), &from, net->late,
                     net->late_len);
   CHECK_EQ (net->node[0].accepted, accepted);
   CHECK_EQ (gq_endpoint_connections (net->node[0].ep), 0);
@@ -1403,12 +1389,12 @@ test_undecryptable_initial_is_forgotten (void)
   from.local = net->node[0].addr;
   from.remote = net->node[1].ext;
   garbage_initial (dg, 0);
-  gq_endpoint_recv (net->node[0].ep, net->now, &from, dg, sizeof dg);
+  gq_endpoint_recv (net->node[0].ep, tst_us_ns (net->now), &from, dg, sizeof dg);
   CHECK_EQ (gq_endpoint_connections (net->node[0].ep), 0);
   for (i = 1; i < 20; i++)
     {
       garbage_initial (dg, i);
-      gq_endpoint_recv (net->node[0].ep, net->now, &from, dg, sizeof dg);
+      gq_endpoint_recv (net->node[0].ep, tst_us_ns (net->now), &from, dg, sizeof dg);
     }
   CHECK_EQ (gq_endpoint_connections (net->node[0].ep), 0);
   /* A real client is still served.  */
@@ -1460,12 +1446,12 @@ hand_over (gq_endpoint *from, gq_endpoint *to, uint64_t now)
 
   for (;;)
     {
-      if (gq_endpoint_send (from, now, d, sizeof d, &l, &via) != GQ_OK
+      if (gq_endpoint_send (from, tst_us_ns (now), d, sizeof d, &l, &via) != GQ_OK
           || l == 0)
         break;
       back.local = via.remote;
       back.remote = via.local;
-      gq_endpoint_recv (to, now, &back, d, l);
+      gq_endpoint_recv (to, tst_us_ns (now), &back, d, l);
     }
 }
 
@@ -1600,7 +1586,6 @@ test_client_endpoint_asks_for_ordinary_randomness (void)
       return;
     }
   memset (&cc, 0, sizeof cc);
-  cc.conn.wall_seconds = sim_wall;
   memset (&ce, 0, sizeof ce);
   CHECK_EQ (gq_endpoint_new (&ep, &cc, &ce), GQ_OK);
   CHECK (tst_rnd_stat ("getlvl2=", 0, &after));

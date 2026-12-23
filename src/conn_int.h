@@ -35,6 +35,7 @@
 #include "cc.h"
 #include "rate.h"
 #include "qlog.h"
+#include "timeconv.h"
 
 enum { SP_INITIAL, SP_HANDSHAKE, SP_APP, N_SPACES };
 
