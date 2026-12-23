@@ -181,10 +181,12 @@ no_credentials (void *u, const char *name)
   return NULL;			/* A full handshake cannot be served.  */
 }
 
-/* Feed the RFC ClientHello to a server that finds the RFC's PSK.  */
+/* Feed the RFC ClientHello to a server that finds the RFC's PSK, whose list
+   of signature schemes is SIGS (NULL: the default).  */
 static int
-run_server (struct lookup *lk, const uint8_t *ch, size_t n, struct log *lg,
-            const uint16_t *suites, size_t n_suites, gq_tls **out)
+run_server_sigs (struct lookup *lk, const uint8_t *ch, size_t n,
+                 struct log *lg, const uint16_t *suites, size_t n_suites,
+                 const uint16_t *sigs, size_t n_sigs, gq_tls **out)
 {
   gq_tls *t;
   gq_tls_server_config cfg;
@@ -200,6 +202,8 @@ run_server (struct lookup *lk, const uint8_t *ch, size_t n, struct log *lg,
   cfg.psk_user = lk;
   cfg.suites = suites;
   cfg.n_suites = n_suites;
+  cfg.sigschemes = sigs;
+  cfg.n_sigschemes = n_sigs;
   sink.user = lg;
   sink.send = l_send;
   sink.secret = l_secret;
@@ -214,6 +218,13 @@ run_server (struct lookup *lk, const uint8_t *ch, size_t n, struct log *lg,
   else
     gq_tls_free (t);
   return r;
+}
+
+static int
+run_server (struct lookup *lk, const uint8_t *ch, size_t n, struct log *lg,
+            const uint16_t *suites, size_t n_suites, gq_tls **out)
+{
+  return run_server_sigs (lk, ch, n, lg, suites, n_suites, NULL, 0, out);
 }
 
 struct types
@@ -231,6 +242,91 @@ collect_type (void *u, unsigned type, gq_slice m, gq_slice b)
   if (ty->n < 8)
     ty->t[ty->n++] = type;
   return 0;
+}
+
+static int
+accept_peer (void *u, const gq_slice *chain, size_t n, const char *name)
+{
+  (void) u; (void) chain; (void) n; (void) name;
+  return 0;
+}
+
+/* A server that has nothing to sign with: no certificate scheme it can use
+   (as in a build with no X.509 backend), but pre-shared keys.  A handshake
+   that needs no signature is served; one that does fails as it did, and a
+   server that could never serve anyone is still refused.  */
+static void
+test_server_without_signature_schemes (void)
+{
+  static const uint16_t none[] = { 0xfe00 };	/* A scheme nobody has.  */
+  uint8_t ch[600];
+  size_t n = tst_unhex (R8448_CLIENT_HELLO, ch, sizeof ch);
+  struct lookup lk = { 1000000 + 5000, 1000000, "server", GQ_TLS_AES_128_GCM_SHA256, 1 };
+  struct log lg;
+  gq_tls *t = NULL;
+  gq_tls_server_config cfg;
+  gq_tls_sink sink;
+  gq_server_hello sh;
+  gq_slice v;
+
+  /* The PSK is accepted and the handshake is served.  */
+  CHECK_EQ (run_server_sigs (&lk, ch, n, &lg, NULL, 0, none, 1, &t), GQ_OK);
+  CHECK_EQ (lg.alert, -1);
+  CHECK (lg.sent_len[GQ_LEVEL_INITIAL] > 4);
+  CHECK_EQ (gq_server_hello_parse ((gq_slice) { lg.sent[GQ_LEVEL_INITIAL] + 4,
+                                                lg.sent_len[GQ_LEVEL_INITIAL] - 4 },
+                                   &sh), GQ_OK);
+  CHECK (gq_ext_find (sh.extensions, GQ_EXT_PRE_SHARED_KEY, &v));
+  gq_tls_free (t);
+
+  /* The PSK is refused: a full handshake would need a signature, and fails
+     as it does with no credentials, not by a crash or a bad certificate.  */
+  lk.known = 0;
+  CHECK_EQ (run_server_sigs (&lk, ch, n, &lg, NULL, 0, none, 1, NULL),
+            GQ_ERR_PROTOCOL);
+  CHECK_EQ (lg.alert, 112);
+  lk.known = 1;
+
+  /* With no way to resume, such a server could serve no one.  */
+  t = NULL;
+  memset (&cfg, 0, sizeof cfg);
+  memset (&sink, 0, sizeof sink);
+  sink.send = l_send;
+  sink.secret = l_secret;
+  cfg.select_credentials = no_credentials;
+  cfg.sigschemes = none;
+  cfg.n_sigschemes = 1;
+  CHECK_EQ (gq_tls_server_new (&t, &cfg, &sink), GQ_ERR_INVAL);
+
+  /* A key ring to open tickets with is a way to resume as well.  */
+  {
+    gq_ticket_keys *ring = NULL;
+
+    CHECK_EQ (gq_ticket_keys_new (&ring), GQ_OK);
+    cfg.ticket_keys = ring;
+    t = NULL;
+    CHECK_EQ (gq_tls_server_new (&t, &cfg, &sink), GQ_OK);
+    gq_tls_free (t);
+    cfg.ticket_keys = NULL;
+    gq_ticket_keys_free (ring);
+  }
+
+  /* Nor can one ask a client for a certificate with no scheme to name.  */
+  cfg.psk_lookup = lookup_psk;
+  cfg.psk_user = &lk;
+  cfg.client_auth = GQ_CLIENT_AUTH_REQUIRED;
+  sink.verify_peer = accept_peer;	/* So that it is not that refused.  */
+  CHECK_EQ (gq_tls_server_new (&t, &cfg, &sink), GQ_ERR_INVAL);
+  /* The same server, with a scheme, is fine: that was the cause.  Where
+     the library has none (no X.509 backend) there is no such server.  */
+  if (gq_sigscheme_available (GQ_SIG_ECDSA_SECP256R1_SHA256))
+    {
+      cfg.sigschemes = NULL;
+      cfg.n_sigschemes = 0;
+      t = NULL;
+      CHECK_EQ (gq_tls_server_new (&t, &cfg, &sink), GQ_OK);
+      gq_tls_free (t);
+    }
 }
 
 static void
@@ -366,6 +462,7 @@ main (void)
   CHECK_EQ (gq_crypto_start (GQ_CRYPTO_DEFAULT), GQ_OK);
   test_rfc8448_key_schedule ();
   test_server_on_rfc_client_hello ();
+  test_server_without_signature_schemes ();
   test_session_storage ();
   TST_DONE ();
 }

@@ -116,7 +116,7 @@ gq_tls_server_new (gq_tls **out, const gq_tls_server_config *cfg,
                    const gq_tls_sink *sink)
 {
   gq_tls *t;
-  int quic;
+  int quic, can_resume;
 
   if (out == NULL || cfg == NULL || sink == NULL || sink->send == NULL
       || sink->secret == NULL)
@@ -175,7 +175,15 @@ gq_tls_server_new (gq_tls **out, const gq_tls_server_config *cfg,
 
   gqi_filter_lists (t, cfg->suites, cfg->n_suites, cfg->groups, cfg->n_groups,
                     cfg->sigschemes, cfg->n_sigschemes);
-  if (t->n_suites == 0 || t->n_groups == 0 || t->n_sigs == 0)
+  /* A server that has no signature scheme (none that it allows and can
+     make, as with no X.509 backend) can still serve a client that resumes,
+     which needs no signature, and a handshake that does fails for want of a
+     scheme the client and it share.  What it cannot do is serve no one, or
+     ask for a client certificate, which names the schemes it will take.  */
+  can_resume = cfg->ticket_keys != NULL || cfg->psk_lookup != NULL;
+  if (t->n_suites == 0 || t->n_groups == 0
+      || (t->n_sigs == 0
+          && (!can_resume || cfg->client_auth != GQ_CLIENT_AUTH_NONE)))
     {
       free (t);
       return GQ_ERR_INVAL;

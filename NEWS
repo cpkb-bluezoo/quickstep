@@ -2,6 +2,15 @@ quickstep NEWS - history of user-visible changes.
 
 * Noteworthy changes in the next release
 
+** A server with no signature scheme can still resume.  gq_tls_server_new
+refused a configuration whose list of signature schemes came out empty, as it
+does in a build with no X.509 backend (--with-x509=no), even for a server that
+only resumes sessions, which needs no signature: test-early and test-resume
+failed there.  It is now refused only if it has neither a ticket key ring nor a
+psk_lookup, or asks for client certificates; a full handshake with it fails with
+handshake_failure for want of a shared scheme, as it would for a client that
+offers none we have.  Clients and TLS 1.2 are as before.
+
 ** A second crypto backend, AWS-LC.  configure --with-crypto=awslc builds the
 library against AWS-LC alone, with neither libgcrypt nor GnuTLS linked
 (--with-x509 follows it unless given: gnutls, awslc or no, in any
