@@ -251,6 +251,12 @@ requeue_frames (gq_conn *c, int sp, sent_pkt *p)
         case SF_DATA_BLOCKED:
           c->blocked_sent_at = 0;
           break;
+        case SF_STREAMS_BLOCKED:
+          /* Still blocked at that limit: say so again.  If it has been
+             raised, the peer knows.  */
+          if (c->max_streams_peer[f->a ? 1 : 0] == f->b)
+            c->streams_blocked_pending[f->a ? 1 : 0] = 1;
+          break;
         case SF_STREAM_DATA_BLOCKED:
           st = stream_find (c, f->a);
           if (st && st->has_send)

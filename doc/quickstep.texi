@@ -1561,6 +1561,12 @@ opening a stream in it is allowed.  The event is not given for the limit
 the peer's transport parameters set, which is in force before the first
 stream is opened, nor after the connection has closed.
 
+A refusal also makes the connection send STREAMS_BLOCKED (RFC 9000 section
+4.6), naming the limit, so that a peer that has been slow to raise it knows a
+stream is wanted.  It is sent once for each refusal, again if its packet is
+lost while the limit is where it was, and not at all if a MAX_STREAMS has
+raised the limit first.
+
 @heading Streams
 @file{stream.h} holds the two halves of a stream as separate objects.
 The send half buffers only bytes not yet acknowledged, hands out lost
@@ -2572,12 +2578,11 @@ plaintext IDs are not rotated for unlinkability.  Today a
 @item
 Gaps found by comparing with Gumdrop and Hopf: the server's
 preferred_address;
-asynchronous crypto offload; and a DANE/TLSA verifier.  The library also
-never sends STREAMS_BLOCKED, which RFC 9000 section 4.6 says an endpoint
-unable to open a stream for the peer's limit should send (the state to do
-it is kept, but nothing sends it).
-Whether to send Retry by default is also open.  Done since: the QUIC
-keep-alive PING (@pxref{QUIC connections}), the streams-available event
+asynchronous crypto offload; and a DANE/TLSA verifier.
+Whether to send Retry by default is also open.  Done since: STREAMS_BLOCKED (a
+connection that cannot open a stream for the peer's limit says so, once for
+each refusal and again if the packet is lost), the QUIC keep-alive PING
+(@pxref{QUIC connections}), the streams-available event
 (@pxref{QUIC connections}), certificate compression
 (@pxref{Certificate compression}), and segmentation offload, which the library
 leaves to the application and which @ref{Running a server} describes.

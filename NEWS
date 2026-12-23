@@ -2,6 +2,12 @@ quickstep NEWS - history of user-visible changes.
 
 * Noteworthy changes in the next release
 
+** QUIC: STREAMS_BLOCKED (RFC 9000 section 4.6).  When gq_conn_stream_open
+is refused with GQ_ERR_RANGE because the peer's limit is used, the connection
+now sends the frame naming that limit, once for each refusal, again if the
+packet is lost and the limit has not been raised since, and not at all if the
+peer has raised it first.  Before, the library only noted the refusal.
+
 ** DTLS 1.3: Encrypted Client Hello (RFC 9849), both ends, with the same
 configuration fields as TLS (gq_dtls_client_new and gq_dtls_server_new used
 to refuse them); gq_dtls_ech_status and gq_dtls_ech_retry_configs say what became

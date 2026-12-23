@@ -2238,6 +2238,116 @@ test_blocked_hint_rides_with_data (void)
   pair_free (p);
 }
 
+/* The STREAMS_BLOCKED frames among K's packet_sent events: how many, and the
+   limit and kind of each (up to N).  */
+static size_t
+streams_blocked_frames (const struct qsink *k, uint64_t *limit, int *bidi,
+                        size_t n)
+{
+  size_t i, f, g, found = 0;
+
+  for (i = 0; i < k->n; i++)
+    {
+      qline q;
+
+      if (strcmp (k->e[i].name, "quic:packet_sent")
+          || !qline_parse (k->e[i].fields, strlen (k->e[i].fields), &q))
+        continue;
+      for (f = 0; f < q.n; f++)
+        {
+          const char *dot;
+          size_t plen;
+
+          if (strncmp (q.key[f], "frames.", 7) != 0)
+            continue;
+          dot = strchr (q.key[f] + 7, '.');
+          if (!dot || strcmp (dot, ".frame_type")
+              || strcmp (q.val[f], "streams_blocked"))
+            continue;
+          plen = (size_t) (dot - q.key[f]);
+          if (found < n)
+            {
+              limit[found] = 0;
+              bidi[found] = -1;
+              for (g = 0; g < q.n; g++)
+                if (!strncmp (q.key[g], q.key[f], plen))
+                  {
+                    if (!strcmp (q.key[g] + plen, ".limit"))
+                      limit[found] = strtoull (q.val[g], NULL, 10);
+                    else if (!strcmp (q.key[g] + plen, ".stream_type"))
+                      bidi[found] = !strcmp (q.val[g], "bidirectional");
+                  }
+            }
+          found++;
+        }
+      qline_free (&q);
+    }
+  return found;
+}
+
+/* RFC 9000 section 4.6: an endpoint that cannot open a stream for the limit
+   the peer gave says so with STREAMS_BLOCKED, naming the limit.  Not for one
+   that never tried, once and not on every packet, again if the packet is
+   lost, and not for a limit that has been raised since.  */
+static void
+test_streams_blocked_sent (void)
+{
+  gq_conn_config sc;
+  struct pair *p;
+  uint64_t id, lim[8];
+  int bidi[8], i;
+  struct sbuf *s;
+  size_t n;
+
+  memset (&sc, 0, sizeof sc);
+  sc.initial_max_streams_bidi = 3;
+  sc.initial_max_streams_uni = 1;
+  p = pair_new (NULL, &sc, 0, 71);
+  p->qlog_sink[0].keep = p->qlog_sink[1].keep = 1;
+  CHECK (run (&p->net, both_connected, 30000000));
+  /* Using the streams up is not being blocked.  */
+  for (i = 0; i < 3; i++)
+    {
+      CHECK_EQ (gq_conn_stream_open (p->cli.c, 1, &id), GQ_OK);
+      s = sb_get (&p->cli, id);
+      s->out_total = 100;
+      s->out_fin = 1;
+    }
+  run (&p->net, NULL, 3000000);
+  CHECK_EQ (streams_blocked_frames (&p->qlog_sink[0], lim, bidi, 8), 0);
+
+  /* The packet that carries it is lost, and the frame is sent again.  */
+  p->net.loss_pct = 100;
+  CHECK_EQ (gq_conn_stream_open (p->cli.c, 1, &id), GQ_ERR_RANGE);
+  run (&p->net, NULL, 300000);
+  p->net.loss_pct = 0;
+  run (&p->net, NULL, 30000000);
+  n = streams_blocked_frames (&p->qlog_sink[0], lim, bidi, 8);
+  CHECK (n >= 2 && n <= 8);
+  for (i = 0; (size_t) i < n && i < 8; i++)
+    {
+      CHECK_EQ (lim[i], 3);
+      CHECK_EQ (bidi[i], 1);
+    }
+  /* Once it has got through, it is not sent again and again.  */
+  n = streams_blocked_frames (&p->qlog_sink[0], lim, bidi, 8);
+  run (&p->net, NULL, 30000000);
+  CHECK_EQ (streams_blocked_frames (&p->qlog_sink[0], lim, bidi, 8), n);
+
+  /* The unidirectional streams have their own.  */
+  CHECK_EQ (gq_conn_stream_open (p->cli.c, 0, &id), GQ_OK);
+  s = sb_get (&p->cli, id);
+  s->out_total = 10;
+  s->out_fin = 1;
+  CHECK_EQ (gq_conn_stream_open (p->cli.c, 0, &id), GQ_ERR_RANGE);
+  run (&p->net, NULL, 3000000);
+  CHECK_EQ (streams_blocked_frames (&p->qlog_sink[0], lim, bidi, 8), n + 1);
+  CHECK (n < 8);
+  CHECK_EQ (lim[n], 1);
+  CHECK_EQ (bidi[n], 0);
+  pair_free (p);
+}
+
 static int g_path_asked, g_path_allow;
 
 static int
@@ -5815,6 +5925,7 @@ main (void)
   test_port_only_keeps_state ();
   test_old_path_leaves_state ();
   test_blocked_hint_rides_with_data ();
+  test_streams_blocked_sent ();
   test_path_allowed_veto ();
   test_ack_frequency_defaults ();
   test_ack_frequency_threshold ();

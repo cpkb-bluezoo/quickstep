@@ -185,6 +185,8 @@ app_pending (gq_conn *c)
   if (c->max_streams_local[0] > c->max_streams_local_sent[0]
       || c->max_streams_local[1] > c->max_streams_local_sent[1])
     return 1;
+  if (c->streams_blocked_pending[0] || c->streams_blocked_pending[1])
+    return 1;
   for (i = 0; i < c->n_streams; i++)
     if (stream_wants (c, c->streams[i]))
       return 1;
@@ -729,6 +731,28 @@ add_app_frames (gq_conn *c, pk *p)
         e.b = c->max_streams_local[i];
         if (add (p, &f, 1, &e) == 0)
           c->max_streams_local_sent[i] = c->max_streams_local[i];
+      }
+  /* STREAMS_BLOCKED (RFC 9000 section 4.6): the application wanted a stream
+     and the peer's limit was used.  Once per refusal, and not if the limit
+     has been raised since, when the peer already knows.  */
+  for (i = 0; i < 2; i++)
+    if (c->streams_blocked_pending[i])
+      {
+        if (c->next_local_stream[i] < c->max_streams_peer[i])
+          c->streams_blocked_pending[i] = 0;
+        else if (room (p) >= 10)
+          {
+            memset (&f, 0, sizeof f);
+            f.type = GQ_FRAME_STREAMS_BLOCKED;
+            f.u.streams_blocked.bidi = (int) i;
+            f.u.streams_blocked.limit = c->max_streams_peer[i];
+            memset (&e, 0, sizeof e);
+            e.type = SF_STREAMS_BLOCKED;
+            e.a = i;
+            e.b = c->max_streams_peer[i];
+            if (add (p, &f, 1, &e) == 0)
+              c->streams_blocked_pending[i] = 0;
+          }
       }
   if (c->data_sent >= c->max_data_peer && c->blocked_sent_at
       != c->max_data_peer + 1 && room (p) >= 10)

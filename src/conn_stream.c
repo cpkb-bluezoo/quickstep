@@ -444,6 +444,8 @@ stream_handle_frame (gq_conn *c, const gq_frame *f)
         if (f->u.max_streams.max > c->max_streams_peer[t])
           {
             c->max_streams_peer[t] = f->u.max_streams.max;
+            /* A STREAMS_BLOCKED not yet sent is moot.  */
+            c->streams_blocked_pending[t] = 0;
             /* Told once for each time the application was refused, and
                before the callback, since it may open a stream in it and be
                refused again.  */

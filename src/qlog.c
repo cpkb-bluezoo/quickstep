@@ -732,6 +732,11 @@ qlog_sent_frame (qkv *w, const sent_frame *f)
       qkv_str (w, "frame_type", "data_blocked");
       qkv_u64 (w, "limit", f->a);
       return 1;
+    case SF_STREAMS_BLOCKED:
+      qkv_str (w, "frame_type", "streams_blocked");
+      qkv_str (w, "stream_type", stream_type_name (f->a != 0));
+      qkv_u64 (w, "limit", f->b);
+      return 1;
     case SF_RETIRE_CID:
       qkv_str (w, "frame_type", "retire_connection_id");
       qkv_u64 (w, "sequence_number", f->a);
