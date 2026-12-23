@@ -287,6 +287,19 @@ typedef struct gq_tls_sink
   /* The engine is about to fail with this alert (sending it is the
      transport's job).  */
   int (*alert) (void *user, unsigned code);
+  /* The signature for CertificateVerify, which the engine cannot make
+     because the private key of its credentials is external
+     (gq_privkey_external): a server's, or a client's when it answers a
+     CertificateRequest with a certificate.  Sign DATA (LEN bytes: the content of RFC 8446
+     section 4.4.3) with SCHEME, and give the signature to the engine with
+     gq_tls_sign_complete, from this call or from any later one, or say that
+     it cannot be made with gq_tls_sign_fail.  DATA stays valid until then
+     and is the engine's: do not change it.  Return nonzero to fail the
+     handshake now.  The engine sends nothing more of its flight until it is
+     answered, and meanwhile takes no handshake message from the peer.  An
+     engine whose credentials (a server's) or client_key have an external
+     key needs this callback.  */
+  int (*sign) (void *user, unsigned scheme, const uint8_t *data, size_t len);
 } gq_tls_sink;
 
 /* Overridable crypto inputs.  Real deployments leave these NULL; tests
@@ -694,6 +707,24 @@ int gq_tls_feed (gq_tls *tls, enum gq_level level, const uint8_t **buf,
                  size_t *len, uint64_t now_ns);
 
 int gq_tls_is_complete (const gq_tls *tls);
+
+/* 1 while the engine waits for the signature it asked the sink
+   for, 0 otherwise.  */
+int gq_tls_sign_pending (const gq_tls *tls);
+
+/* The signature SIG (LEN bytes, at most GQ_SIGNATURE_MAX) that the
+   sink was asked for.  The engine goes on with its flight, calling the sink
+   as it does, and the time is NOW_NS as for gq_tls_feed.  It may be called
+   from inside the sink's sign callback.  GQ_ERR_INVAL if nothing is waiting
+   or the signature is empty or too long (the engine goes on waiting);
+   a signature that is wrong is found by the peer, which ends the handshake
+   with decrypt_error.  */
+int gq_tls_sign_complete (gq_tls *tls, const uint8_t *sig, size_t len,
+                          uint64_t now_ns);
+
+/* The signature cannot be made.  The handshake fails with
+   internal_error.  GQ_OK, or GQ_ERR_INVAL if nothing is waiting.  */
+int gq_tls_sign_fail (gq_tls *tls);
 int gq_tls_is_failed (const gq_tls *tls);
 
 /* The alert the engine failed with, or -1.  */

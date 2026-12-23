@@ -46,8 +46,10 @@ enum state
   /* Client.  */
   ST_WAIT_SH, ST_WAIT_SH2, ST_WAIT_EE, ST_WAIT_CR_OR_CERT, ST_WAIT_CERT,
   ST_WAIT_CV, ST_WAIT_FIN,
+  ST_WAIT_CSIGN,		/* Client: the sink is making our CertificateVerify.  */
   /* Server.  */
   ST_S_WAIT_CH1, ST_S_WAIT_CH2, ST_S_WAIT_EOED, ST_S_WAIT_CCERT, ST_S_WAIT_CCV, ST_S_WAIT_FIN,
+  ST_S_WAIT_SIGN,		/* The sink is making the CertificateVerify signature.  */
   /* Both.  */
   ST_CONNECTED, ST_FAILED
 };
@@ -134,6 +136,8 @@ struct gq_tls
   int hrr_cookie_sent;
   const gq_tls_credentials *creds;
   uint16_t sign_scheme;
+  uint8_t sign_content[64 + 34 + GQ_MAX_HASH_LEN];	/* What an external key signs.  */
+  size_t sign_content_len;
   int early_offered;			/* Client: we offered it.  Server: it was.  */
   uint16_t rsl_own;			/* record_size_limit: ours, as sent (client:
 					   0 if not offered).  */
@@ -211,5 +215,6 @@ void gqi_filter_lists (gq_tls *t, const uint16_t *suites, size_t n_suites,
                        const uint16_t *sigs, size_t n_sigs);
 int gqi_on_key_update (gq_tls *t, gq_slice body);
 int gqi_server_dispatch (gq_tls *t, enum gq_level level, gq_slice msg);
+int gqi_server_sign_complete (gq_tls *t, const uint8_t *sig, size_t len);
 
 #endif

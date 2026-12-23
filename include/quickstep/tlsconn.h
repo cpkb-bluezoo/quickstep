@@ -89,6 +89,15 @@ typedef struct gq_tlsconn_events
      replaceable here).  */
   int (*verify_peer) (void *user, const gq_slice *chain, size_t n,
                       const char *server_name);
+  /* The signature for CertificateVerify, for credentials (a server's) or a
+     client certificate whose private key is external (gq_privkey_external).  As gq_tls_sink.sign: sign
+     DATA with SCHEME and give the result to gq_tlsconn_sign_complete, from
+     this call or any later one, or to gq_tlsconn_sign_fail if it cannot be
+     made.  DATA stays valid until then.  Return nonzero to fail the
+     connection now.  Until it is answered the connection writes nothing more
+     of its handshake and takes no handshake message from the peer.  Required
+     of a connection whose key is external.  */
+  int (*sign) (void *user, unsigned scheme, const uint8_t *data, size_t len);
 } gq_tlsconn_events;
 
 typedef struct gq_tlsconn gq_tlsconn;
@@ -141,6 +150,25 @@ int gq_tlsconn_close (gq_tlsconn *c);
    on its socket must call this before treating what it has read as
    complete.  */
 int gq_tlsconn_eof (gq_tlsconn *c);
+
+/* 1 while the connection waits for the signature the sign event
+   asked for.  */
+int gq_tlsconn_sign_pending (const gq_tlsconn *c);
+
+/* The signature SIG (LEN bytes) that the sign event asked for.  The
+   handshake goes on and what it writes is given to the write event before
+   this returns; NOW_NS is the time as for gq_tlsconn_receive.  It may be
+   called from inside the sign event.  GQ_ERR_INVAL if nothing is waiting or
+   the signature is empty or longer than GQ_SIGNATURE_MAX (the connection
+   goes on waiting); any other status is the failure of the connection,
+   which has been reported through the closed event.  */
+int gq_tlsconn_sign_complete (gq_tlsconn *c, const uint8_t *sig, size_t len,
+                              uint64_t now_ns);
+
+/* The signature cannot be made.  The connection ends with
+   internal_error, reported through the closed event as GQ_ERR_HANDLER.
+   GQ_OK, or GQ_ERR_INVAL if nothing is waiting.  */
+int gq_tlsconn_sign_fail (gq_tlsconn *c);
 
 int gq_tlsconn_is_connected (const gq_tlsconn *c);
 int gq_tlsconn_is_closed (const gq_tlsconn *c);

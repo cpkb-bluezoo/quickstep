@@ -150,6 +150,14 @@ sink_send (void *u, enum gq_level level, const uint8_t *data, size_t len)
 }
 
 static int
+sink_sign (void *u, unsigned scheme, const uint8_t *data, size_t len)
+{
+  gq_tlsconn *c = u;
+
+  return c->ev.sign (c->ev.user, scheme, data, len);
+}
+
+static int
 sink_early_result (void *u, int accepted)
 {
   gq_tlsconn *c = u;
@@ -280,6 +288,8 @@ conn_alloc (const gq_tlsconn_events *events, int server)
   c->sink.early_data = sink_early_result;
   c->sink.complete = sink_complete;
   c->sink.alert = sink_alert;
+  if (events->sign)
+    c->sink.sign = sink_sign;
   return c;
 }
 
@@ -660,4 +670,42 @@ gq_tlsconn_eof (gq_tlsconn *c)
      if neither, this is the cut-off.  */
   finish (c, GQ_ERR_PROTOCOL, -1);
   return c->status;
+}
+
+int
+gq_tlsconn_sign_pending (const gq_tlsconn *c)
+{
+  return c != NULL && !c->closed && gq_tls_sign_pending (c->tls);
+}
+
+int
+gq_tlsconn_sign_complete (gq_tlsconn *c, const uint8_t *sig, size_t len,
+                          uint64_t now_ns)
+{
+  int r;
+
+  if (c == NULL || c->closed)
+    return GQ_ERR_INVAL;
+  c->now_ns = now_ns;
+  r = gq_tls_sign_complete (c->tls, sig, len, now_ns);
+  /* INVAL: nothing was waiting, or the signature was refused and the engine
+     goes on waiting.  Anything else ended the handshake.  */
+  if (r != GQ_OK && r != GQ_ERR_INVAL)
+    finish (c, r, gq_tls_alert (c->tls));
+  else if (r == GQ_OK)
+    sync_limits (c);
+  return r;
+}
+
+int
+gq_tlsconn_sign_fail (gq_tlsconn *c)
+{
+  int r;
+
+  if (c == NULL || c->closed)
+    return GQ_ERR_INVAL;
+  r = gq_tls_sign_fail (c->tls);
+  if (r == GQ_OK)
+    finish (c, GQ_ERR_HANDLER, gq_tls_alert (c->tls));
+  return r;
 }

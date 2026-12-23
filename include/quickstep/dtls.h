@@ -88,6 +88,17 @@ typedef struct gq_dtls_events
   /* The association ended.  ERROR is 0 for close_notify, else a negative
      status; ALERT is the TLS alert involved, or -1.  */
   void (*closed) (void *user, int error, int alert);
+  /* The signature for CertificateVerify, for credentials (a server's) or a
+     client certificate whose private key is external (gq_privkey_external).  Sign DATA (LEN bytes)
+     with SCHEME and give the result to gq_dtls_sign_complete, from this call
+     or any later one, or to gq_dtls_sign_fail if it cannot be made.  DATA
+     stays valid until then.  Return nonzero to end the association now.  The
+     first part of the server's flight (ServerHello to Certificate) is sent and
+     goes on being retransmitted as usual while this waits; the rest follows
+     the answer.  The retransmission limit still applies, so an answer must
+     come before the peer gives up.  Required of an association whose key is
+     external.  */
+  int (*sign) (void *user, unsigned scheme, const uint8_t *data, size_t len);
 } gq_dtls_events;
 
 typedef struct gq_dtls gq_dtls;
@@ -151,6 +162,24 @@ uint64_t gq_dtls_deadline (const gq_dtls *c);
 int gq_dtls_timeout (gq_dtls *c, uint64_t now);
 
 int gq_dtls_is_connected (const gq_dtls *c);
+
+/* 1 while the association waits for the signature the sign event
+   asked for.  */
+int gq_dtls_sign_pending (const gq_dtls *c);
+
+/* The signature SIG (LEN bytes, at most GQ_SIGNATURE_MAX) that the
+   sign event asked for.  The rest of the flight is sent before this returns
+   (unless it is called from inside gq_dtls_receive, which sends it as it
+   finishes).  NOW is the time as for gq_dtls_receive.  GQ_ERR_INVAL if
+   nothing is waiting, or the signature is empty or too long (it goes on
+   waiting); another status means the handshake failed and the association
+   has ended.  */
+int gq_dtls_sign_complete (gq_dtls *c, const uint8_t *sig, size_t len,
+                           uint64_t now);
+
+/* The signature cannot be made.  The association ends with
+   internal_error.  GQ_OK, or GQ_ERR_INVAL if nothing is waiting.  */
+int gq_dtls_sign_fail (gq_dtls *c, uint64_t now);
 int gq_dtls_is_closed (const gq_dtls *c);
 
 /* Keying material exporter (RFC 5705, with the "dtls13" labels).  */

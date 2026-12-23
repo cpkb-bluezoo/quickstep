@@ -118,6 +118,18 @@ int gq_dtlsauto_export (const gq_dtlsauto *c, const char *label,
 /* 0xfefc (DTLS 1.3) or 0xfefd (DTLS 1.2); 0 while undecided.  */
 unsigned gq_dtlsauto_version (const gq_dtlsauto *c);
 
+/* A server whose private key, or a client whose client certificate's key,
+   signs elsewhere (gq_privkey_external) must be DTLS 1.3 only (VERSIONS or,
+   for a server, the prime say so) and have the sign event of gq_dtls_events:
+   only that engine can wait for the signature.  Otherwise
+   gq_dtlsauto_server_new or gq_dtlsauto_client_new is GQ_ERR_INVAL.  These
+   are the calls of dtls.h for it: whether the signature is awaited, its
+   answer, and its failure.  */
+int gq_dtlsauto_sign_pending (const gq_dtlsauto *c);
+int gq_dtlsauto_sign_complete (gq_dtlsauto *c, const uint8_t *sig, size_t len,
+                               uint64_t now);
+int gq_dtlsauto_sign_fail (gq_dtlsauto *c, uint64_t now);
+
 #ifdef __cplusplus
 }
 #endif

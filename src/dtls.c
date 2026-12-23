@@ -179,6 +179,12 @@ wr_gc (gq_dtls *c)
       uint64_t e = c->wr[i].epoch;
       int keep = !c->wr[i].active || e == c->wr_app || e == c->wr_next;
 
+      /* While the signature for CertificateVerify is awaited, the part of
+         the flight sent so far may be acknowledged and over; the rest is
+         still to go in the handshake epoch.  */
+      if (!keep && c->tls != NULL && gq_tls_sign_pending (c->tls))
+        keep = e == 2;
+
       for (m = 0; !keep && c->fl.active && m < c->fl.n_msg; m++)
         keep = c->fl.msg[m].epoch == e;
       if (!keep)
@@ -650,6 +656,14 @@ sink_verify (void *u, const gq_slice *chain, size_t n, const char *name)
 }
 
 static int
+sink_sign (void *u, unsigned scheme, const uint8_t *data, size_t len)
+{
+  gq_dtls *c = u;
+
+  return c->ev.sign (c->ev.user, scheme, data, len);
+}
+
+static int
 sink_ticket (void *u, const gq_tls_ticket *t)
 {
   gq_dtls *c = u;
@@ -728,6 +742,8 @@ make_sink (gq_dtls *c)
   s.alert = sink_alert;
   if (c->ev.verify_peer)
     s.verify_peer = sink_verify;
+  if (c->ev.sign)
+    s.sign = sink_sign;
   return s;
 }
 
@@ -1307,4 +1323,52 @@ gq_dtls_export (const gq_dtls *c, const char *label, const uint8_t *context,
   if (c == NULL)
     return GQ_ERR_INVAL;
   return gq_tls_export (c->tls, label, context, context_len, out, out_len);
+}
+
+int
+gq_dtls_sign_pending (const gq_dtls *c)
+{
+  return c != NULL && c->tls != NULL && !c->closed
+    && gq_tls_sign_pending (c->tls);
+}
+
+int
+gq_dtls_sign_complete (gq_dtls *c, const uint8_t *sig, size_t len,
+                       uint64_t now)
+{
+  int r;
+
+  if (c == NULL || c->tls == NULL || c->closed)
+    return GQ_ERR_INVAL;
+  c->now = now;
+  r = gq_tls_sign_complete (c->tls, sig, len, now);
+  if (r == GQ_ERR_INVAL)
+    return r;
+  if (r != GQ_OK)
+    {
+      fail (c, r, gq_tls_alert (c->tls));
+      return r;
+    }
+  /* Inside gq_dtls_receive its end sends what was queued.  */
+  if (!c->in_receive)
+    {
+      r = fl_flush (c, 0);
+      if (r != GQ_OK)
+        fail (c, r, -1);
+    }
+  return r;
+}
+
+int
+gq_dtls_sign_fail (gq_dtls *c, uint64_t now)
+{
+  int r;
+
+  if (c == NULL || c->tls == NULL || c->closed)
+    return GQ_ERR_INVAL;
+  c->now = now;
+  r = gq_tls_sign_fail (c->tls);
+  if (r == GQ_OK)
+    fail (c, GQ_ERR_HANDLER, GQ_ALERT_INTERNAL_ERROR);
+  return r;
 }

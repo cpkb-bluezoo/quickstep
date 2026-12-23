@@ -125,6 +125,10 @@ gq_tls_server_new (gq_tls **out, const gq_tls_server_config *cfg,
       && (cfg->credentials.key == NULL || cfg->credentials.chain == NULL
           || cfg->credentials.n_chain == 0))
     return GQ_ERR_INVAL;
+  /* A key that signs elsewhere needs a sink that is asked to.  */
+  if (cfg->select_credentials == NULL
+      && gq_privkey_is_external (cfg->credentials.key) && sink->sign == NULL)
+    return GQ_ERR_INVAL;
   quic = cfg->quic || cfg->transport_params != NULL;
   if (quic && (cfg->transport_params == NULL || cfg->n_alpn == 0))
     return GQ_ERR_INVAL;
@@ -370,14 +374,97 @@ select_alpn (gq_tls *t, const struct choice *c)
   return gqi_fail (t, GQ_ALERT_NO_APPLICATION_PROTOCOL, GQ_ERR_PROTOCOL);
 }
 
+/* The end of the server's flight: Finished, then our application secrets (the
+   server may send at once).  */
+static int
+flight_finish (gq_tls *t)
+{
+  uint8_t th[GQ_MAX_HASH_LEN], vd[GQ_MAX_HASH_LEN];
+  uint8_t buf[4 + GQ_MAX_HASH_LEN + 16];
+  gq_wbuf w;
+
+  if (gqi_tr_hash (t, th) != GQ_OK
+      || gq_finished_verify_data_v (t->hash, t->dtls, t->shs, th, vd)
+         != GQ_OK)
+    return gqi_fail (t, GQ_ALERT_INTERNAL_ERROR, GQ_ERR_CRYPTO);
+  gq_wbuf_init (&w, buf, sizeof buf);
+  gq_build_finished (&w, (gq_slice) { vd, t->hlen });
+  TRY (send_at (t, GQ_LEVEL_HANDSHAKE, &w));
+  if (gqi_tr_hash (t, th) != GQ_OK || gq_ks_master (&t->ks) != GQ_OK
+      || gq_ks_app_traffic (&t->ks, th, t->cas, t->sas) != GQ_OK
+      || gq_ks_exporter_master (&t->ks, th, t->exp) != GQ_OK)
+    return gqi_fail (t, GQ_ALERT_INTERNAL_ERROR, GQ_ERR_CRYPTO);
+  TRY (gqi_emit_secret (t, GQ_LEVEL_APPLICATION, GQ_DIR_WRITE, t->sas));
+
+  if (t->hs_read_deferred)
+    t->st = ST_S_WAIT_EOED;
+  else
+    t->st = (!t->resumed && t->scfg.client_auth != GQ_CLIENT_AUTH_NONE)
+      ? ST_S_WAIT_CCERT : ST_S_WAIT_FIN;
+  return GQ_OK;
+}
+
+/* CertificateVerify with the signature SIG, and the rest of the flight.  */
+static int
+flight_send_verify (gq_tls *t, const uint8_t *sig, size_t siglen)
+{
+  uint8_t buf[4 + 4 + GQ_SIGNATURE_MAX + 16];
+  gq_wbuf w;
+
+  gq_wbuf_init (&w, buf, sizeof buf);
+  gq_build_certificate_verify (&w, t->sign_scheme,
+                               (gq_slice) { sig, siglen });
+  TRY (send_at (t, GQ_LEVEL_HANDSHAKE, &w));
+  t->info.sig_scheme = t->sign_scheme;
+  return flight_finish (t);
+}
+
+/* The signature of CertificateVerify (a resumed session authenticates with
+   the PSK instead): made here, or, for a key that signs elsewhere, asked of
+   the sink, and the flight stops until gq_tls_sign_complete.  */
+static int
+flight_sign (gq_tls *t)
+{
+  uint8_t th[GQ_MAX_HASH_LEN], sig[GQ_SIGNATURE_MAX];
+  size_t siglen;
+
+  if (t->resumed)
+    return flight_finish (t);
+  if (gqi_tr_hash (t, th) != GQ_OK)
+    return gqi_fail (t, GQ_ALERT_INTERNAL_ERROR, GQ_ERR_CRYPTO);
+  t->sign_content_len = gqi_cv_content (t->sign_content, 1, th, t->hlen);
+  if (gq_privkey_is_external (t->creds->key))
+    {
+      if (t->sink.sign == NULL)
+        return gqi_fail (t, GQ_ALERT_INTERNAL_ERROR, GQ_ERR_INVAL);
+      /* The state first: the sink may answer from inside the call.  */
+      t->st = ST_S_WAIT_SIGN;
+      if (t->sink.sign (t->sink.user, t->sign_scheme, t->sign_content,
+                        t->sign_content_len) != 0)
+        return gqi_fail (t, GQ_ALERT_INTERNAL_ERROR, GQ_ERR_HANDLER);
+      return t->st == ST_FAILED ? GQ_ERR_HANDLER : GQ_OK;
+    }
+  if (gq_privkey_sign (t->creds->key, t->sign_scheme, t->sign_content,
+                       t->sign_content_len, sig, sizeof sig, &siglen)
+      != GQ_OK)
+    return gqi_fail (t, GQ_ALERT_INTERNAL_ERROR, GQ_ERR_CRYPTO);
+  return flight_send_verify (t, sig, siglen);
+}
+
+/* gq_tls_sign_complete.  */
+int
+gqi_server_sign_complete (gq_tls *t, const uint8_t *sig, size_t len)
+{
+  return flight_send_verify (t, sig, len);
+}
+
 /* Server flight: ServerHello (or its retry) through Finished.  */
 static int
 send_flight (gq_tls *t, unsigned group, gq_slice kx)
 {
   uint8_t sh_kx[GQ_KX_SHARE_MAX], shared[GQ_KX_SHARED_MAX];
-  uint8_t th[GQ_MAX_HASH_LEN], content[64 + 34 + GQ_MAX_HASH_LEN];
-  uint8_t sig[GQ_SIGNATURE_MAX], vd[GQ_MAX_HASH_LEN];
-  size_t slen = 0, sharedlen = 0, cn, siglen, i, cap, total = 0;
+  uint8_t th[GQ_MAX_HASH_LEN];
+  size_t slen = 0, sharedlen = 0, i, cap, total = 0;
   const gq_tls_credentials *cr = t->creds;
   uint8_t *buf;
   gq_wbuf w;
@@ -572,57 +659,10 @@ send_flight (gq_tls *t, unsigned group, gq_slice kx)
                             cr->n_chain);
       r = send_certificate (t, &w);
     }
-  if (r == GQ_OK && !t->resumed)
-    {
-      if (gqi_tr_hash (t, th) != GQ_OK)
-        r = gqi_fail (t, GQ_ALERT_INTERNAL_ERROR, GQ_ERR_CRYPTO);
-      else
-        {
-          cn = gqi_cv_content (content, 1, th, t->hlen);
-          if (gq_privkey_sign (cr->key, t->sign_scheme, content, cn, sig,
-                               sizeof sig, &siglen) != GQ_OK)
-            r = gqi_fail (t, GQ_ALERT_INTERNAL_ERROR, GQ_ERR_CRYPTO);
-          else
-            {
-              gq_wbuf_init (&w, buf, cap);
-              gq_build_certificate_verify (&w, t->sign_scheme,
-                                           (gq_slice) { sig, siglen });
-              r = send_at (t, GQ_LEVEL_HANDSHAKE, &w);
-              if (r == GQ_OK)
-                t->info.sig_scheme = t->sign_scheme;
-            }
-        }
-    }
-
-  /* Finished, then our application secrets (the server may send at once).  */
-  if (r == GQ_OK)
-    {
-      if (gqi_tr_hash (t, th) != GQ_OK
-          || gq_finished_verify_data_v (t->hash, t->dtls, t->shs, th, vd)
-             != GQ_OK)
-        r = gqi_fail (t, GQ_ALERT_INTERNAL_ERROR, GQ_ERR_CRYPTO);
-      else
-        {
-          gq_wbuf_init (&w, buf, cap);
-          gq_build_finished (&w, (gq_slice) { vd, t->hlen });
-          r = send_at (t, GQ_LEVEL_HANDSHAKE, &w);
-        }
-    }
   free (buf);
   if (r != GQ_OK)
     return r;
-  if (gqi_tr_hash (t, th) != GQ_OK || gq_ks_master (&t->ks) != GQ_OK
-      || gq_ks_app_traffic (&t->ks, th, t->cas, t->sas) != GQ_OK
-      || gq_ks_exporter_master (&t->ks, th, t->exp) != GQ_OK)
-    return gqi_fail (t, GQ_ALERT_INTERNAL_ERROR, GQ_ERR_CRYPTO);
-  TRY (gqi_emit_secret (t, GQ_LEVEL_APPLICATION, GQ_DIR_WRITE, t->sas));
-
-  if (t->hs_read_deferred)
-    t->st = ST_S_WAIT_EOED;
-  else
-    t->st = (!t->resumed && t->scfg.client_auth != GQ_CLIENT_AUTH_NONE)
-      ? ST_S_WAIT_CCERT : ST_S_WAIT_FIN;
-  return GQ_OK;
+  return flight_sign (t);
 }
 
 static int
@@ -1085,6 +1125,8 @@ on_client_hello (gq_tls *t, gq_slice msg, gq_slice body)
           if (t->creds == NULL || t->creds->key == NULL
               || t->creds->n_chain == 0)
             return gqi_fail (t, 112 /* unrecognized_name */, GQ_ERR_PROTOCOL);
+          if (gq_privkey_is_external (t->creds->key) && t->sink.sign == NULL)
+            return gqi_fail (t, GQ_ALERT_INTERNAL_ERROR, GQ_ERR_INVAL);
 
           /* Signature scheme: the client's first choice that we allow and
              the key can produce.  */

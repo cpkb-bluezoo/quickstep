@@ -68,6 +68,12 @@ struct side
   int n_app;
   int sent;			/* Datagrams this side produced.  */
   uint64_t connected_at;	/* When the handshake completed.  */
+  /* Server: requests for a signature (the sign event).  */
+  int n_sign, sign_mode;	/* Mode: 0 keep it, 1 answer at once, 2 refuse.  */
+  unsigned sign_scheme;
+  uint8_t sign_data[256];
+  size_t sign_len;
+  const gq_privkey *sign_key;	/* What answers a request.  */
 };
 
 struct pkt
@@ -187,6 +193,33 @@ ev_ticket (void *u, const gq_tls_ticket *t)
   return 0;
 }
 
+static int
+sign_answer (struct side *s, uint64_t now_ns)
+{
+  uint8_t sig[GQ_SIGNATURE_MAX];
+  size_t n = 0;
+
+  CHECK_EQ (gq_privkey_sign (s->sign_key, s->sign_scheme, s->sign_data,
+                             s->sign_len, sig, sizeof sig, &n), GQ_OK);
+  return gq_dtls_sign_complete (s->d, sig, n, now_ns);
+}
+
+static int
+ev_sign (void *u, unsigned scheme, const uint8_t *d, size_t n)
+{
+  struct side *s = u;
+
+  s->n_sign++;
+  s->sign_scheme = scheme;
+  s->sign_len = n < sizeof s->sign_data ? n : sizeof s->sign_data;
+  memcpy (s->sign_data, d, s->sign_len);
+  if (s->sign_mode == 2)
+    return 1;
+  if (s->sign_mode == 1)
+    CHECK_EQ (sign_answer (s, tst_ms_to_ns (s->net->now)), GQ_OK);
+  return 0;
+}
+
 static void
 ev_closed (void *u, int error, int alert)
 {
@@ -235,6 +268,11 @@ struct opts
   size_t n_ech_keys;
   const char *server_name;	/* What the client asks for.  */
   int ech_grease;		/* The client sends a decoy when it has no list.  */
+  const gq_privkey *ext_key;	/* The server's key signs elsewhere...  */
+  int ext_mode;			/* ...and its sign event answers like this.  */
+  int ext_no_event;		/* ...with no sign event.  */
+  const gq_privkey *ext_ckey;	/* The client's key signs elsewhere...  */
+  int ext_cmode;		/* ...and its sign event answers like this.  */
 };
 
 static struct net *
@@ -280,12 +318,19 @@ net_new (const struct opts *o)
       cc.client_chain = o->client_id->chain;
       cc.n_client_chain = 1;
       cc.client_key = o->client_id->key;
+      n->s[0].sign_key = o->client_id->key;
+      if (o->ext_ckey)
+        cc.client_key = o->ext_ckey;
     }
+  n->s[0].sign_mode = o->ext_cmode;
   ev.user = &n->s[0];
+  if (o->ext_ckey)
+    ev.sign = ev_sign;
   if (o->no_validate)
     ev.verify_peer = accept_chain;
   CHECK_EQ (gq_dtls_client_new (&n->s[0].d, &cc, &ev, &o->params), GQ_OK);
   ev.verify_peer = NULL;
+  ev.sign = NULL;
 
   if (!o->no_server)
     {
@@ -294,6 +339,10 @@ net_new (const struct opts *o)
       creds.chain = o->chain ? o->chain : sid->chain;
       creds.n_chain = o->chain ? o->n_chain : 1;
       creds.key = sid->key;
+      n->s[1].sign_key = sid->key;
+      n->s[1].sign_mode = o->ext_mode;
+      if (o->ext_key)
+        creds.key = o->ext_key;
       sc.credentials = creds;
       sc.groups = o->sgroups;
       sc.n_groups = o->n_sgroups;
@@ -304,6 +353,8 @@ net_new (const struct opts *o)
       sc.ech_keys = o->ech_keys;
       sc.n_ech_keys = o->n_ech_keys;
       ev.user = &n->s[1];
+      if (o->ext_key && !o->ext_no_event)
+        ev.sign = ev_sign;
       if (o->cookie)
         {
           /* The association comes later, from the listener.  */
@@ -2411,6 +2462,203 @@ test_record_size_limit (void)
   gq_dtls_free (d);
 }
 
+/* A server whose private key signs elsewhere: the flight stops before
+   CertificateVerify until the application answers.  */
+static void
+test_external_key (void)
+{
+  static const unsigned schemes[] = { GQ_SIG_ECDSA_SECP256R1_SHA256 };
+  gq_privkey *ext = NULL;
+  struct opts o;
+  struct net *n;
+  uint8_t junk[4] = { 1, 2, 3, 4 };
+  int variant;
+
+  CHECK_EQ (gq_privkey_external (&ext, schemes, 1), GQ_OK);
+
+  /* Kept: the server waits while the application signs; the client's
+     retransmissions and the server's do not hurt.  Then it goes on.  The
+     second pass puts the listener (cookies) in front.  */
+  for (variant = 0; variant < 2; variant++)
+    {
+      memset (&o, 0, sizeof o);
+      o.ext_key = ext;
+      o.cookie = variant;
+      n = net_new (&o);
+      CHECK_EQ (gq_dtls_start (n->s[0].d, tst_ms_to_ns (n->now)), GQ_OK);
+      run (n, 3000);
+      CHECK_EQ (n->s[1].n_sign, 1);
+      CHECK_EQ (gq_dtls_sign_pending (n->s[1].d), 1);
+      CHECK_EQ (gq_dtls_sign_pending (n->s[0].d), 0);
+      CHECK (!n->s[0].connected && !n->s[1].connected);
+      CHECK_EQ (n->s[1].sign_scheme, GQ_SIG_ECDSA_SECP256R1_SHA256);
+      CHECK (n->s[1].sign_len == 64 + 34 + 32 || n->s[1].sign_len == 64 + 34 + 48);
+      CHECK_EQ (gq_dtls_sign_complete (n->s[1].d, junk, 0, tst_ms_to_ns (n->now)),
+                GQ_ERR_INVAL);
+      CHECK_EQ (gq_dtls_sign_complete (n->s[1].d, NULL, 4, tst_ms_to_ns (n->now)),
+                GQ_ERR_INVAL);
+      CHECK_EQ (gq_dtls_sign_pending (n->s[1].d), 1);
+      CHECK_EQ (sign_answer (&n->s[1], tst_ms_to_ns (n->now)), GQ_OK);
+      CHECK_EQ (gq_dtls_sign_pending (n->s[1].d), 0);
+      run (n, 20000);
+      expect_ok (n);
+      CHECK_EQ (n->s[1].n_sign, 1);
+      CHECK_EQ (n->s[1].info.sig_scheme, GQ_SIG_ECDSA_SECP256R1_SHA256);
+      CHECK_EQ (n->s[0].info.sig_scheme, GQ_SIG_ECDSA_SECP256R1_SHA256);
+      /* Nothing is waiting any more.  */
+      CHECK_EQ (gq_dtls_sign_complete (n->s[1].d, junk, 4, tst_ms_to_ns (n->now)),
+                GQ_ERR_INVAL);
+      CHECK_EQ (gq_dtls_sign_fail (n->s[1].d, tst_ms_to_ns (n->now)),
+                GQ_ERR_INVAL);
+      net_free (n);
+    }
+
+  /* Answered from inside the event, and with datagrams lost.  */
+  memset (&o, 0, sizeof o);
+  o.ext_key = ext;
+  o.ext_mode = 1;
+  n = net_new (&o);
+  CHECK (handshake (n, 20000));
+  expect_ok (n);
+  CHECK_EQ (n->s[1].n_sign, 1);
+  net_free (n);
+
+  /* It cannot be signed: the server ends with internal_error and the client
+     is told.  */
+  memset (&o, 0, sizeof o);
+  o.ext_key = ext;
+  n = net_new (&o);
+  CHECK_EQ (gq_dtls_start (n->s[0].d, tst_ms_to_ns (n->now)), GQ_OK);
+  run (n, 3000);
+  CHECK_EQ (gq_dtls_sign_fail (n->s[1].d, tst_ms_to_ns (n->now)), GQ_OK);
+  CHECK_EQ (n->s[1].closed, 1);
+  CHECK_EQ (n->s[1].close_alert, GQ_ALERT_INTERNAL_ERROR);
+  CHECK_EQ (gq_dtls_sign_pending (n->s[1].d), 0);
+  run (n, 20000);
+  CHECK_EQ (n->s[0].closed, 1);
+  CHECK_EQ (n->s[0].close_alert, GQ_ALERT_INTERNAL_ERROR);
+  CHECK (!n->s[0].connected && !n->s[1].connected);
+  net_free (n);
+
+  /* The event refuses: the same.  */
+  memset (&o, 0, sizeof o);
+  o.ext_key = ext;
+  o.ext_mode = 2;
+  n = net_new (&o);
+  CHECK_EQ (gq_dtls_start (n->s[0].d, tst_ms_to_ns (n->now)), GQ_OK);
+  run (n, 20000);
+  CHECK_EQ (n->s[1].n_sign, 1);
+  CHECK_EQ (n->s[1].closed, 1);
+  CHECK (!n->s[1].connected);
+  net_free (n);
+
+  /* A server with such a key and no event to ask is not made.  */
+  {
+    gq_dtls *d = NULL;
+    gq_tls_server_config sc;
+    gq_dtls_events ev;
+
+    memset (&sc, 0, sizeof sc);
+    memset (&ev, 0, sizeof ev);
+    ev.send = ev_send;
+    ev.data = ev_data;
+    sc.credentials.chain = fx_ec.chain;
+    sc.credentials.n_chain = 1;
+    sc.credentials.key = ext;
+    CHECK_EQ (gq_dtls_server_new (&d, &sc, &ev, NULL, NULL), GQ_ERR_INVAL);
+    CHECK (d == NULL);
+  }
+  CHECK_EQ (gq_dtls_sign_pending (NULL), 0);
+  CHECK_EQ (gq_dtls_sign_complete (NULL, junk, 4, 0), GQ_ERR_INVAL);
+  CHECK_EQ (gq_dtls_sign_fail (NULL, 0), GQ_ERR_INVAL);
+  gq_privkey_free (ext);
+}
+
+/* The client certificate signed elsewhere: its flight stops after the
+   Certificate.  */
+static void
+test_external_client_key (void)
+{
+  static const unsigned schemes[] = { GQ_SIG_ECDSA_SECP256R1_SHA256 };
+  gq_privkey *ext = NULL;
+  struct opts o;
+  struct net *n;
+  uint8_t junk[4] = { 1, 2, 3, 4 };
+
+  CHECK_EQ (gq_privkey_external (&ext, schemes, 1), GQ_OK);
+  memset (&o, 0, sizeof o);
+  o.auth = GQ_CLIENT_AUTH_REQUIRED;
+  o.client_id = &fx_cli_ec;
+  o.ext_ckey = ext;
+
+  /* Kept: the server waits, the client's retransmissions do not hurt.  */
+  n = net_new (&o);
+  CHECK_EQ (gq_dtls_start (n->s[0].d, tst_ms_to_ns (n->now)), GQ_OK);
+  run (n, 6000);
+  CHECK_EQ (n->s[0].n_sign, 1);
+  CHECK_EQ (n->s[1].n_sign, 0);
+  CHECK_EQ (gq_dtls_sign_pending (n->s[0].d), 1);
+  CHECK_EQ (gq_dtls_sign_pending (n->s[1].d), 0);
+  CHECK (!n->s[0].connected && !n->s[1].connected);
+  CHECK_EQ (n->s[0].sign_scheme, GQ_SIG_ECDSA_SECP256R1_SHA256);
+  CHECK (memcmp (n->s[0].sign_data + 64, "TLS 1.3, client CertificateVerify",
+                 33) == 0);
+  CHECK_EQ (gq_dtls_sign_complete (n->s[0].d, junk, 0, tst_ms_to_ns (n->now)),
+            GQ_ERR_INVAL);
+  CHECK_EQ (sign_answer (&n->s[0], tst_ms_to_ns (n->now)), GQ_OK);
+  CHECK_EQ (gq_dtls_sign_pending (n->s[0].d), 0);
+  run (n, 20000);
+  expect_ok (n);
+  CHECK_EQ (n->s[0].n_sign, 1);
+  CHECK_EQ (n->s[0].info.client_sig_scheme, GQ_SIG_ECDSA_SECP256R1_SHA256);
+  CHECK_EQ (n->s[1].info.client_auth_sent, 1);
+  net_free (n);
+
+  /* From inside the event.  */
+  o.ext_cmode = 1;
+  n = net_new (&o);
+  CHECK (handshake (n, 20000));
+  expect_ok (n);
+  CHECK_EQ (n->s[0].n_sign, 1);
+  net_free (n);
+
+  /* It cannot be signed: the client ends with internal_error, and the
+     server is told.  */
+  o.ext_cmode = 0;
+  n = net_new (&o);
+  CHECK_EQ (gq_dtls_start (n->s[0].d, tst_ms_to_ns (n->now)), GQ_OK);
+  run (n, 6000);
+  CHECK_EQ (gq_dtls_sign_fail (n->s[0].d, tst_ms_to_ns (n->now)), GQ_OK);
+  CHECK_EQ (n->s[0].closed, 1);
+  CHECK_EQ (n->s[0].close_alert, GQ_ALERT_INTERNAL_ERROR);
+  run (n, 20000);
+  CHECK_EQ (n->s[1].closed, 1);
+  CHECK_EQ (n->s[1].close_alert, GQ_ALERT_INTERNAL_ERROR);
+  net_free (n);
+
+  /* A client with such a key and no event to ask is not made.  */
+  {
+    gq_dtls *d = NULL;
+    gq_tls_config cc;
+    gq_dtls_events ev;
+
+    memset (&cc, 0, sizeof cc);
+    memset (&ev, 0, sizeof ev);
+    ev.send = ev_send;
+    ev.data = ev_data;
+    cc.server_name = "example.test";
+    cc.trust = fx_trust;
+    cc.client_chain = fx_cli_ec.chain;
+    cc.n_client_chain = 1;
+    cc.client_key = ext;
+    CHECK_EQ (gq_dtls_client_new (&d, &cc, &ev, NULL), GQ_ERR_INVAL);
+    CHECK (d == NULL);
+  }
+  gq_privkey_free (ext);
+}
+
+
+
 int
 main (void)
 {
@@ -2445,6 +2693,8 @@ main (void)
   test_ech ();
   test_ech_listener ();
   test_certificate_compression ();
+  test_external_key ();
+  test_external_client_key ();
   TST_DONE ();
 }
 

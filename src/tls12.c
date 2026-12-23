@@ -443,6 +443,9 @@ gq_tls12_client_new (gq_tls12 **out, const gq_tls_config *cfg,
   /* QUIC is TLS 1.3 only, and TLS 1.2 has no 0-RTT.  */
   if (cfg->quic || cfg->transport_params || cfg->early_data)
     return GQ_ERR_INVAL;
+  /* TLS 1.2 cannot wait for a signature made elsewhere.  */
+  if (gq_privkey_is_external (cfg->client_key))
+    return GQ_ERR_INVAL;
   /* Refuse to run unauthenticated by accident.  */
   if (cfg->trust == NULL && sink->verify_peer == NULL)
     return GQ_ERR_INVAL;

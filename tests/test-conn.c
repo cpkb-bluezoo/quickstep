@@ -106,6 +106,12 @@ struct app
   gq_path last_mig;
   int vcalls, vresult, vok;	/* verify_peer: calls, answer, args as expected.  */
   size_t vn;
+  /* Server: requests for a signature (the sign event).  */
+  int n_sign, sign_mode;	/* Mode: 0 keep it, 1 answer at once, 2 refuse.  */
+  unsigned sign_scheme;
+  uint8_t sign_data[256];
+  size_t sign_len;
+  const gq_privkey *sign_key;	/* What answers a request.  */
 };
 
 struct pkt
@@ -1069,6 +1075,33 @@ ev_verify (void *u, const gq_slice *chain, size_t n, const char *name)
   return a->vresult;
 }
 
+static int
+sign_with (struct app *a, uint64_t now_ns)
+{
+  uint8_t sig[GQ_SIGNATURE_MAX];
+  size_t n = 0;
+
+  CHECK_EQ (gq_privkey_sign (a->sign_key, a->sign_scheme, a->sign_data,
+                             a->sign_len, sig, sizeof sig, &n), GQ_OK);
+  return gq_conn_sign_complete (a->c, sig, n, now_ns);
+}
+
+static int
+ev_sign (void *u, unsigned scheme, const uint8_t *d, size_t n)
+{
+  struct app *a = u;
+
+  a->n_sign++;
+  a->sign_scheme = scheme;
+  a->sign_len = n < sizeof a->sign_data ? n : sizeof a->sign_data;
+  memcpy (a->sign_data, d, a->sign_len);
+  if (a->sign_mode == 2)
+    return 1;
+  if (a->sign_mode == 1)
+    CHECK_EQ (sign_with (a, tst_us_ns (a->net->now)), GQ_OK);
+  return 0;
+}
+
 static void
 fill_events (gq_conn_events *e, struct app *a)
 {
@@ -1101,6 +1134,11 @@ fill_events (gq_conn_events *e, struct app *a)
 static const uint16_t *g_cgroups;
 static size_t g_n_cgroups;
 static const struct ident *g_server_ident;	/* NULL: fx_ec.  */
+static const gq_privkey *g_ext_key;	/* The server's key signs elsewhere.  */
+static int g_ext_mode;			/* How its sign event answers.  */
+static int g_ext_event = 1;		/* The server has a sign event.  */
+static const gq_privkey *g_ext_ckey;	/* The client's key signs elsewhere.  */
+static int g_ext_cmode;			/* How its sign event answers.  */
 static int g_no_cert_comp;	/* Neither end uses certificate compression.  */
 static const struct ident *g_client_ident;	/* NULL: no certificate.  */
 static int g_client_auth;	/* The server's gq_client_auth.  */
@@ -1193,6 +1231,21 @@ pair_new (const gq_conn_config *ccfg, const gq_conn_config *scfg,
     }
   fill_events (&p->cev, &p->cli);
   fill_events (&p->sev, &p->srv);
+  if (g_ext_key)
+    {
+      p->srv.sign_key = p->scfg.credentials.key;
+      p->scfg.credentials.key = g_ext_key;
+      p->srv.sign_mode = g_ext_mode;
+      if (g_ext_event)
+        p->sev.sign = ev_sign;
+    }
+  if (g_ext_ckey)
+    {
+      p->cli.sign_key = p->ccfg.client_key;
+      p->ccfg.client_key = g_ext_ckey;
+      p->cli.sign_mode = g_ext_cmode;
+      p->cev.sign = ev_sign;
+    }
   if (g_cverify)
     {
       p->ccfg.trust = g_cverify == 1 ? NULL : g_ctrust;
@@ -1353,6 +1406,270 @@ both_connected (struct net *n)
 }
 
 /* ---- Tests ---- */
+
+/* A server whose private key signs elsewhere: the handshake flight stops
+   before CertificateVerify until the application answers.  */
+static int g_wakes;
+
+static void
+count_wake (void *u, gq_conn *c)
+{
+  (void) u; (void) c;
+  g_wakes++;
+}
+
+static int
+srv_closed (struct net *n)
+{
+  return n->app[1]->closed;
+}
+
+static int
+both_closed (struct net *n)
+{
+  return n->app[0]->closed && n->app[1]->closed;
+}
+
+static void
+test_external_key (void)
+{
+  static const unsigned schemes[] = { GQ_SIG_ECDSA_SECP256R1_SHA256 };
+  gq_privkey *ext = NULL;
+  struct pair *p;
+  uint8_t sig[8] = { 1 };
+
+  CHECK_EQ (gq_privkey_external (&ext, schemes, 1), GQ_OK);
+  g_ext_key = ext;
+
+  /* Kept: the client waits while the application signs, then it goes on.  */
+  g_ext_mode = 0;
+  p = pair_new (NULL, NULL, 0, 11);
+  {
+    gq_conn_router rt;
+
+    memset (&rt, 0, sizeof rt);
+    rt.wake = count_wake;
+    gq_conn_set_router (p->srv.c, &rt);
+  }
+  CHECK (!run (&p->net, both_connected, 600000));
+  CHECK_EQ (p->srv.n_sign, 1);
+  CHECK_EQ (gq_conn_sign_pending (p->srv.c), 1);
+  CHECK_EQ (gq_conn_sign_pending (p->cli.c), 0);
+  CHECK (!p->srv.connected && !p->cli.connected);
+  CHECK_EQ (p->srv.sign_scheme, GQ_SIG_ECDSA_SECP256R1_SHA256);
+  CHECK (p->srv.sign_len == 64 + 34 + 32 || p->srv.sign_len == 64 + 34 + 48);
+  /* Bad answers are refused and it goes on waiting.  */
+  CHECK_EQ (gq_conn_sign_complete (p->srv.c, sig, 0, tst_us_ns (p->net.now)),
+            GQ_ERR_INVAL);
+  CHECK_EQ (gq_conn_sign_complete (p->srv.c, NULL, 4, tst_us_ns (p->net.now)),
+            GQ_ERR_INVAL);
+  CHECK_EQ (gq_conn_sign_pending (p->srv.c), 1);
+  {
+    int w = g_wakes;
+
+    CHECK_EQ (sign_with (&p->srv, tst_us_ns (p->net.now)), GQ_OK);
+    /* An endpoint is told there is something to send.  */
+    CHECK (g_wakes > w);
+  }
+  CHECK_EQ (gq_conn_sign_pending (p->srv.c), 0);
+  CHECK (run (&p->net, both_connected, 30000000));
+  CHECK (p->cli.connected && p->srv.connected);
+  CHECK_EQ (p->srv.n_sign, 1);
+  CHECK_EQ (p->srv.info.sig_scheme, GQ_SIG_ECDSA_SECP256R1_SHA256);
+  CHECK_EQ (p->cli.info.sig_scheme, GQ_SIG_ECDSA_SECP256R1_SHA256);
+  /* Nothing is waiting any more.  */
+  CHECK_EQ (gq_conn_sign_complete (p->srv.c, sig, 4, tst_us_ns (p->net.now)),
+            GQ_ERR_INVAL);
+  CHECK_EQ (gq_conn_sign_fail (p->srv.c, tst_us_ns (p->net.now)),
+            GQ_ERR_INVAL);
+  /* ...and it carries data.  */
+  run (&p->net, NULL, 1000000);
+  CHECK (!p->cli.closed && !p->srv.closed);
+  pair_free (p);
+
+  /* Answered from inside the event, and under loss.  */
+  g_ext_mode = 1;
+  p = pair_new (NULL, NULL, 20, 12);
+  CHECK (run (&p->net, both_connected, 60000000));
+  CHECK_EQ (p->srv.n_sign, 1);
+  pair_free (p);
+
+  /* It cannot be signed: the server closes with internal_error and the
+     client is told.  */
+  g_ext_mode = 0;
+  p = pair_new (NULL, NULL, 0, 13);
+  CHECK (!run (&p->net, both_connected, 600000));
+  {
+    int w;
+    gq_conn_router rt;
+
+    memset (&rt, 0, sizeof rt);
+    rt.wake = count_wake;
+    gq_conn_set_router (p->srv.c, &rt);
+    w = g_wakes;
+    CHECK_EQ (gq_conn_sign_fail (p->srv.c, tst_us_ns (p->net.now)), GQ_OK);
+    CHECK (g_wakes > w);
+  }
+  CHECK_EQ (p->srv.closed, 1);
+  CHECK_EQ (p->srv.ci.error, GQ_QERR_CRYPTO_BASE + GQ_ALERT_INTERNAL_ERROR);
+  CHECK_EQ (gq_conn_sign_pending (p->srv.c), 0);
+  CHECK_EQ (gq_conn_sign_complete (p->srv.c, sig, 4, tst_us_ns (p->net.now)),
+            GQ_ERR_INVAL);
+  CHECK (run (&p->net, both_closed, 5000000));
+  CHECK_EQ (p->cli.ci.error, GQ_QERR_CRYPTO_BASE + GQ_ALERT_INTERNAL_ERROR);
+  CHECK (!p->cli.connected);
+  pair_free (p);
+
+  /* The event refuses: the same.  */
+  g_ext_mode = 2;
+  p = pair_new (NULL, NULL, 0, 14);
+  CHECK (run (&p->net, srv_closed, 5000000));
+  CHECK_EQ (p->srv.n_sign, 1);
+  CHECK_EQ (p->srv.ci.error, GQ_QERR_CRYPTO_BASE + GQ_ALERT_INTERNAL_ERROR);
+  CHECK (!p->srv.connected);
+  pair_free (p);
+
+  /* A server with such a key and no event to ask is not made.  */
+  {
+    struct app a;
+    gq_conn_events ev;
+    gq_tls_server_config tc;
+    gq_conn_config sc;
+    gq_conn *c = NULL;
+
+    memset (&a, 0, sizeof a);
+    memset (&tc, 0, sizeof tc);
+    memset (&sc, 0, sizeof sc);
+    fill_events (&ev, &a);
+    tc.credentials.chain = fx_ec.chain;
+    tc.credentials.n_chain = 1;
+    tc.credentials.key = ext;
+    tc.alpn = alpn_list;
+    tc.n_alpn = 1;
+    sc.max_udp_payload = g_ceiling;
+    CHECK_EQ (gq_conn_server_new (&c, &sc, &tc, &ev, tst_now_ns ()),
+              GQ_ERR_INVAL);
+    CHECK (c == NULL);
+  }
+  CHECK_EQ (gq_conn_sign_pending (NULL), 0);
+  CHECK_EQ (gq_conn_sign_complete (NULL, sig, 4, 0), GQ_ERR_INVAL);
+  CHECK_EQ (gq_conn_sign_fail (NULL, 0), GQ_ERR_INVAL);
+  g_ext_key = NULL;
+  g_ext_mode = 0;
+  gq_privkey_free (ext);
+}
+
+/* The same for the client certificate: the client's flight stops after its
+   Certificate until the application answers.  */
+static void
+test_external_client_key (void)
+{
+  static const unsigned schemes[] = { GQ_SIG_ECDSA_SECP256R1_SHA256 };
+  gq_privkey *ext = NULL;
+  struct pair *p;
+  uint8_t sig[8] = { 1 };
+
+  CHECK_EQ (gq_privkey_external (&ext, schemes, 1), GQ_OK);
+  g_client_ident = &fx_cli_ec;
+  g_client_auth = GQ_CLIENT_AUTH_REQUIRED;
+  g_ext_ckey = ext;
+
+  /* Kept: the server waits for the rest of the client's flight.  */
+  g_ext_cmode = 0;
+  p = pair_new (NULL, NULL, 0, 21);
+  {
+    gq_conn_router rt;
+
+    memset (&rt, 0, sizeof rt);
+    rt.wake = count_wake;
+    gq_conn_set_router (p->cli.c, &rt);
+  }
+  CHECK (!run (&p->net, both_connected, 600000));
+  CHECK_EQ (p->cli.n_sign, 1);
+  CHECK_EQ (p->srv.n_sign, 0);
+  CHECK_EQ (gq_conn_sign_pending (p->cli.c), 1);
+  CHECK_EQ (gq_conn_sign_pending (p->srv.c), 0);
+  CHECK (!p->cli.connected && !p->srv.connected);
+  CHECK_EQ (p->cli.sign_scheme, GQ_SIG_ECDSA_SECP256R1_SHA256);
+  CHECK (memcmp (p->cli.sign_data + 64, "TLS 1.3, client CertificateVerify", 33)
+         == 0);
+  CHECK_EQ (gq_conn_sign_complete (p->cli.c, sig, 0, tst_us_ns (p->net.now)),
+            GQ_ERR_INVAL);
+  CHECK_EQ (gq_conn_sign_pending (p->cli.c), 1);
+  {
+    int w = g_wakes;
+
+    CHECK_EQ (sign_with (&p->cli, tst_us_ns (p->net.now)), GQ_OK);
+    CHECK (g_wakes > w);
+  }
+  CHECK (run (&p->net, both_connected, 30000000));
+  CHECK (p->cli.connected && p->srv.connected);
+  CHECK_EQ (p->cli.n_sign, 1);
+  CHECK_EQ (p->cli.info.client_sig_scheme, GQ_SIG_ECDSA_SECP256R1_SHA256);
+  CHECK_EQ (p->srv.info.client_auth_sent, 1);
+  CHECK_EQ (gq_conn_sign_complete (p->cli.c, sig, 4, tst_us_ns (p->net.now)),
+            GQ_ERR_INVAL);
+  pair_free (p);
+
+  /* From inside the event, and under loss.  */
+  g_ext_cmode = 1;
+  p = pair_new (NULL, NULL, 20, 22);
+  CHECK (run (&p->net, both_connected, 60000000));
+  CHECK_EQ (p->cli.n_sign, 1);
+  pair_free (p);
+
+  /* It cannot be signed: the client closes, and the server is told.  */
+  g_ext_cmode = 0;
+  p = pair_new (NULL, NULL, 0, 23);
+  CHECK (!run (&p->net, both_connected, 600000));
+  CHECK_EQ (gq_conn_sign_fail (p->cli.c, tst_us_ns (p->net.now)), GQ_OK);
+  CHECK_EQ (p->cli.closed, 1);
+  CHECK_EQ (p->cli.ci.error, GQ_QERR_CRYPTO_BASE + GQ_ALERT_INTERNAL_ERROR);
+  CHECK (run (&p->net, both_closed, 5000000));
+  CHECK_EQ (p->srv.ci.error, GQ_QERR_CRYPTO_BASE + GQ_ALERT_INTERNAL_ERROR);
+  pair_free (p);
+
+  /* The event refuses: the same.  */
+  g_ext_cmode = 2;
+  p = pair_new (NULL, NULL, 0, 24);
+  CHECK_EQ (p->cli.n_sign, 0);
+  CHECK (run (&p->net, both_closed, 5000000));
+  CHECK_EQ (p->cli.n_sign, 1);
+  CHECK_EQ (p->cli.ci.error, GQ_QERR_CRYPTO_BASE + GQ_ALERT_INTERNAL_ERROR);
+  pair_free (p);
+
+  /* A client with such a key and no event to ask is not made.  */
+  {
+    struct app a;
+    gq_conn_events ev;
+    gq_tls_config tc;
+    gq_conn_config cc;
+    gq_conn *c = NULL;
+
+    memset (&a, 0, sizeof a);
+    memset (&tc, 0, sizeof tc);
+    memset (&cc, 0, sizeof cc);
+    fill_events (&ev, &a);
+    tc.server_name = "example.test";
+    tc.trust = fx_trust;
+    tc.alpn = alpn_list;
+    tc.n_alpn = 1;
+    tc.client_chain = fx_cli_ec.chain;
+    tc.n_client_chain = 1;
+    tc.client_key = ext;
+    cc.max_udp_payload = g_ceiling;
+    CHECK_EQ (gq_conn_client_new (&c, &cc, &tc, &ev, tst_now_ns ()),
+              GQ_ERR_INVAL);
+    CHECK (c == NULL);
+  }
+  g_ext_ckey = NULL;
+  g_ext_cmode = 0;
+  g_client_ident = NULL;
+  g_client_auth = 0;
+  gq_privkey_free (ext);
+}
+
+
 
 static void
 test_handshake (uint32_t version, unsigned loss, uint32_t seed)
@@ -4677,6 +4994,8 @@ main (void)
   perturb_allocations ();
   gq_crypto_start (GQ_CRYPTO_DEFAULT);
   fx_setup ();
+  test_external_key ();
+  test_external_client_key ();
   test_handshake (0, 0, 1);		/* Both speak v2 by default.  */
   test_handshake (GQ_VERSION_1, 0, 4);
   test_handshake (GQ_VERSION_2, 0, 2);

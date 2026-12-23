@@ -55,6 +55,10 @@ gq_tls12_server_new (gq_tls12 **out, const gq_tls_server_config *cfg,
       && (cfg->credentials.key == NULL || cfg->credentials.chain == NULL
           || cfg->credentials.n_chain == 0))
     return GQ_ERR_INVAL;
+  /* TLS 1.2 cannot wait for a signature made elsewhere.  */
+  if (cfg->select_credentials == NULL
+      && gq_privkey_is_external (cfg->credentials.key))
+    return GQ_ERR_INVAL;
   if (cfg->n_alpn && cfg->alpn == NULL)
     return GQ_ERR_INVAL;
   /* Never ask for client certificates without a way to check them.  */
@@ -377,6 +381,8 @@ s_on_client_hello (gq_tls12 *t, gq_slice msg, gq_slice body)
     : &t->scfg.credentials;
   if (t->creds == NULL || t->creds->key == NULL || t->creds->n_chain == 0)
     return g12_fail (t, ALERT_UNRECOGNIZED_NAME, GQ_ERR_PROTOCOL);
+  if (gq_privkey_is_external (t->creds->key))
+    return g12_fail (t, GQ_ALERT_INTERNAL_ERROR, GQ_ERR_INVAL);
 
   /* Cipher suite by our preference, among those the client offers and
      that suit the certificate's key type.  */

@@ -64,10 +64,15 @@ struct gq_pubkey
   struct ml_pub *ml;		/* The ML-DSA of mldsa.c, instead of KEY.  */
 };
 
+/* The most schemes an external key can list: every scheme of policy.h.  */
+#define EXT_SCHEMES_MAX 16
+
 struct gq_privkey
 {
   gqb_privkey *key;
   struct gqi_mldsa_key *ml;	/* The ML-DSA of mldsa.c, instead of KEY.  */
+  unsigned n_ext;		/* An external key (gq_privkey_external):  */
+  unsigned ext[EXT_SCHEMES_MAX];	/* ...the schemes it can make.  */
 };
 
 /* A scheme some TLS generation allows (the callers, the engines, apply the
@@ -253,14 +258,50 @@ gq_privkey_free (gq_privkey *k)
       gq_wipe (k->ml, sizeof *k->ml);
       free (k->ml);
     }
-  else
+  else if (k->n_ext == 0)
     gqb_privkey_free (k->key);
   free (k);
 }
 
 int
+gq_privkey_external (gq_privkey **out, const unsigned *schemes, size_t n)
+{
+  gq_privkey *k;
+  size_t i;
+
+  if (out == NULL || schemes == NULL || n == 0 || n > EXT_SCHEMES_MAX)
+    return GQ_ERR_INVAL;
+  for (i = 0; i < n; i++)
+    if (!allowed_any (schemes[i]))
+      return GQ_ERR_UNSUPPORTED;
+  k = calloc (1, sizeof *k);
+  if (k == NULL)
+    return GQ_ERR_NOMEM;
+  for (i = 0; i < n; i++)
+    k->ext[i] = schemes[i];
+  k->n_ext = (unsigned) n;
+  *out = k;
+  return GQ_OK;
+}
+
+int
+gq_privkey_is_external (const gq_privkey *k)
+{
+  return k != NULL && k->n_ext != 0;
+}
+
+int
 gq_privkey_supports (const gq_privkey *k, unsigned scheme)
 {
+  if (k != NULL && k->n_ext)
+    {
+      unsigned i;
+
+      for (i = 0; i < k->n_ext; i++)
+        if (k->ext[i] == scheme)
+          return allowed_any (scheme);
+      return 0;
+    }
   if (k != NULL && k->ml)
     return allowed_any (scheme) && scheme == k->ml->scheme;
   return k != NULL && allowed_any (scheme)
@@ -274,7 +315,7 @@ gq_privkey_sign (const gq_privkey *k, unsigned scheme, const void *data,
   int r;
 
   if (k == NULL || (data == NULL && len > 0) || sig == NULL
-      || sig_len == NULL || len > (unsigned) -1)
+      || sig_len == NULL || len > (unsigned) -1 || k->n_ext)
     return GQ_ERR_INVAL;
   if (!allowed_any (scheme))
     return GQ_ERR_UNSUPPORTED;
@@ -316,5 +357,9 @@ int gq_privkey_sign (const gq_privkey *k, unsigned s, const void *d, size_t n,
                      uint8_t *sig, size_t c, size_t *sl)
 { (void) k; (void) s; (void) d; (void) n; (void) sig; (void) c; (void) sl;
   return GQ_ERR_UNAVAILABLE; }
+int gq_privkey_external (gq_privkey **o, const unsigned *s, size_t n)
+{ (void) o; (void) s; (void) n; return GQ_ERR_UNAVAILABLE; }
+int gq_privkey_is_external (const gq_privkey *k)
+{ (void) k; return 0; }
 
 #endif

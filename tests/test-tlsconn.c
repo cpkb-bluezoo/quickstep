@@ -433,6 +433,11 @@ struct tc_end
   struct bytes out, app;
   int connected, closed, err;
   gq_tls_info info;		/* As the connected event gave it.  */
+  /* The server's request for a signature.  */
+  int n_sign, sign_now, sign_refuse;
+  unsigned sign_scheme;
+  uint8_t sign_data[256];
+  size_t sign_len;
 };
 
 static int
@@ -1014,6 +1019,182 @@ tc_verify_all (void *user, const gq_slice *chain, size_t n, const char *name)
 }
 
 /* What a configuration may not say.  */
+/* ---- A private key that signs elsewhere ---- */
+
+static int
+tc_sign (void *u, unsigned scheme, const uint8_t *d, size_t n)
+{
+  struct tc_end *e = u;
+
+  e->n_sign++;
+  e->sign_scheme = scheme;
+  e->sign_len = n < sizeof e->sign_data ? n : sizeof e->sign_data;
+  memcpy (e->sign_data, d, e->sign_len);
+  if (e->sign_refuse)
+    return 1;
+  if (e->sign_now)
+    {
+      uint8_t sig[GQ_SIGNATURE_MAX];
+      size_t sl = 0;
+
+      CHECK_EQ (gq_privkey_sign (server_key, scheme, d, n, sig, sizeof sig,
+                                 &sl), GQ_OK);
+      CHECK_EQ (gq_tlsconn_sign_complete (e->c, sig, sl, tst_now_ns ()),
+                GQ_OK);
+    }
+  return 0;
+}
+
+/* What the real key makes of the request the server kept.  */
+static size_t
+tc_answer (const struct tc_end *sv, uint8_t *sig)
+{
+  size_t sl = 0;
+
+  CHECK_EQ (gq_privkey_sign (server_key, sv->sign_scheme, sv->sign_data,
+                             sv->sign_len, sig, GQ_SIGNATURE_MAX, &sl),
+            GQ_OK);
+  return sl;
+}
+
+static void
+tc_external_setup (struct tc_end *cl, struct tc_end *sv, gq_tls_config *cc,
+                   gq_tls_server_config *sc, gq_tlsconn_events *ce,
+                   gq_tlsconn_events *se, gq_privkey **ext,
+                   gq_slice *chain, int with_sign)
+{
+  static const unsigned schemes[] = { GQ_SIG_ECDSA_SECP256R1_SHA256 };
+
+  memset (cl, 0, sizeof *cl);
+  memset (sv, 0, sizeof *sv);
+  memset (cc, 0, sizeof *cc);
+  memset (sc, 0, sizeof *sc);
+  memset (ce, 0, sizeof *ce);
+  memset (se, 0, sizeof *se);
+  CHECK_EQ (gq_privkey_external (ext, schemes, 1), GQ_OK);
+  chain[0] = (gq_slice) { leaf_der, leaf_len };
+  cc->server_name = "example.test";
+  cc->trust = trust;
+  sc->credentials.chain = chain;
+  sc->credentials.n_chain = 1;
+  sc->credentials.key = *ext;
+  ce->user = cl;
+  se->user = sv;
+  ce->write = se->write = tc_write;
+  ce->data = se->data = tc_data;
+  ce->connected = se->connected = tc_connected;
+  ce->closed = se->closed = tc_closed;
+  if (with_sign)
+    se->sign = tc_sign;
+}
+
+static void
+tc_external_free (struct tc_end *cl, struct tc_end *sv, gq_privkey *ext)
+{
+  gq_tlsconn_free (cl->c);
+  gq_tlsconn_free (sv->c);
+  gq_privkey_free (ext);
+  free (cl->out.p); free (cl->app.p); free (sv->out.p); free (sv->app.p);
+}
+
+static void
+test_external_key (void)
+{
+  struct tc_end cl, sv;
+  gq_tls_config cc;
+  gq_tls_server_config sc;
+  gq_tlsconn_events ce, se;
+  gq_privkey *ext;
+  gq_slice chain[1];
+  uint8_t sig[GQ_SIGNATURE_MAX];
+  static const uint8_t msg[] = "hello over a key held elsewhere";
+  size_t sl;
+
+  /* The server stops before CertificateVerify and goes on when answered.  */
+  tc_external_setup (&cl, &sv, &cc, &sc, &ce, &se, &ext, chain, 1);
+  CHECK_EQ (gq_tlsconn_client_new (&cl.c, &cc, &ce), GQ_OK);
+  CHECK_EQ (gq_tlsconn_server_new (&sv.c, &sc, &se), GQ_OK);
+  CHECK_EQ (gq_tlsconn_start (cl.c, tst_now_ns ()), GQ_OK);
+  CHECK_EQ (tc_run (&cl, &sv, 0), GQ_OK);
+  CHECK_EQ (sv.n_sign, 1);
+  CHECK_EQ (sv.sign_scheme, GQ_SIG_ECDSA_SECP256R1_SHA256);
+  CHECK_EQ (gq_tlsconn_sign_pending (sv.c), 1);
+  CHECK (!sv.connected && !cl.connected);
+  /* Too short, too long, nothing: refused, and it goes on waiting.  */
+  CHECK_EQ (gq_tlsconn_sign_complete (sv.c, sig, 0, tst_now_ns ()),
+            GQ_ERR_INVAL);
+  CHECK_EQ (gq_tlsconn_sign_complete (sv.c, NULL, 5, tst_now_ns ()),
+            GQ_ERR_INVAL);
+  CHECK_EQ (gq_tlsconn_sign_pending (sv.c), 1);
+  CHECK_EQ (sv.closed, 0);
+  sl = tc_answer (&sv, sig);
+  sv.out.n = 0;
+  CHECK_EQ (gq_tlsconn_sign_complete (sv.c, sig, sl, tst_now_ns ()), GQ_OK);
+  CHECK (sv.out.n > 0);		/* The rest of the flight was written.  */
+  CHECK_EQ (gq_tlsconn_sign_pending (sv.c), 0);
+  CHECK_EQ (tc_run (&cl, &sv, 0), GQ_OK);
+  CHECK (cl.connected && sv.connected);
+  CHECK_EQ (sv.info.sig_scheme, GQ_SIG_ECDSA_SECP256R1_SHA256);
+  /* Data goes both ways.  */
+  CHECK_EQ (gq_tlsconn_send (cl.c, msg, sizeof msg), GQ_OK);
+  CHECK_EQ (gq_tlsconn_send (sv.c, msg, sizeof msg), GQ_OK);
+  CHECK_EQ (tc_run (&cl, &sv, 0), GQ_OK);
+  CHECK (sv.app.n == sizeof msg && memcmp (sv.app.p, msg, sizeof msg) == 0);
+  CHECK (cl.app.n == sizeof msg && memcmp (cl.app.p, msg, sizeof msg) == 0);
+  /* Nothing is waiting any more.  */
+  CHECK_EQ (gq_tlsconn_sign_complete (sv.c, sig, sl, tst_now_ns ()),
+            GQ_ERR_INVAL);
+  CHECK_EQ (gq_tlsconn_sign_fail (sv.c), GQ_ERR_INVAL);
+  tc_external_free (&cl, &sv, ext);
+
+  /* An answer from inside the event, a byte at a time.  */
+  tc_external_setup (&cl, &sv, &cc, &sc, &ce, &se, &ext, chain, 1);
+  CHECK_EQ (gq_tlsconn_client_new (&cl.c, &cc, &ce), GQ_OK);
+  CHECK_EQ (gq_tlsconn_server_new (&sv.c, &sc, &se), GQ_OK);
+  sv.sign_now = 1;
+  CHECK_EQ (gq_tlsconn_start (cl.c, tst_now_ns ()), GQ_OK);
+  CHECK_EQ (tc_run (&cl, &sv, 1), GQ_OK);
+  CHECK (cl.connected && sv.connected);
+  CHECK_EQ (sv.n_sign, 1);
+  tc_external_free (&cl, &sv, ext);
+
+  /* It cannot be signed: the server ends with internal_error.  */
+  tc_external_setup (&cl, &sv, &cc, &sc, &ce, &se, &ext, chain, 1);
+  CHECK_EQ (gq_tlsconn_client_new (&cl.c, &cc, &ce), GQ_OK);
+  CHECK_EQ (gq_tlsconn_server_new (&sv.c, &sc, &se), GQ_OK);
+  CHECK_EQ (gq_tlsconn_start (cl.c, tst_now_ns ()), GQ_OK);
+  CHECK_EQ (tc_run (&cl, &sv, 0), GQ_OK);
+  CHECK_EQ (gq_tlsconn_sign_pending (sv.c), 1);
+  CHECK_EQ (gq_tlsconn_sign_fail (sv.c), GQ_OK);
+  CHECK_EQ (sv.closed, 1);
+  CHECK_EQ (sv.err, GQ_ERR_HANDLER);
+  CHECK (gq_tlsconn_is_closed (sv.c));
+  CHECK_EQ (gq_tlsconn_sign_pending (sv.c), 0);
+  CHECK_EQ (gq_tlsconn_sign_complete (sv.c, sig, 8, tst_now_ns ()),
+            GQ_ERR_INVAL);
+  tc_external_free (&cl, &sv, ext);
+
+  /* The event refuses: the receive that asked for it fails.  */
+  tc_external_setup (&cl, &sv, &cc, &sc, &ce, &se, &ext, chain, 1);
+  CHECK_EQ (gq_tlsconn_client_new (&cl.c, &cc, &ce), GQ_OK);
+  CHECK_EQ (gq_tlsconn_server_new (&sv.c, &sc, &se), GQ_OK);
+  sv.sign_refuse = 1;
+  CHECK_EQ (gq_tlsconn_start (cl.c, tst_now_ns ()), GQ_OK);
+  CHECK (tc_run (&cl, &sv, 0) != GQ_OK);
+  CHECK_EQ (sv.closed, 1);
+  CHECK (!sv.connected);
+  tc_external_free (&cl, &sv, ext);
+
+  /* Without the event nobody could sign, so there is no server.  */
+  tc_external_setup (&cl, &sv, &cc, &sc, &ce, &se, &ext, chain, 0);
+  CHECK_EQ (gq_tlsconn_server_new (&sv.c, &sc, &se), GQ_ERR_INVAL);
+  CHECK (sv.c == NULL);
+  gq_privkey_free (ext);
+  CHECK_EQ (gq_tlsconn_sign_pending (NULL), 0);
+  CHECK_EQ (gq_tlsconn_sign_fail (NULL), GQ_ERR_INVAL);
+  CHECK_EQ (gq_tlsconn_sign_complete (NULL, sig, 8, 0), GQ_ERR_INVAL);
+}
+
 static void
 test_dane_config (void)
 {
@@ -1491,6 +1672,7 @@ main (void)
   test_certificate_compression ();
   test_dane ();
   test_dane_config ();
+  test_external_key ();
   test_coalesced_key_updates ();
   test_many_key_updates ();
   test_ccs_before_the_hello ();

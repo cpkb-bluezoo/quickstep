@@ -334,6 +334,10 @@ gq_tls_client_new (gq_tls **out, const gq_tls_config *cfg,
   if (out == NULL || cfg == NULL || sink == NULL || sink->send == NULL
       || sink->secret == NULL)
     return GQ_ERR_INVAL;
+  /* A client certificate signed elsewhere needs the sink to ask for the
+     signature.  */
+  if (gq_privkey_is_external (cfg->client_key) && sink->sign == NULL)
+    return GQ_ERR_INVAL;
   /* DANE: records of the server's, which take the place of the trust store,
      and are not to be silently set aside: not for a callback of the
      application's, which decides on its own, nor for the TLS 1.2 engine,
@@ -1886,6 +1890,24 @@ send_client_auth (gq_tls *t)
       t->info.client_auth_sent = 1;
       if (gqi_tr_hash (t, th) != GQ_OK)
         r = gqi_fail (t, GQ_ALERT_INTERNAL_ERROR, GQ_ERR_CRYPTO);
+      else if (gq_privkey_is_external (t->cfg.client_key))
+        {
+          /* The signature is made elsewhere: say what is to be signed and
+             wait, from here on in ST_WAIT_CSIGN.  The state is set before
+             the sink is asked, which may answer from inside the call.  */
+          if (t->sink.sign == NULL)
+            r = gqi_fail (t, GQ_ALERT_INTERNAL_ERROR, GQ_ERR_INVAL);
+          else
+            {
+              t->sign_content_len = gqi_cv_content (t->sign_content, 0, th,
+                                                    t->hlen);
+              t->sign_scheme = (uint16_t) scheme;
+              t->st = ST_WAIT_CSIGN;
+              if (t->sink.sign (t->sink.user, scheme, t->sign_content,
+                                t->sign_content_len))
+                r = gqi_fail (t, GQ_ALERT_INTERNAL_ERROR, GQ_ERR_HANDLER);
+            }
+        }
       else
         {
           n = gqi_cv_content (content, 0, th, t->hlen);
@@ -1927,6 +1949,40 @@ send_finished (gq_tls *t)
     gq_build_finished (&w, v);
   }
   return gqi_send_hs (t, &w);
+}
+
+/* Our Finished and what follows it: the end of the client's handshake, once
+   the certificate flight (if any) is out.  */
+static int
+client_finish (gq_tls *t)
+{
+  uint8_t th[GQ_MAX_HASH_LEN];
+
+  TRY (send_finished (t));
+  if (gqi_tr_hash (t, th) != GQ_OK
+      || gq_ks_resumption_master (&t->ks, th, t->resm) != GQ_OK)
+    return gqi_fail (t, GQ_ALERT_INTERNAL_ERROR, GQ_ERR_CRYPTO);
+
+  TRY (gqi_emit_secret (t, GQ_LEVEL_APPLICATION, GQ_DIR_WRITE, t->cas));
+  t->st = ST_CONNECTED;
+  if (t->sink.complete && t->sink.complete (t->sink.user, &t->info))
+    return gqi_fail (t, GQ_ALERT_INTERNAL_ERROR, GQ_ERR_HANDLER);
+  return GQ_OK;
+}
+
+/* The signature our CertificateVerify was waiting for.  */
+static int
+client_sign_complete (gq_tls *t, const uint8_t *sig, size_t len)
+{
+  uint8_t buf[GQ_SIGNATURE_MAX + 16];
+  gq_slice s = { sig, len };
+  gq_wbuf w;
+
+  gq_wbuf_init (&w, buf, sizeof buf);
+  gq_build_certificate_verify (&w, t->sign_scheme, s);
+  TRY (gqi_send_hs (t, &w));
+  t->info.client_sig_scheme = t->sign_scheme;
+  return client_finish (t);
 }
 
 static int
@@ -1995,17 +2051,13 @@ on_finished (gq_tls *t, gq_slice msg, gq_slice body)
   if (t->cert_req)
     TRY (send_client_auth (t));
 
-  /* Client Finished.  */
-  TRY (send_finished (t));
-  if (gqi_tr_hash (t, th) != GQ_OK
-      || gq_ks_resumption_master (&t->ks, th, t->resm) != GQ_OK)
-    return gqi_fail (t, GQ_ALERT_INTERNAL_ERROR, GQ_ERR_CRYPTO);
+  /* Our CertificateVerify is being signed elsewhere: the rest follows the
+     answer (or already did, if the sink answered from inside the call).  */
+  if (t->st != ST_WAIT_FIN)
+    return GQ_OK;
 
-  TRY (gqi_emit_secret (t, GQ_LEVEL_APPLICATION, GQ_DIR_WRITE, t->cas));
-  t->st = ST_CONNECTED;
-  if (t->sink.complete && t->sink.complete (t->sink.user, &t->info))
-    return gqi_fail (t, GQ_ALERT_INTERNAL_ERROR, GQ_ERR_HANDLER);
-  return GQ_OK;
+  /* Client Finished.  */
+  return client_finish (t);
 }
 
 /* ------------------------------------------------------------------ */
@@ -2514,4 +2566,32 @@ int
 gq_tls_early_data_accepted (const gq_tls *t)
 {
   return t != NULL && t->early_accepted;
+}
+
+int
+gq_tls_sign_pending (const gq_tls *t)
+{
+  return t != NULL && (t->st == ST_S_WAIT_SIGN || t->st == ST_WAIT_CSIGN);
+}
+
+int
+gq_tls_sign_complete (gq_tls *t, const uint8_t *sig, size_t len,
+                      uint64_t now_ns)
+{
+  if (t == NULL || (t->st != ST_S_WAIT_SIGN && t->st != ST_WAIT_CSIGN)
+      || sig == NULL || len == 0 || len > GQ_SIGNATURE_MAX)
+    return GQ_ERR_INVAL;
+  t->now_ns = now_ns;
+  if (t->st == ST_WAIT_CSIGN)
+    return client_sign_complete (t, sig, len);
+  return gqi_server_sign_complete (t, sig, len);
+}
+
+int
+gq_tls_sign_fail (gq_tls *t)
+{
+  if (t == NULL || (t->st != ST_S_WAIT_SIGN && t->st != ST_WAIT_CSIGN))
+    return GQ_ERR_INVAL;
+  gqi_fail (t, GQ_ALERT_INTERNAL_ERROR, GQ_ERR_HANDLER);
+  return GQ_OK;
 }

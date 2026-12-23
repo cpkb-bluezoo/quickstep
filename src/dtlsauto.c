@@ -365,6 +365,12 @@ gq_dtlsauto_server_new (gq_dtlsauto **out, const gq_tls_server_config *config,
     only = V13;
   else if (versions == GQ_DTLSAUTO_DTLS12)
     only = V12;
+  /* A key that signs elsewhere is for the engine that can wait for the
+     signature, and needs the event that asks for it.  */
+  if (config->select_credentials == NULL
+      && gq_privkey_is_external (config->credentials.key)
+      && (only != V13 || events->sign == NULL))
+    return GQ_ERR_INVAL;
   c = calloc (1, sizeof *c);
   if (c == NULL)
     return GQ_ERR_NOMEM;
@@ -389,6 +395,29 @@ gq_dtlsauto_server_new (gq_dtlsauto **out, const gq_tls_server_config *config,
     }
   *out = c;
   return GQ_OK;
+}
+
+int
+gq_dtlsauto_sign_pending (const gq_dtlsauto *c)
+{
+  return c != NULL && c->d13 != NULL && gq_dtls_sign_pending (c->d13);
+}
+
+int
+gq_dtlsauto_sign_complete (gq_dtlsauto *c, const uint8_t *sig, size_t len,
+                           uint64_t now)
+{
+  if (c == NULL || c->d13 == NULL)
+    return GQ_ERR_INVAL;
+  return gq_dtls_sign_complete (c->d13, sig, len, now);
+}
+
+int
+gq_dtlsauto_sign_fail (gq_dtlsauto *c, uint64_t now)
+{
+  if (c == NULL || c->d13 == NULL)
+    return GQ_ERR_INVAL;
+  return gq_dtls_sign_fail (c->d13, now);
 }
 
 void
@@ -525,6 +554,11 @@ gq_dtlsauto_client_new (gq_dtlsauto **out, const gq_tls_config *config,
       || config->transport_params)
     return GQ_ERR_INVAL;
   *out = NULL;
+  /* A client certificate whose key signs elsewhere is for the engine that
+     can wait for the signature, DTLS 1.3, and needs the event that asks.  */
+  if (gq_privkey_is_external (config->client_key)
+      && (norm (versions) != GQ_DTLSAUTO_DTLS13 || events->sign == NULL))
+    return GQ_ERR_INVAL;
   c = calloc (1, sizeof *c);
   if (c == NULL)
     return GQ_ERR_NOMEM;
@@ -555,6 +589,7 @@ gq_dtlsauto_client_new (gq_dtlsauto **out, const gq_tls_config *config,
       c->wev.connected = events->connected ? w_connected : NULL;
       c->wev.ticket = events->ticket ? w_ticket : NULL;
       c->wev.verify_peer = events->verify_peer ? w_verify : NULL;
+      c->wev.sign = NULL;	/* Not needed: an external key is DTLS 1.3 only.  */
       c->wev.closed = w_closed;
       c->undecided = 1;
       r = gq_dtls_client_new (&c->d13, &c->ccfg, &c->wev,

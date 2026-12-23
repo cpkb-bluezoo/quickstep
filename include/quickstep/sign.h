@@ -87,10 +87,27 @@ void gq_privkey_free (gq_privkey *key);
 int gq_privkey_supports (const gq_privkey *key, unsigned scheme);
 
 /* Sign DATA.  SIG needs CAP bytes (GQ_SIGNATURE_MAX is always enough);
-   the length is stored in *SIG_LEN.  */
+   the length is stored in *SIG_LEN.  GQ_ERR_INVAL for an external key, which
+   signs elsewhere.  */
 int gq_privkey_sign (const gq_privkey *key, unsigned scheme,
                      const void *data, size_t len,
                      uint8_t *sig, size_t cap, size_t *sig_len);
+
+/* A private key that this library does not hold: a hardware module, a key
+   service, anything that signs for the application.  The key is a name for
+   it, listing the N signature schemes (gq_sigscheme code points) that it
+   can make, in the order of the application's preference.  The engines
+   choose one of them as they would for a key they hold, and instead of
+   signing, ask the application's sink for the signature (gq_tls_sink.sign)
+   and go on when gq_tls_sign_complete gives it to them.  GQ_ERR_UNSUPPORTED
+   if a scheme is one policy does not allow.  The engines that can wait for a
+   signature are the TLS 1.3 ones, as a server and as a client with a
+   certificate (and with them QUIC, DTLS 1.3 and gq_tlsconn); TLS 1.2 and
+   DTLS 1.2 refuse such a key.  */
+int gq_privkey_external (gq_privkey **out, const unsigned *schemes, size_t n);
+
+/* 1 if KEY was made by gq_privkey_external.  */
+int gq_privkey_is_external (const gq_privkey *key);
 
 #ifdef __cplusplus
 }

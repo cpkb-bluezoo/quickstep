@@ -64,6 +64,9 @@ gq_tlsauto_server_new (gq_tlsauto **out, const gq_tls_server_config *config,
 
   if (out == NULL || config == NULL || events == NULL)
     return GQ_ERR_INVAL;
+  /* Not with a key that signs elsewhere: TLS 1.2 cannot wait for it.  */
+  if (gq_privkey_is_external (config->credentials.key))
+    return GQ_ERR_INVAL;
   *out = NULL;
   c = calloc (1, sizeof *c);
   if (c == NULL)
@@ -318,6 +321,8 @@ gq_tlsauto_client_new (gq_tlsauto **out, const gq_tls_config *config,
   if (out == NULL || config == NULL || events == NULL || config->quic
       || config->transport_params)
     return GQ_ERR_INVAL;	/* QUIC is TLS 1.3 only: no negotiating.  */
+  if (gq_privkey_is_external (config->client_key))
+    return GQ_ERR_INVAL;
   *out = NULL;
   c = calloc (1, sizeof *c);
   if (c == NULL)

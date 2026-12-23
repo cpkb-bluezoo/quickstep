@@ -1230,6 +1230,14 @@ sink_alert (void *user, unsigned code)
 }
 
 static int
+sink_sign (void *user, unsigned scheme, const uint8_t *data, size_t len)
+{
+  gq_conn *c = user;
+
+  return c->ev.sign (c->ev.user, scheme, data, len);
+}
+
+static int
 sink_verify (void *user, const gq_slice *chain, size_t n, const char *name)
 {
   gq_conn *c = user;
@@ -1294,6 +1302,10 @@ make_sink (gq_conn *c, gq_tls_sink *k)
   /* Only a client verifies a certificate chain here.  */
   if (c->role == GQ_ROLE_CLIENT && c->ev.verify_peer)
     k->verify_peer = sink_verify;
+  /* A server signs its CertificateVerify and a client its, if it has a
+     certificate, with a key that may be somewhere else.  */
+  if (c->ev.sign)
+    k->sign = sink_sign;
 }
 
 /* ---- Creation ---- */
@@ -1632,6 +1644,12 @@ gq_conn_server_accept (gq_conn **out, const gq_conn_config *config,
 
   if (out == NULL || tls == NULL || tls->n_alpn == 0)
     return GQ_ERR_INVAL;
+  /* A key that signs elsewhere needs the event that asks for the signature;
+     say so now and not at the first Initial.  */
+  if (tls->select_credentials == NULL
+      && gq_privkey_is_external (tls->credentials.key)
+      && (events == NULL || events->sign == NULL))
+    return GQ_ERR_INVAL;
   *out = NULL;
   c = conn_alloc (GQ_ROLE_SERVER, config, events, GQ_NS_TO_US (now_ns),
                   acc && acc->retry_scid.len ? &acc->retry_scid : NULL);
@@ -1849,6 +1867,52 @@ int
 gq_conn_peer_validated (const gq_conn *c)
 {
   return c->role == GQ_ROLE_CLIENT || c->peer_addr_validated;
+}
+
+int
+gq_conn_sign_pending (const gq_conn *c)
+{
+  return c != NULL && c->tls != NULL && c->state < GQ_CONN_CLOSING
+    && gq_tls_sign_pending (c->tls);
+}
+
+int
+gq_conn_sign_complete (gq_conn *c, const uint8_t *sig, size_t len,
+                       uint64_t now_ns)
+{
+  int r;
+
+  if (c == NULL || c->tls == NULL || c->state >= GQ_CONN_CLOSING)
+    return GQ_ERR_INVAL;
+  c->now = GQ_NS_TO_US (now_ns);
+  r = gq_tls_sign_complete (c->tls, sig, len, now_ns);
+  if (r != GQ_OK && r != GQ_ERR_INVAL)
+    {
+      /* The engine told the sink of its alert, which closed the connection;
+         if it did not get so far, close it here.  */
+      int alert = gq_tls_alert (c->tls);
+
+      conn_fail (c, alert >= 0 ? GQ_QERR_CRYPTO_BASE + (unsigned) alert
+                               : GQ_QERR_PROTOCOL_VIOLATION,
+                 "handshake failed");
+    }
+  if (r != GQ_ERR_INVAL)
+    conn_wake (c);
+  return r;
+}
+
+int
+gq_conn_sign_fail (gq_conn *c, uint64_t now_ns)
+{
+  int r;
+
+  if (c == NULL || c->tls == NULL || c->state >= GQ_CONN_CLOSING)
+    return GQ_ERR_INVAL;
+  c->now = GQ_NS_TO_US (now_ns);
+  r = gq_tls_sign_fail (c->tls);
+  if (r == GQ_OK)
+    conn_wake (c);
+  return r;
 }
 
 uint32_t

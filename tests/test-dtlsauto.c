@@ -139,6 +139,27 @@ ev_closed (void *u, int error, int alert)
 /* A session the clients of net_new offer, if set.  */
 static const gq_tls_session *g_resume;
 
+/* If set, the server's key signs elsewhere: the sign event answers at once
+   with the real key.  */
+static const gq_privkey *g_ext_key;
+static const gq_privkey *g_ext_ckey;	/* The client's key signs elsewhere.  */
+static int g_ext_event = 1;
+static int g_n_sign;
+
+static int
+ev_sign (void *u, unsigned scheme, const uint8_t *d, size_t n)
+{
+  uint8_t sig[GQ_SIGNATURE_MAX];
+  size_t sl = 0;
+  struct side *s = u;
+
+  g_n_sign++;
+  CHECK_EQ (gq_privkey_sign (s->idx == 0 ? fx_cli_ec.key : fx_ec.key, scheme,
+                             d, n, sig, sizeof sig, &sl), GQ_OK);
+  return gq_dtlsauto_sign_complete (s->a, sig, sl,
+                                    tst_ms_to_ns (s->net->now)) != GQ_OK;
+}
+
 /* CLIENT and SERVER are the version flags each end is allowed.  */
 /* The engines' wall clock, and the time the session below was received:
    fixed, so that nothing depends on the date.  */
@@ -167,16 +188,31 @@ net_new (unsigned client, unsigned server, int front)
   cc.trust = fx_trust;
   cc.resume = g_resume;
   ev.user = &n->s[0];
+  if (g_ext_ckey)
+    {
+      cc.client_chain = fx_cli_ec.chain;
+      cc.n_client_chain = 1;
+      cc.client_key = g_ext_ckey;
+      ev.sign = ev_sign;
+    }
   CHECK_EQ (gq_dtlsauto_client_new (&n->s[0].a, &cc, &ev, NULL, client),
             GQ_OK);
+  ev.sign = NULL;
 
   memset (&creds, 0, sizeof creds);
   creds.chain = fx_ec.chain;
   creds.n_chain = 1;
-  creds.key = fx_ec.key;
+  creds.key = g_ext_key ? g_ext_key : fx_ec.key;
   memset (&n->sc, 0, sizeof n->sc);
   n->sc.credentials = creds;
+  if (g_ext_ckey)
+    {
+      n->sc.client_auth = GQ_CLIENT_AUTH_REQUIRED;
+      n->sc.client_trust = fx_trust;
+    }
   ev.user = &n->s[1];
+  if (g_ext_key && g_ext_event)
+    ev.sign = ev_sign;
   n->sev = ev;
   n->sver = server;
   if (front)
@@ -486,6 +522,94 @@ big_ticket (int front, int lose)
   g_resume = NULL;
 }
 
+/* A server whose key signs elsewhere is DTLS 1.3 only and has the event.  */
+static void
+test_external_key (void)
+{
+  static const unsigned schemes[] = { GQ_SIG_ECDSA_SECP256R1_SHA256 };
+  gq_privkey *ext = NULL;
+  gq_dtlsauto *a = NULL;
+  gq_dtls_events ev;
+  gq_tls_server_config sc;
+  uint8_t junk[4] = { 1, 2, 3, 4 };
+  int front;
+
+  CHECK_EQ (gq_privkey_external (&ext, schemes, 1), GQ_OK);
+  g_ext_key = ext;
+
+  /* DTLS 1.3 only, with and without the cookie front door: it signs.  */
+  for (front = 0; front <= 1; front++)
+    {
+      g_n_sign = 0;
+      one (D13, D13, front, 0, 0xfefc);
+      CHECK_EQ (g_n_sign, 1);
+      one (BOTH, D13, front, 0, 0xfefc);
+      CHECK_EQ (g_n_sign, 2);
+    }
+
+  /* Anything that could end up at DTLS 1.2, or has no event, is refused.  */
+  memset (&sc, 0, sizeof sc);
+  sc.credentials.chain = fx_ec.chain;
+  sc.credentials.n_chain = 1;
+  sc.credentials.key = ext;
+  memset (&ev, 0, sizeof ev);
+  ev.send = ev_send;
+  ev.data = ev_data;
+  ev.sign = ev_sign;
+  CHECK_EQ (gq_dtlsauto_server_new (&a, &sc, &ev, NULL, BOTH, NULL),
+            GQ_ERR_INVAL);
+  CHECK_EQ (gq_dtlsauto_server_new (&a, &sc, &ev, NULL, D12, NULL),
+            GQ_ERR_INVAL);
+  CHECK (a == NULL);
+  ev.sign = NULL;
+  CHECK_EQ (gq_dtlsauto_server_new (&a, &sc, &ev, NULL, D13, NULL),
+            GQ_ERR_INVAL);
+  CHECK (a == NULL);
+  ev.sign = ev_sign;
+  CHECK_EQ (gq_dtlsauto_server_new (&a, &sc, &ev, NULL, D13, NULL), GQ_OK);
+  CHECK_EQ (gq_dtlsauto_sign_pending (a), 0);
+  CHECK_EQ (gq_dtlsauto_sign_complete (a, junk, 4, 0), GQ_ERR_INVAL);
+  CHECK_EQ (gq_dtlsauto_sign_fail (a, 0), GQ_ERR_INVAL);
+  gq_dtlsauto_free (a);
+  CHECK_EQ (gq_dtlsauto_sign_pending (NULL), 0);
+  CHECK_EQ (gq_dtlsauto_sign_complete (NULL, junk, 4, 0), GQ_ERR_INVAL);
+  CHECK_EQ (gq_dtlsauto_sign_fail (NULL, 0), GQ_ERR_INVAL);
+
+  g_ext_key = NULL;
+
+  /* The same for a client certificate: DTLS 1.3 only, with the event.  */
+  g_ext_ckey = ext;
+  g_n_sign = 0;
+  for (front = 0; front <= 1; front++)
+    {
+      one (D13, D13, front, 0, 0xfefc);
+      one (D13, BOTH, front, 0, 0xfefc);
+    }
+  CHECK_EQ (g_n_sign, 4);
+  {
+    gq_tls_config cc;
+
+    memset (&cc, 0, sizeof cc);
+    cc.server_name = "example.test";
+    cc.trust = fx_trust;
+    cc.client_chain = fx_cli_ec.chain;
+    cc.n_client_chain = 1;
+    cc.client_key = ext;
+    CHECK_EQ (gq_dtlsauto_client_new (&a, &cc, &ev, NULL, BOTH), GQ_ERR_INVAL);
+    CHECK_EQ (gq_dtlsauto_client_new (&a, &cc, &ev, NULL, D12), GQ_ERR_INVAL);
+    CHECK (a == NULL);
+    ev.sign = NULL;
+    CHECK_EQ (gq_dtlsauto_client_new (&a, &cc, &ev, NULL, D13), GQ_ERR_INVAL);
+    CHECK (a == NULL);
+    ev.sign = ev_sign;
+    CHECK_EQ (gq_dtlsauto_client_new (&a, &cc, &ev, NULL, D13), GQ_OK);
+    gq_dtlsauto_free (a);
+  }
+  g_ext_ckey = NULL;
+  gq_privkey_free (ext);
+}
+
+
 int
 main (void)
 {
@@ -523,6 +647,7 @@ main (void)
   fragmented_classify (D12, 0xfefd);
   sentinel (BOTH, 1);
   sentinel (D12, 0);
+  test_external_key ();
   TST_DONE ();
 }
 

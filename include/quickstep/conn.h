@@ -253,6 +253,18 @@ typedef struct gq_conn_events
      tests.  Not used by servers.  */
   int (*verify_peer) (void *user, const gq_slice *chain, size_t n,
                       const char *server_name);
+  /* The signature for CertificateVerify, for credentials (a server's) or a
+     client certificate whose private key is external (gq_privkey_external): a
+     hardware module or a key service that signs for the application.  Sign DATA (LEN bytes) with
+     SCHEME and give the result to gq_conn_sign_complete, from this call or
+     any later one, or say with gq_conn_sign_fail that it cannot be made.
+     DATA stays valid until then.  Return nonzero to close the connection
+     now.  The server's Initial and Handshake packets so far go out as usual
+     and the rest of its flight waits; the connection takes in what the
+     client sends, and its idle timer runs, so an answer that takes longer
+     than the idle timeout finds the connection gone.  Required of a
+     connection whose key is external.  */
+  int (*sign) (void *user, unsigned scheme, const uint8_t *data, size_t len);
 } gq_conn_events;
 
 /* The congestion controller (gq_conn_config.congestion_control).  Both run
@@ -689,6 +701,28 @@ int gq_conn_early_data_accepted (const gq_conn *c);
    that sends to an unvalidated peer is held to the anti-amplification
    limit.  */
 int gq_conn_peer_validated (const gq_conn *c);
+
+/* 1 while the connection waits for the signature the sign event
+   asked for.  */
+int gq_conn_sign_pending (const gq_conn *c);
+
+/* The signature SIG (LEN bytes, at most GQ_SIGNATURE_MAX) that the
+   sign event asked for.  The rest of the handshake flight is queued and goes
+   out with the next packets gq_conn_send makes, so call that and
+   gq_conn_timeout again afterwards as after any input.  NOW_NS is the time as
+   for gq_conn_recv.  It may be called from inside the sign event.  GQ_ERR_INVAL
+   if nothing is waiting (or the connection has ended) or the signature is
+   empty or too long, in which case the connection goes on waiting; another
+   status means the handshake failed and the connection is closing.  A
+   signature that is wrong is found by the client, which closes the
+   connection.  */
+int gq_conn_sign_complete (gq_conn *c, const uint8_t *sig, size_t len,
+                           uint64_t now_ns);
+
+/* The signature cannot be made.  The connection closes with the
+   crypto error for internal_error.  GQ_OK, or GQ_ERR_INVAL if nothing is
+   waiting.  */
+int gq_conn_sign_fail (gq_conn *c, uint64_t now_ns);
 
 /* ---- Endpoint support ---- */
 

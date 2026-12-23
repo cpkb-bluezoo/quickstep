@@ -593,6 +593,7 @@ that everything excluded here is rejected.
 * Record size limit::
 * Certificate compression::
 * DANE::
+* External keys::
 * Encrypted Client Hello::
 * DTLS 1.3::
 * DTLS 1.2::
@@ -960,6 +961,84 @@ names and extensions and an intermediate, which is more text, may be
 better.  ML-DSA chains, which are almost all key and signature, will save
 little.  The compression has been tested against the library's own
 client and server, and not against another stack.
+
+@node External keys
+@section External keys: signing done elsewhere
+@cindex external key
+@cindex HSM
+@cindex remote signing
+@findex gq_privkey_external
+
+The library starts no threads, so it cannot move work off the thread that calls
+it, and the work in a handshake is small (an ECDSA P-256 server handshake
+takes about a quarter of a millisecond on one core, an RSA-2048 one about a
+millisecond, all but the signature being cheap).  What a server may not be
+able to do at all is sign: its private key may be in a hardware module or a
+key service that the application asks over a network.  For that
+@code{gq_privkey_external (&key, schemes, n)} makes a key that names the
+signature schemes it can make, at most 16, each of which the policy allows,
+and holds nothing else.  It goes into @code{credentials.key} as any key does
+(or comes from @code{select_credentials}), the certificate chain being given
+as usual, and it signs nothing itself: @code{gq_privkey_sign} on it is
+@code{GQ_ERR_INVAL}.  @code{gq_privkey_is_external} says which kind a key is.
+
+At the point in the handshake where the server signs, the engine builds the
+bytes to be signed (RFC 8446 section 4.4.3: 64 spaces, the context string, a
+zero octet and the hash of the handshake so far), keeps them, and stops.  It
+tells the application through the @code{sign} member of the events (@code{gq_tls_sink}
+for the engine, @code{gq_tlsconn_events}, @code{gq_conn_events} and
+@code{gq_dtls_events} above it) with the scheme and the bytes, which stay valid
+until the application answers.  The application signs them wherever it does and calls
+@code{gq_tls_sign_complete}, @code{gq_tlsconn_sign_complete},
+@code{gq_conn_sign_complete}, @code{gq_dtls_sign_complete} or
+@code{gq_dtlsauto_sign_complete} with the signature, or the matching
+@code{_sign_fail}, which ends the handshake with internal_error.  It may do
+that from inside the event, which is how a key that signs at once is used;
+@code{_sign_pending} says whether an answer is awaited.  The framework decides
+what runs where: it can sign on the loop, hand the bytes to a pool and call
+back, or send them to a service and call when the answer comes, and whichever
+thread it uses for the call, the connection is touched by one at a time as
+always.
+
+While the answer is awaited nothing of the handshake after the Certificate
+goes out, and the connection takes no handshake message:
+@itemize @bullet
+@item
+Over a byte stream the engine gives alert unexpected_message to anything the
+peer sends.
+@item
+In QUIC the Initial and Handshake packets so far are sent, the client's packets
+are taken in and acknowledged, and the idle timer runs, so an answer that takes
+longer than the idle timeout finds the connection gone.
+@item
+In DTLS 1.3 what was sent is retransmitted as usual and the retransmission
+limit applies, so the answer has to come before the peer gives up.
+@end itemize
+A signature that is not what the key makes is found by the client, which ends
+the handshake with decrypt_error; one that is empty or longer than
+@code{GQ_SIGNATURE_MAX} is refused with @code{GQ_ERR_INVAL} and the engine goes
+on waiting.
+
+The same is true of a client whose certificate (@code{client_key} with
+@code{client_chain}) is signed elsewhere, which stops after its Certificate and
+asks for the CertificateVerify signature over the content of RFC 8446 section
+4.4.3 with the label @samp{TLS 1.3, client CertificateVerify}.  A server that
+asked for the certificate, and the client's own Finished, wait for it: the
+server takes the handshake as it takes one signed here.  Over QUIC and DTLS 1.3
+the client's earlier flights are acknowledged as usual and the server's
+idle timer or retransmission limit may run out while it waits, as for a
+server.  A client that does not send a certificate (none was asked for, none of
+its schemes fits, or an Encrypted Client Hello rejection means it shows the
+server nothing) never asks.
+
+Only the TLS 1.3 engines can wait: over a byte stream, in QUIC, in DTLS 1.3 and
+in @code{gq_dtlsauto} when it is DTLS 1.3 only.  TLS 1.2 and DTLS 1.2 cannot,
+and an engine that would need to is refused when it is made with
+@code{GQ_ERR_INVAL}, as is one whose key is external and whose events have no
+@code{sign}; a @code{select_credentials} that picks an external key for one
+that cannot wait fails the handshake.  Tested against the library's own peer
+and a signer that answers at once, later, wrongly, and not at all; not against
+a real module.
 
 @node Encrypted Client Hello
 @section Encrypted Client Hello
@@ -2797,11 +2876,12 @@ primitives and, if it is to replace GnuTLS as well, certificate keys and
 chain validation, which are the hard part: the result codes of its
 verifier have to be mapped to ours.  Whether it has ML-KEM and ML-DSA in
 the final FIPS forms must be checked first, and so must its licence.
-Asynchronous crypto offload, below, would sit behind the same header.
 
 @item
-Gaps found by comparing with Gumdrop and Hopf: asynchronous crypto offload.
-Done since: Retry on demand (@pxref{Address validation}; Retry itself stays off
+Gaps found by comparing with Gumdrop and Hopf: none left.  Moving crypto to
+other threads is for the application, which owns them; what the library does
+for it is the external key (@pxref{External keys}), which lets the signing be
+done elsewhere.  Done since: Retry on demand (@pxref{Address validation}; Retry itself stays off
 by default), STREAMS_BLOCKED (a
 connection that cannot open a stream for the peer's limit says so, once for
 each refusal and again if the packet is lost), the QUIC keep-alive PING
