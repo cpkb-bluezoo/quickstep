@@ -106,6 +106,14 @@ int gq_dtls_server_new (gq_dtls **out, const gq_tls_server_config *config,
                         const gq_dtls_params *params,
                         const gq_tls_dtls_prime *prime);
 
+/* Encrypted Client Hello (RFC 9849) on this association: what became of it
+   (gq_tls_ech_status) and, for a client the server turned away, the
+   configurations it wants used (gq_tls_ech_retry_configs).  The state stays
+   after the association ended with ech_required.  */
+int gq_dtls_ech_status (const gq_dtls *c);
+int gq_dtls_ech_retry_configs (const gq_dtls *c, const uint8_t **list,
+                               size_t *len);
+
 void gq_dtls_free (gq_dtls *c);
 
 /* Client: send the ClientHello.  NOW is milliseconds on any monotonic

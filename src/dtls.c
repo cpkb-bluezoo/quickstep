@@ -797,6 +797,19 @@ gq_dtls_server_new (gq_dtls **out, const gq_tls_server_config *config,
   return GQ_OK;
 }
 
+int
+gq_dtls_ech_status (const gq_dtls *c)
+{
+  return c == NULL ? GQ_ECH_NONE : gq_tls_ech_status (c->tls);
+}
+
+int
+gq_dtls_ech_retry_configs (const gq_dtls *c, const uint8_t **list, size_t *len)
+{
+  return c == NULL ? GQ_ERR_INVAL
+                   : gq_tls_ech_retry_configs (c->tls, list, len);
+}
+
 void
 gq_dtls_free (gq_dtls *c)
 {

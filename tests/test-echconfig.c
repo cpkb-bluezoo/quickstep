@@ -32,6 +32,7 @@
 #include <quickstep/crypto.h>
 #include <quickstep/tls.h>
 #include <quickstep/tlsmsg.h>
+#include <quickstep/transcript.h>
 
 #include "hpke.h"
 #include "tst-util.h"
@@ -389,8 +390,9 @@ struct xe
 
 /* A ClientHello body with the extensions XS and the session ID SID.  */
 static gq_slice
-mk_ch (uint8_t *buf, size_t cap, const char *sid, size_t sid_len,
-       const struct xe *xs, size_t nx, uint8_t rnd)
+mk_ch_v (uint8_t *buf, size_t cap, unsigned version, const char *cookie,
+         const char *sid, size_t sid_len, const struct xe *xs, size_t nx,
+         uint8_t rnd)
 {
   gq_wbuf w;
   size_t i;
@@ -398,11 +400,17 @@ mk_ch (uint8_t *buf, size_t cap, const char *sid, size_t sid_len,
 
   memset (random, rnd, sizeof random);
   gq_wbuf_init (&w, buf, cap);
-  gq_wbuf_u16 (&w, 0x0303);
+  gq_wbuf_u16 (&w, version);
   gq_wbuf_bytes (&w, random, 32);
   gq_wbuf_open (&w, 1);
   gq_wbuf_bytes (&w, sid, sid_len);
   gq_wbuf_close (&w);
+  if (version == 0xfefd)		/* DTLS: legacy_cookie.  */
+    {
+      gq_wbuf_open (&w, 1);
+      gq_wbuf_bytes (&w, cookie, strlen (cookie));
+      gq_wbuf_close (&w);
+    }
   gq_wbuf_open (&w, 2);
   gq_wbuf_u16 (&w, 0x1301);
   gq_wbuf_close (&w);
@@ -418,6 +426,13 @@ mk_ch (uint8_t *buf, size_t cap, const char *sid, size_t sid_len,
     }
   gq_wbuf_close (&w);
   return (gq_slice) { buf, w.len };
+}
+
+static gq_slice
+mk_ch (uint8_t *buf, size_t cap, const char *sid, size_t sid_len,
+       const struct xe *xs, size_t nx, uint8_t rnd)
+{
+  return mk_ch_v (buf, cap, 0x0303, "", sid, sid_len, xs, nx, rnd);
 }
 
 #define X(t, s) { (t), (s), sizeof (s) - 1 }
@@ -534,6 +549,112 @@ expand_fails (gq_slice outer, const struct xe *xs, size_t n, int want,
   CHECK (out == NULL);
 }
 
+/* The same for DTLS 1.3, whose ClientHello has the legacy_cookie field:
+   the end of the encoded one is found past it (padding follows), it is
+   copied into the one made, and the outer and the encoded one have to be of
+   the same layout.  */
+static void
+test_expand_dtls (void)
+{
+  uint8_t ob[2048], eb[2200], tb[2048];
+  uint8_t *out = NULL;
+  size_t out_len = 0;
+  gq_slice outer, enc, tls_outer, tls_enc;
+  gq_client_hello ch;
+  static const struct xe outer_x[] = {
+    X (0, "\x00\x0e\x00\x00\x0bpublic.test"), X (10, "GROUPS"), X (13, "SIGS"),
+    X (51, "KEYSHARE"), X (0xfe0d, "\x00OUTERECH")
+  };
+  static const struct xe good_x[] = {
+    X (0, "\x00\x0c\x00\x00\x09real.test"), X (0xfd00, oe_10_13_51),
+    X (0xfe0d, "\x01")
+  };
+
+  outer = mk_ch_v (ob, sizeof ob, 0xfefd, "", "SESSIONID", 9, outer_x, 5, 0x11);
+  enc = mk_ch_v (eb, sizeof eb, 0xfefd, "ck", "", 0, good_x, 3, 0x22);
+  memset (eb + enc.len, 0, 40);			/* Padding.  */
+  enc.len += 40;
+  CHECK_EQ (gqi_ech_inner_expand (outer, enc, &out, &out_len), GQ_OK);
+  CHECK_EQ (gq_client_hello_parse ((gq_slice) { out + 4, out_len - 4 }, &ch),
+            GQ_OK);
+  CHECK_EQ (ch.legacy_version, 0xfefd);
+  CHECK (ch.random[0] == 0x22);
+  CHECK_EQ (ch.session_id.len, 9);
+  CHECK (ch.legacy_cookie.len == 2
+         && memcmp (ch.legacy_cookie.data, "ck", 2) == 0);
+  CHECK (gq_ext_find (ch.extensions, 10, &(gq_slice) { 0 }));
+  free (out);
+
+  /* Not the same layout: the one is not what the other would be read as.  */
+  tls_outer = mk_ch (tb, sizeof tb, "SESSIONID", 9, outer_x, 5, 0x11);
+  CHECK_EQ (gqi_ech_inner_expand (tls_outer, enc, &out, &out_len),
+            GQ_ERR_PROTOCOL);
+  CHECK (out == NULL);
+  tls_enc = mk_ch (eb, sizeof eb, "", 0, good_x, 3, 0x22);
+  CHECK_EQ (gqi_ech_inner_expand (outer, tls_enc, &out, &out_len),
+            GQ_ERR_PROTOCOL);
+  CHECK (out == NULL);
+}
+
+/* What makes a ClientHelloInner one (section 7.1), for TLS and for DTLS,
+   whose versions count downwards.  */
+static void
+test_inner_ok (void)
+{
+  uint8_t b[512], m[520];
+  gq_slice body;
+  static const struct xe tls13[] = {
+    X (43, "\x02\x03\x04"), X (0xfe0d, "\x01")
+  };
+  static const struct xe tls13_12[] = {
+    X (43, "\x04\x03\x04\x03\x03"), X (0xfe0d, "\x01")
+  };
+  static const struct xe tls13_noech[] = { X (43, "\x02\x03\x04") };
+  static const struct xe tls13_outer[] = {
+    X (43, "\x02\x03\x04"),
+    X (0xfe0d, "\x00\x00\x01\x00\x01\x07\x00\x01\x41\x00\x01\x42")
+  };
+  static const struct xe no_versions[] = { X (0xfe0d, "\x01") };
+  static const struct xe dtls13[] = {
+    X (43, "\x02\xfe\xfc"), X (0xfe0d, "\x01")
+  };
+  static const struct xe dtls13_12[] = {
+    X (43, "\x04\xfe\xfc\xfe\xfd"), X (0xfe0d, "\x01")
+  };
+  static const struct { const struct xe *x; size_t n; unsigned ver; int dtls; int want; }
+  cases[] = {
+    { tls13, 2, 0x0303, 0, GQ_OK },
+    { tls13_12, 2, 0x0303, 0, GQ_ERR_PROTOCOL },
+    { tls13_noech, 1, 0x0303, 0, GQ_ERR_PROTOCOL },
+    { tls13_outer, 2, 0x0303, 0, GQ_ERR_PROTOCOL },
+    { no_versions, 1, 0x0303, 0, GQ_ERR_PROTOCOL },
+    { dtls13, 2, 0xfefd, 1, GQ_OK },
+    { dtls13_12, 2, 0xfefd, 1, GQ_ERR_PROTOCOL },
+    /* Each rule refuses the old versions of its own protocol only: TLS 1.2
+       is not an old DTLS version, nor DTLS 1.2 an old TLS one.  */
+    { tls13_12, 2, 0x0303, 1, GQ_OK },
+    { dtls13_12, 2, 0xfefd, 0, GQ_OK }
+  };
+  size_t i;
+
+  for (i = 0; i < sizeof cases / sizeof cases[0]; i++)
+    {
+      body = mk_ch_v (b, sizeof b, cases[i].ver, "", "", 0, cases[i].x,
+                      cases[i].n, 0x33);
+      m[0] = GQ_HS_CLIENT_HELLO;
+      m[1] = (uint8_t) (body.len >> 16);
+      m[2] = (uint8_t) (body.len >> 8);
+      m[3] = (uint8_t) body.len;
+      memcpy (m + 4, body.data, body.len);
+      if (gqi_ech_inner_ok ((gq_slice) { m, body.len + 4 }, cases[i].dtls)
+          != cases[i].want)
+        fprintf (stderr, "inner_ok case %zu\n", i);
+      CHECK_EQ (gqi_ech_inner_ok ((gq_slice) { m, body.len + 4 },
+                                  cases[i].dtls), cases[i].want);
+    }
+  CHECK_EQ (gqi_ech_inner_ok ((gq_slice) { m, 3 }, 0), GQ_ERR_ENCODING);
+}
+
 static void
 test_expand_refused (void)
 {
@@ -610,6 +731,39 @@ test_expand_refused (void)
   }
 }
 
+/* The confirmation of a DTLS server is made with the DTLS form of
+   HKDF-Expand-Label (a "dtls13 " prefix), and a TLS one with the TLS form:
+   the same inputs give different octets, and each is the same every time.
+   Both ends of our own association use one function, so only this tells that
+   the form is the right one.  */
+static void
+test_confirm_dtls (void)
+{
+  static const uint8_t random[32] = { 1, 2, 3 };
+  uint8_t msg[60], t1[8], t2[8], d1[8], d2[8];
+  gq_transcript *tr;
+
+  memset (msg, 0x5a, sizeof msg);
+  CHECK_EQ (gq_transcript_new (&tr, GQ_HASH_SHA256), GQ_OK);
+  CHECK_EQ (gq_transcript_update (tr, "base", 4), GQ_OK);
+  CHECK_EQ (gqi_ech_confirm (GQ_HASH_SHA256, 0, 32, random, tr,
+                             (gq_slice) { msg, sizeof msg }, 20,
+                             "ech accept confirmation", t1), GQ_OK);
+  CHECK_EQ (gqi_ech_confirm (GQ_HASH_SHA256, 0, 32, random, tr,
+                             (gq_slice) { msg, sizeof msg }, 20,
+                             "ech accept confirmation", t2), GQ_OK);
+  CHECK_EQ (gqi_ech_confirm (GQ_HASH_SHA256, 1, 32, random, tr,
+                             (gq_slice) { msg, sizeof msg }, 20,
+                             "ech accept confirmation", d1), GQ_OK);
+  CHECK_EQ (gqi_ech_confirm (GQ_HASH_SHA256, 1, 32, random, tr,
+                             (gq_slice) { msg, sizeof msg }, 20,
+                             "ech accept confirmation", d2), GQ_OK);
+  CHECK (memcmp (t1, t2, 8) == 0);
+  CHECK (memcmp (d1, d2, 8) == 0);
+  CHECK (memcmp (t1, d1, 8) != 0);
+  gq_transcript_free (tr);
+}
+
 int
 main (void)
 {
@@ -617,6 +771,9 @@ main (void)
   test_keygen ();
   test_expand ();
   test_expand_refused ();
+  test_expand_dtls ();
+  test_inner_ok ();
+  test_confirm_dtls ();
   test_public_names ();
   test_usable ();
   test_choose ();

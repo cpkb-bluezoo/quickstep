@@ -174,9 +174,9 @@ gqi_ech_select (gq_slice list, gq_ech_config *cfg, unsigned *kdf,
 /* ---- The acceptance signal (RFC 9849 section 7.2) ---- */
 
 int
-gqi_ech_confirm (enum gq_hash hash, size_t hlen, const uint8_t random[32],
-                 const gq_transcript *base, gq_slice msg, size_t at,
-                 const char *label, uint8_t out[8])
+gqi_ech_confirm (enum gq_hash hash, int dtls, size_t hlen,
+                 const uint8_t random[32], const gq_transcript *base,
+                 gq_slice msg, size_t at, const char *label, uint8_t out[8])
 {
   gq_transcript *tmp = NULL;
   uint8_t th[GQ_MAX_HASH_LEN], prk[GQ_MAX_HASH_LEN];
@@ -200,7 +200,7 @@ gqi_ech_confirm (enum gq_hash hash, size_t hlen, const uint8_t random[32],
   if (r == GQ_OK)
     r = gq_hkdf_extract (hash, NULL, 0, random, 32, prk, hlen);
   if (r == GQ_OK)
-    r = gq_hkdf_expand_label (hash, prk, hlen, label, th, hlen, out, 8);
+    r = gq_hkdf_expand_label_v (hash, dtls, prk, hlen, label, th, hlen, out, 8);
   gq_wipe (prk, sizeof prk);
   return r;
 }
@@ -208,6 +208,14 @@ gqi_ech_confirm (enum gq_hash hash, size_t hlen, const uint8_t random[32],
 /* ---- A server's side: the ClientHelloInner from the encoded one ---- */
 
 #define EXT_ECH_OUTER_EXTENSIONS 0xfd00u
+
+/* A DTLS ClientHello's legacy_version, which tells the layout (the parser
+   goes by it too).  */
+static int
+gqi_ech_is_dtls (unsigned version)
+{
+  return version == 0xfefd || version == 0xfeff;
+}
 
 /* How long the ClientHello at the front of B is: it is followed by padding in
    an EncodedClientHelloInner, so its end has to be found, not assumed.  */
@@ -219,6 +227,12 @@ client_hello_len (gq_slice b, size_t *n)
   if (b.len < pos + 1)
     return GQ_ERR_ENCODING;
   pos += 1 + b.data[pos];				/* session ID */
+  if (b.data[0] == 0xfe && (b.data[1] == 0xfd || b.data[1] == 0xff))
+    {
+      if (b.len < pos + 1)			/* DTLS: legacy_cookie */
+        return GQ_ERR_ENCODING;
+      pos += 1 + b.data[pos];
+    }
   if (b.len < pos + 2)
     return GQ_ERR_ENCODING;
   l = ((size_t) b.data[pos] << 8) | b.data[pos + 1];	/* cipher suites */
@@ -267,6 +281,9 @@ gqi_ech_inner_expand (gq_slice outer, gq_slice encoded, uint8_t **out,
   /* The session ID of the encoded one is empty: the outer one's is used.  */
   if (e.session_id.len != 0)
     return GQ_ERR_PROTOCOL;
+  /* Both are TLS or both DTLS: the layouts are not the same.  */
+  if (gqi_ech_is_dtls (e.legacy_version) != gqi_ech_is_dtls (o.legacy_version))
+    return GQ_ERR_PROTOCOL;
   /* ech_outer_extensions is for the encoded ClientHello alone.  */
   scan = o.extensions;
   while ((r = gq_ext_next (&scan, &type, &v)) == 1)
@@ -286,6 +303,12 @@ gqi_ech_inner_expand (gq_slice outer, gq_slice encoded, uint8_t **out,
   gq_wbuf_open (&w, 1);
   gq_wbuf_slice (&w, o.session_id);
   gq_wbuf_close (&w);
+  if (gqi_ech_is_dtls (e.legacy_version))
+    {
+      gq_wbuf_open (&w, 1);			/* legacy_cookie */
+      gq_wbuf_slice (&w, e.legacy_cookie);
+      gq_wbuf_close (&w);
+    }
   gq_wbuf_open (&w, 2);
   gq_wbuf_slice (&w, e.cipher_suites);
   gq_wbuf_close (&w);
@@ -369,6 +392,145 @@ gqi_ech_inner_expand (gq_slice outer, gq_slice encoded, uint8_t **out,
   *out = buf;
   *out_len = w.len;
   return GQ_OK;
+}
+
+/* ---- A server's keys ---- */
+
+int
+gqi_ech_inner_ok (gq_slice msg, int dtls)
+{
+  gq_client_hello ch;
+  gq_ech_client_hello e;
+  gq_slice v, list;
+  size_t i;
+
+  if (msg.len < 4
+      || gq_client_hello_parse ((gq_slice) { msg.data + 4, msg.len - 4 }, &ch)
+         != GQ_OK)
+    return GQ_ERR_ENCODING;
+  if (!gq_ext_find (ch.extensions, GQ_EXT_ENCRYPTED_CLIENT_HELLO, &v)
+      || gq_ech_client_hello_parse (v, &e) != GQ_OK || e.outer)
+    return GQ_ERR_PROTOCOL;
+  if (!gq_ext_find (ch.extensions, GQ_EXT_SUPPORTED_VERSIONS, &v)
+      || gq_list_u16 (v, 1, &list) != GQ_OK)
+    return GQ_ERR_PROTOCOL;
+  for (i = 0; i < gq_u16_count (list); i++)
+    if (dtls ? gq_u16_at (list, i) > 0xfefc	/* They count downwards.  */
+        : gq_u16_at (list, i) < 0x0304)
+      return GQ_ERR_PROTOCOL;
+  return GQ_OK;
+}
+
+int
+gqi_ech_open (gqi_hpke_ctx *ctx, gq_slice body, const gq_ech_client_hello *e,
+              uint8_t **inner, size_t *inner_len)
+{
+  uint8_t *aad, *pt;
+  size_t plain;
+  int r;
+
+  *inner = NULL;
+  if (e->payload.len < 16)
+    return GQ_ERR_CRYPTO;
+  plain = e->payload.len - 16;
+  aad = malloc (body.len);
+  pt = malloc (plain ? plain : 1);
+  if (aad == NULL || pt == NULL)
+    {
+      free (aad);
+      free (pt);
+      return GQ_ERR_NOMEM;
+    }
+  /* The associated data is the outer ClientHello with the payload zeroed
+     (section 5.2).  */
+  memcpy (aad, body.data, body.len);
+  memset (aad + (size_t) (e->payload.data - body.data), 0, e->payload.len);
+  r = gqi_hpke_open (ctx, aad, body.len, e->payload.data, e->payload.len, pt,
+                     plain);
+  free (aad);
+  if (r != GQ_OK)
+    {
+      gq_wipe (pt, plain);
+      free (pt);
+      return GQ_ERR_CRYPTO;
+    }
+  r = gqi_ech_inner_expand (body, (gq_slice) { pt, plain }, inner, inner_len);
+  gq_wipe (pt, plain);
+  free (pt);
+  return r;
+}
+
+/* The context of KEY for these parameters; GQ_ERR_CRYPTO if the key is not
+   the one for them (so the next may be), GQ_ERR_NOMEM.  */
+static int
+key_context (const gq_tls_ech_key *k, uint8_t config_id, unsigned kdf,
+             unsigned aead, const uint8_t *enc, size_t enc_len,
+             gqi_hpke_ctx *ctx)
+{
+  gq_ech_config c;
+  uint8_t *info;
+  size_t pk_len;
+  int r;
+
+  if (gq_ech_config_parse ((gq_slice) { k->config, k->config_len }, &c)
+      != GQ_OK
+      || c.config_id != config_id || !gq_ech_config_has_suite (&c, kdf, aead))
+    return GQ_ERR_CRYPTO;
+  pk_len = gqi_hpke_pk_len (c.kem_id);
+  if (enc_len != pk_len)
+    return GQ_ERR_CRYPTO;
+  info = malloc (8 + k->config_len);
+  if (info == NULL)
+    return GQ_ERR_NOMEM;
+  memcpy (info, "tls ech", 8);			/* With the NUL.  */
+  memcpy (info + 8, k->config, k->config_len);
+  r = gqi_hpke_setup_r (c.kem_id, kdf, aead, enc, enc_len, k->private_key,
+                        k->private_key_len, c.public_key.data, pk_len, info,
+                        8 + k->config_len, ctx);
+  free (info);
+  return r == GQ_OK ? GQ_OK : GQ_ERR_CRYPTO;
+}
+
+int
+gqi_ech_server_open (const gq_tls_ech_key *keys, size_t n, gq_slice body,
+                     const gq_ech_client_hello *e, gqi_hpke_ctx *ctx,
+                     uint8_t **inner, size_t *inner_len)
+{
+  size_t i;
+  int r = GQ_ERR_CRYPTO;
+
+  *inner = NULL;
+  for (i = 0; i < n && r == GQ_ERR_CRYPTO; i++)
+    {
+      int sr = key_context (&keys[i], e->config_id, e->kdf_id, e->aead_id,
+                            e->enc.data, e->enc.len, ctx);
+
+      if (sr == GQ_ERR_NOMEM)
+        return sr;
+      if (sr != GQ_OK)
+        continue;
+      r = gqi_ech_open (ctx, body, e, inner, inner_len);
+      if (r != GQ_OK)
+        gqi_hpke_wipe (ctx);
+    }
+  return r;
+}
+
+int
+gqi_ech_server_context (const gq_tls_ech_key *keys, size_t n,
+                        uint8_t config_id, unsigned kdf, unsigned aead,
+                        const uint8_t *enc, size_t enc_len, gqi_hpke_ctx *ctx)
+{
+  size_t i;
+
+  for (i = 0; i < n; i++)
+    {
+      int r = key_context (&keys[i], config_id, kdf, aead, enc, enc_len, ctx);
+
+      if (r != GQ_ERR_CRYPTO)
+        return r;
+    }
+  return GQ_ERR_CRYPTO;
 }
 
 /* ---- A key for a server ---- */

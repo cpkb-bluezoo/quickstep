@@ -47,7 +47,7 @@ ech_check_keys (const gq_tls_server_config *cfg)
 
   if (cfg->n_ech_keys == 0)
     return GQ_OK;
-  if (cfg->ech_keys == NULL || cfg->dtls)
+  if (cfg->ech_keys == NULL)
     return GQ_ERR_INVAL;
   for (i = 0; i < cfg->n_ech_keys; i++)
     {
@@ -426,7 +426,7 @@ send_flight (gq_tls *t, unsigned group, gq_slice kx)
       uint8_t conf[8];
 
       /* The random is 4 octets of header and 2 of version in.  */
-      r = gqi_ech_confirm (t->hash, t->hlen, t->ch_random, t->tr,
+      r = gqi_ech_confirm (t->hash, t->dtls, t->hlen, t->ch_random, t->tr,
                            (gq_slice) { w.p, w.len }, 4 + 2 + 24,
                            "ech accept confirmation", conf);
       if (r != GQ_OK)
@@ -654,7 +654,7 @@ send_hrr (gq_tls *t, unsigned group)
   if (sp.ech_hrr)
     {
       uint8_t conf[8];
-      int cr = gqi_ech_confirm (t->hash, t->hlen, t->ch_random, t->tr,
+      int cr = gqi_ech_confirm (t->hash, t->dtls, t->hlen, t->ch_random, t->tr,
                                 (gq_slice) { w.p, w.len }, w.len - 8,
                                 "hrr ech accept confirmation", conf);
 
@@ -1206,73 +1206,6 @@ on_client_hello (gq_tls *t, gq_slice msg, gq_slice body)
 /* Encrypted Client Hello (RFC 9849 section 7.1), shared mode          */
 /* ------------------------------------------------------------------ */
 
-/* Open the payload of the outer ClientHello BODY (E has the extension) with
-   CTX, and make the ClientHelloInner of what is in it, as a message in
-   memory from malloc.  GQ_ERR_CRYPTO if it does not open.  */
-static int
-ech_open (gqi_hpke_ctx *ctx, gq_slice body, const gq_ech_client_hello *e,
-          uint8_t **inner, size_t *inner_len)
-{
-  uint8_t *aad, *pt;
-  size_t plain;
-  int r;
-
-  *inner = NULL;
-  if (e->payload.len < 16)
-    return GQ_ERR_CRYPTO;
-  plain = e->payload.len - 16;
-  aad = malloc (body.len);
-  pt = malloc (plain ? plain : 1);
-  if (aad == NULL || pt == NULL)
-    {
-      free (aad);
-      free (pt);
-      return GQ_ERR_NOMEM;
-    }
-  /* The associated data is the outer ClientHello with the payload zeroed
-     (section 5.2).  */
-  memcpy (aad, body.data, body.len);
-  memset (aad + (size_t) (e->payload.data - body.data), 0, e->payload.len);
-  r = gqi_hpke_open (ctx, aad, body.len, e->payload.data, e->payload.len, pt,
-                     plain);
-  free (aad);
-  if (r != GQ_OK)
-    {
-      gq_wipe (pt, plain);
-      free (pt);
-      return GQ_ERR_CRYPTO;
-    }
-  r = gqi_ech_inner_expand (body, (gq_slice) { pt, plain }, inner, inner_len);
-  gq_wipe (pt, plain);
-  free (pt);
-  return r;
-}
-
-/* The ClientHelloInner has to be one: an extension of the inner form, and no
-   TLS 1.2 or below.  */
-static int
-ech_inner_ok (gq_slice msg)
-{
-  gq_client_hello ch;
-  gq_ech_client_hello e;
-  gq_slice v, list;
-  size_t i;
-
-  if (gq_client_hello_parse ((gq_slice) { msg.data + 4, msg.len - 4 }, &ch)
-      != GQ_OK)
-    return GQ_ERR_ENCODING;
-  if (!gq_ext_find (ch.extensions, GQ_EXT_ENCRYPTED_CLIENT_HELLO, &v)
-      || gq_ech_client_hello_parse (v, &e) != GQ_OK || e.outer)
-    return GQ_ERR_PROTOCOL;
-  if (!gq_ext_find (ch.extensions, GQ_EXT_SUPPORTED_VERSIONS, &v)
-      || gq_list_u16 (v, 1, &list) != GQ_OK)
-    return GQ_ERR_PROTOCOL;
-  for (i = 0; i < gq_u16_count (list); i++)
-    if (gq_u16_at (list, i) < 0x0304)
-      return GQ_ERR_PROTOCOL;
-  return GQ_OK;
-}
-
 /* A ClientHello of a server with ECH keys.  Without the extension, or with
    one nothing here opens, it goes on as it is; with one that opens, the
    handshake goes on with the ClientHelloInner in its place, hashed and
@@ -1285,8 +1218,31 @@ ech_client_hello (gq_tls *t, gq_slice msg, gq_slice body)
   gq_ech_client_hello e;
   gq_slice v;
   uint8_t *inner = NULL;
-  size_t inner_len = 0, i;
+  size_t inner_len = 0;
   int second = t->st == ST_S_WAIT_CH2, r;
+
+  /* A ClientHello1 that the stateless listener opened: its HPKE context is
+     made again from what the cookie carried, and positioned after the one
+     message it opened, so that this ClientHello2 is the second as it is for
+     an association that saw both.  */
+  if (t->primed && t->prime.ech && t->ech != GQ_ECH_ACCEPTED)
+    {
+      const gq_tls_dtls_prime *p = &t->prime;
+
+      r = gqi_ech_server_context (t->scfg.ech_keys, t->scfg.n_ech_keys,
+                                  p->ech_config_id, p->ech_kdf, p->ech_aead,
+                                  p->ech_enc, p->ech_enc_len, &t->ech_ctx);
+      if (r != GQ_OK)			/* The key was withdrawn meanwhile.  */
+        return gqi_fail (t, GQ_ALERT_DECRYPT_ERROR, GQ_ERR_CRYPTO);
+      t->ech_ctx.seq = 1;
+      t->ech_cid = p->ech_config_id;
+      t->ech_kdf = p->ech_kdf;
+      t->ech_aead = p->ech_aead;
+      t->ech = GQ_ECH_ACCEPTED;
+      t->info.ech = GQ_ECH_ACCEPTED;
+    }
+  if (t->primed && t->prime.ech)
+    second = 1;
 
   if (t->scfg.n_ech_keys == 0
       || gq_client_hello_parse (body, &ch) != GQ_OK)
@@ -1316,7 +1272,7 @@ ech_client_hello (gq_tls *t, gq_slice msg, gq_slice body)
       if (e.config_id != t->ech_cid || e.kdf_id != t->ech_kdf
           || e.aead_id != t->ech_aead || e.enc.len != 0)
         return gqi_fail (t, GQ_ALERT_ILLEGAL_PARAMETER, GQ_ERR_PROTOCOL);
-      r = ech_open (&t->ech_ctx, body, &e, &inner, &inner_len);
+      r = gqi_ech_open (&t->ech_ctx, body, &e, &inner, &inner_len);
       if (r == GQ_ERR_CRYPTO)
         return gqi_fail (t, GQ_ALERT_DECRYPT_ERROR, GQ_ERR_CRYPTO);
     }
@@ -1325,45 +1281,14 @@ ech_client_hello (gq_tls *t, gq_slice msg, gq_slice body)
       /* The keys that this ClientHello names, in turn, until one opens it.  */
       gqi_hpke_ctx ctx;
 
-      r = GQ_ERR_CRYPTO;
-      for (i = 0; i < t->scfg.n_ech_keys && r == GQ_ERR_CRYPTO; i++)
+      r = gqi_ech_server_open (t->scfg.ech_keys, t->scfg.n_ech_keys, body, &e,
+                               &ctx, &inner, &inner_len);
+      if (r == GQ_OK)
         {
-          const gq_tls_ech_key *k = &t->scfg.ech_keys[i];
-          gq_ech_config c;
-          uint8_t *info;
-          size_t pk_len;
-          int sr;
-
-          if (gq_ech_config_parse ((gq_slice) { k->config, k->config_len }, &c)
-              != GQ_OK
-              || c.config_id != e.config_id
-              || !gq_ech_config_has_suite (&c, e.kdf_id, e.aead_id))
-            continue;
-          pk_len = gqi_hpke_pk_len (c.kem_id);
-          if (e.enc.len != pk_len)
-            continue;
-          info = malloc (8 + k->config_len);
-          if (info == NULL)
-            return gqi_fail (t, GQ_ALERT_INTERNAL_ERROR, GQ_ERR_NOMEM);
-          memcpy (info, "tls ech", 8);			/* With the NUL.  */
-          memcpy (info + 8, k->config, k->config_len);
-          sr = gqi_hpke_setup_r (c.kem_id, e.kdf_id, e.aead_id, e.enc.data,
-                                 e.enc.len, k->private_key,
-                                 k->private_key_len, c.public_key.data, pk_len,
-                                 info, 8 + k->config_len, &ctx);
-          free (info);
-          if (sr != GQ_OK)
-            continue;
-          r = ech_open (&ctx, body, &e, &inner, &inner_len);
-          if (r == GQ_OK)
-            {
-              t->ech_ctx = ctx;
-              t->ech_cid = e.config_id;
-              t->ech_kdf = e.kdf_id;
-              t->ech_aead = e.aead_id;
-            }
-          else
-            gqi_hpke_wipe (&ctx);
+          t->ech_ctx = ctx;
+          t->ech_cid = e.config_id;
+          t->ech_kdf = e.kdf_id;
+          t->ech_aead = e.aead_id;
         }
       if (r == GQ_ERR_CRYPTO)
         {
@@ -1381,7 +1306,7 @@ ech_client_hello (gq_tls *t, gq_slice msg, gq_slice body)
         }
     }
   if (r == GQ_OK)
-    r = ech_inner_ok ((gq_slice) { inner, inner_len });
+    r = gqi_ech_inner_ok ((gq_slice) { inner, inner_len }, t->dtls);
   if (r != GQ_OK)
     {
       free (inner);

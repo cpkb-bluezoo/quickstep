@@ -848,7 +848,7 @@ server publishes, and sends it inside an outer ClientHello that names only
 the server's @dfn{public name}, the name of the provider that fronts it.
 
 Both ends are done, for TLS 1.3 over a byte stream (@code{gq_tlsconn}) and for
-QUIC (see ``ECH in QUIC'' below).  DTLS 1.3 refuses the options.  There is no DNS here: the application brings the
+QUIC (see ``ECH in QUIC'' below) and DTLS 1.3 (see ``ECH in DTLS'').  There is no DNS here: the application brings the
 @code{ECHConfigList} a client uses, from an HTTPS or SVCB record or from the
 retry configurations of an earlier connection, and publishes the one a server
 makes.
@@ -973,6 +973,42 @@ A real ECH offer sends no ticket, so there is no 0-RTT with it.  A client that
 set @code{early_data} and has a ticket still gets its request across, in
 1-RTT packets once the handshake is done, and @code{gq_conn_early_data_accepted}
 answers @code{-1}.
+
+@subsection ECH in DTLS
+@cindex gq_dtls_ech_status
+
+@code{gq_dtls_client_new} and @code{gq_dtls_server_new} take the same
+configurations, and @code{gq_dtls_ech_status} and
+@code{gq_dtls_ech_retry_configs} are to a @code{gq_dtls} what
+@code{gq_conn_ech_status} and @code{gq_conn_ech_retry_configs} are to a QUIC
+connection, and can be asked after the association ended with
+@code{GQ_ERR_ECH_REJECTED} (the alert 121, @code{ech_required}).  What
+differs from TLS is only what DTLS 1.3 has: the ClientHello has the
+@code{legacy_cookie} field, which an ECHConfig's inner and outer hellos both
+have empty, and offers DTLS 1.3 (0xfefc) as its version, the handshake
+messages are cut into fragments of the datagram size, which the server joins
+before it opens the ClientHello, and the confirmation uses the DTLS form of
+HKDF-Expand-Label (RFC 9147 section 5.9).  ECH is not offered or served by
+the DTLS 1.2 engine.
+
+Behind the stateless cookie exchange of @code{gq_dtls_listen}
+(@pxref{DTLS 1.3}) ECH works too, with the server's keys in the
+@code{gq_tls_server_config} given to both the listener and the association.
+The listener answers a ClientHello1 that one of the keys opens as the
+ClientHelloInner would be answered, with the confirmation of RFC 9849
+section 7.2.1 in the retry, and keeps no state.  Since the confirmation is
+made of the ClientHelloInner and of the retry, which holds the cookie, it
+cannot be in the cookie: the cookie holds the ClientHelloInner (encrypted, as
+it has the real server name, and authenticated with the rest) and what the
+HPKE context needs, and ClientHello2 makes the retry again.  The price is
+that the retry is about as big as the ClientHello it answers: the reply must
+be smaller, as it always is, and it is when the configuration's
+@code{maximum_name_length} pads the ClientHelloInner as a real one does
+(100 octets is the usual); when it is not, or the ClientHelloInner is over 640
+octets, the exchange goes on without ECH, and the client ends with
+@code{ech_required} and the configurations rather than waiting.  A key that
+was withdrawn between the two ClientHellos ends the handshake with
+@code{decrypt_error}.
 
 @subsection Interoperability
 
@@ -2505,7 +2541,7 @@ client and server, in a separate repository or under @file{examples/}.
 
 Decided: nothing is vendored, gnulib included, if it can be avoided;
 portability shims are written here or taken from the system.  Open:
-Encrypted Client Hello for DTLS 1.3 (@pxref{Encrypted Client Hello}).  (The timer interface was
+(The timer interface was
 decided: a ``next timeout'' query, for connections and endpoints alike.)
 
 Not implemented anywhere yet: the server's
@@ -2534,9 +2570,8 @@ plaintext IDs are not rotated for unlinkability.  Today a
 @code{gq_quiclb_config} is fixed for a connection's lifetime.
 
 @item
-Gaps found by comparing with Gumdrop and Hopf: Encrypted Client Hello
-(RFC 9849) for DTLS 1.3 (TLS and QUIC are done, @pxref{Encrypted Client
-Hello}); the server's preferred_address;
+Gaps found by comparing with Gumdrop and Hopf: the server's
+preferred_address;
 asynchronous crypto offload; and a DANE/TLSA verifier.  The library also
 never sends STREAMS_BLOCKED, which RFC 9000 section 4.6 says an endpoint
 unable to open a stream for the peer's limit should send (the state to do

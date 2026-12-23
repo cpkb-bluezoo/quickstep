@@ -228,6 +228,12 @@ struct opts
   int cookie;			/* Put gq_dtls_listen in front of it.  */
   unsigned client_rsl, server_rsl;	/* record_size_limit of each.  */
   int no_compression;		/* The client allows no certificate compression.  */
+  const uint8_t *ech_list;	/* The client's ECHConfigList.  */
+  size_t ech_list_len;
+  const gq_tls_ech_key *ech_keys;	/* The server's.  */
+  size_t n_ech_keys;
+  const char *server_name;	/* What the client asks for.  */
+  int ech_grease;		/* The client sends a decoy when it has no list.  */
 };
 
 static struct net *
@@ -256,7 +262,10 @@ net_new (const struct opts *o)
   ev.closed = ev_closed;
 
   memset (&cc, 0, sizeof cc);
-  cc.server_name = "example.test";
+  cc.server_name = o->server_name ? o->server_name : "example.test";
+  cc.ech_config_list = o->ech_list;
+  cc.ech_config_list_len = o->ech_list_len;
+  cc.ech_grease = o->ech_grease;
   cc.trust = fx_trust;
   cc.suites = o->csuites;
   cc.n_suites = o->n_csuites;
@@ -291,6 +300,8 @@ net_new (const struct opts *o)
       sc.client_auth = o->auth;
       sc.client_trust = fx_trust;
       sc.record_size_limit = o->server_rsl;
+      sc.ech_keys = o->ech_keys;
+      sc.n_ech_keys = o->n_ech_keys;
       ev.user = &n->s[1];
       if (o->cookie)
         {
@@ -1946,6 +1957,311 @@ test_certificate_compression (void)
     }
 }
 
+/* ---- Encrypted Client Hello ---- */
+
+struct ech_k
+{
+  uint8_t cfg[GQ_ECH_CONFIG_MAX], sk[GQ_ECH_PRIVATE_KEY_MAX];
+  size_t cfg_len, sk_len;
+  uint8_t list[GQ_ECH_CONFIG_MAX + 8];
+  size_t list_len;
+  gq_tls_ech_key key;
+};
+
+static void
+ech_k_make (struct ech_k *k, uint8_t id, const char *public_name,
+            unsigned max_name)
+{
+  gq_slice c;
+  gq_wbuf w;
+
+  k->cfg_len = sizeof k->cfg;
+  k->sk_len = sizeof k->sk;
+  CHECK_EQ (gq_tls_ech_keygen (id, public_name, max_name, k->cfg, &k->cfg_len, k->sk,
+                               &k->sk_len), GQ_OK);
+  c = (gq_slice) { k->cfg, k->cfg_len };
+  gq_wbuf_init (&w, k->list, sizeof k->list);
+  gq_build_ech_config_list (&w, &c, 1);
+  k->list_len = w.len;
+  k->key = (gq_tls_ech_key) { k->cfg, k->cfg_len, k->sk, k->sk_len };
+}
+
+static void
+ech_opts (struct opts *o, const struct ech_k *client, const struct ech_k *server)
+{
+  o->ech_list = client ? client->list : NULL;
+  o->ech_list_len = client ? client->list_len : 0;
+  o->ech_keys = server ? &server->key : NULL;
+  o->n_ech_keys = server ? 1 : 0;
+}
+
+/* The server opens the ClientHelloOuter and serves the inner one: its name
+   is what the client really asked for, and the connection carries data.  */
+static void
+ech_check_accepted (struct net *n)
+{
+  CHECK (n->s[0].connected && n->s[1].connected);
+  CHECK_EQ (n->s[0].info.ech, GQ_ECH_ACCEPTED);
+  CHECK_EQ (n->s[1].info.ech, GQ_ECH_ACCEPTED);
+  CHECK_EQ (gq_dtls_ech_status (n->s[0].d), GQ_ECH_ACCEPTED);
+  CHECK_EQ (gq_dtls_ech_status (n->s[1].d), GQ_ECH_ACCEPTED);
+  CHECK (n->s[1].info.server_name_len == 12
+         && strcmp (n->s[1].info.server_name, "example.test") == 0);
+  expect_ok (n);
+}
+
+static void
+test_ech (void)
+{
+  struct ech_k k, other;
+  struct opts o;
+  struct net *n;
+  const uint8_t *l = NULL;
+  size_t ln = 0;
+  unsigned mtu;
+  int i;
+
+  ech_k_make (&k, 7, "public.test", 100);
+  ech_k_make (&other, 9, "example.test", 100);	/* The name of the certificate.  */
+
+  /* Accepted, for a ClientHello in one datagram, and cut into fragments by
+     a small datagram size, which the server joins before it opens it.  */
+  for (mtu = 0; mtu <= 400; mtu += 400)
+    {
+      memset (&o, 0, sizeof o);
+      o.params.mtu = mtu;
+      ech_opts (&o, &k, &k);
+      n = net_new (&o);
+      CHECK (handshake (n, 30000));
+      ech_check_accepted (n);
+      net_free (n);
+    }
+
+  /* A HelloRetryRequest, in the DTLS form of the confirmation.  */
+  memset (&o, 0, sizeof o);
+  o.sgroups = p384;
+  o.n_sgroups = 1;
+  ech_opts (&o, &k, &k);
+  n = net_new (&o);
+  CHECK (handshake (n, 30000));
+  ech_check_accepted (n);
+  CHECK_EQ (n->s[1].info.group, GQ_GROUP_SECP384R1);
+  net_free (n);
+
+  /* Datagrams lost on the way: the flights are sent again unchanged.  */
+  for (i = 0; i < 6; i++)
+    {
+      memset (&o, 0, sizeof o);
+      ech_opts (&o, &k, &k);
+      n = net_new (&o);
+      n->lose = lose_one;
+      n->lose_user = &i;
+      CHECK (handshake (n, 120000));
+      ech_check_accepted (n);
+      net_free (n);
+    }
+
+  /* A server with another key serves the outer ClientHello, and the client
+     ends the association with ech_required and the configurations to use.  */
+  memset (&o, 0, sizeof o);
+  ech_opts (&o, &other, &k);
+  n = net_new (&o);
+  CHECK_EQ (gq_dtls_start (n->s[0].d, n->now), GQ_OK);
+  run (n, 30000);
+  CHECK (!n->s[0].connected);
+  CHECK_EQ (n->s[0].closed, 1);
+  CHECK_EQ (n->s[0].close_err, GQ_ERR_ECH_REJECTED);
+  CHECK_EQ (n->s[0].close_alert, 121);
+  CHECK_EQ (gq_dtls_ech_status (n->s[0].d), GQ_ECH_REJECTED);
+  CHECK_EQ (gq_dtls_ech_retry_configs (n->s[0].d, &l, &ln), GQ_OK);
+  CHECK (ln == k.list_len && l != NULL && memcmp (l, k.list, ln) == 0);
+  CHECK_EQ (gq_dtls_ech_status (n->s[1].d), GQ_ECH_REJECTED);
+  CHECK_EQ (gq_dtls_ech_retry_configs (n->s[1].d, &l, &ln), GQ_ERR_INVAL);
+  net_free (n);
+
+  /* A client that sends no ECH, and one with a decoy, to a server that has
+     keys: both complete, and the decoy is told of the configs and ignores
+     them.  */
+  memset (&o, 0, sizeof o);
+  ech_opts (&o, NULL, &k);
+  n = net_new (&o);
+  CHECK (handshake (n, 30000));
+  expect_ok (n);
+  CHECK_EQ (n->s[1].info.ech, GQ_ECH_NONE);
+  net_free (n);
+  memset (&o, 0, sizeof o);
+  o.ech_grease = 1;
+  ech_opts (&o, NULL, &k);
+  n = net_new (&o);
+  CHECK (handshake (n, 30000));
+  expect_ok (n);
+  CHECK_EQ (n->s[0].info.ech, GQ_ECH_GREASE);
+  CHECK_EQ (n->s[1].info.ech, GQ_ECH_REJECTED);
+  net_free (n);
+}
+
+/* The server's keys, replaced when the datagram AT is sent.  */
+struct key_swap
+{
+  int at;
+  const gq_tls_ech_key *keys;
+  size_t n_keys;
+};
+
+static int
+swap_keys (struct net *n, int from, int index, void *u)
+{
+  struct key_swap *s = u;
+
+  (void) from;
+  if (index == s->at)
+    {
+      n->sc.ech_keys = s->keys;
+      n->sc.n_ech_keys = s->n_keys;
+    }
+  return 0;
+}
+
+/* The same behind the stateless listener (dtlscookie.h): it answers
+   ClientHello1 with a cookie and no state, so what it learned of the
+   ClientHelloInner and the HPKE context has to travel in the cookie to the
+   association that ClientHello2 creates.  */
+static void
+test_ech_listener (void)
+{
+  struct ech_k k, other;
+  struct opts o;
+  struct net *n;
+  const uint8_t *l = NULL;
+  size_t ln = 0;
+  int i;
+
+  ech_k_make (&k, 7, "public.test", 100);
+  ech_k_make (&other, 9, "example.test", 100);
+
+  memset (&o, 0, sizeof o);
+  o.cookie = 1;
+  ech_opts (&o, &k, &k);
+  n = net_new (&o);
+  CHECK (handshake (n, 30000));
+  ech_check_accepted (n);
+  CHECK_EQ (n->replies, 1);
+  CHECK_EQ (n->accepts, 1);
+  net_free (n);
+
+  /* Lost datagrams, whichever of the first ones.  */
+  for (i = 0; i < 6; i++)
+    {
+      memset (&o, 0, sizeof o);
+      o.cookie = 1;
+      ech_opts (&o, &k, &k);
+      n = net_new (&o);
+      n->lose = lose_one;
+      n->lose_user = &i;
+      CHECK (handshake (n, 120000));
+      ech_check_accepted (n);
+      net_free (n);
+    }
+
+  /* A key that is not the one the client has: the retry carries no
+     confirmation, the handshake is for the public name and ends with
+     ech_required and the server's configurations.  */
+  memset (&o, 0, sizeof o);
+  o.cookie = 1;
+  ech_opts (&o, &other, &k);
+  n = net_new (&o);
+  CHECK_EQ (gq_dtls_start (n->s[0].d, n->now), GQ_OK);
+  run (n, 30000);
+  CHECK (!n->s[0].connected);
+  CHECK_EQ (n->s[0].close_err, GQ_ERR_ECH_REJECTED);
+  CHECK_EQ (gq_dtls_ech_retry_configs (n->s[0].d, &l, &ln), GQ_OK);
+  CHECK (ln == k.list_len && l != NULL && memcmp (l, k.list, ln) == 0);
+  CHECK_EQ (gq_dtls_ech_status (n->s[1].d), GQ_ECH_REJECTED);
+  net_free (n);
+
+  /* The keys are gone when ClientHello2 comes, which the cookie says was
+     opened with one: the listener has nothing to answer it with, and drops
+     it, so no association is made for it.  */
+  {
+    struct key_swap sw = { 2, NULL, 0 };
+
+    memset (&o, 0, sizeof o);
+    o.cookie = 1;
+    ech_opts (&o, &k, &k);
+    n = net_new (&o);
+    n->lose = swap_keys;
+    n->lose_user = &sw;
+    CHECK_EQ (gq_dtls_start (n->s[0].d, n->now), GQ_OK);
+    run (n, 400000);
+    CHECK (!n->s[0].connected);
+    CHECK_EQ (n->replies, 1);
+    CHECK_EQ (n->accepts, 0);
+    CHECK (n->drops >= 1);
+    net_free (n);
+  }
+
+  /* Rotated: another key is there, and not the one of the cookie.  The
+     association cannot make the HPKE context and ends with decrypt_error.  */
+  {
+    struct key_swap sw = { 2, &other.key, 1 };
+
+    memset (&o, 0, sizeof o);
+    o.cookie = 1;
+    ech_opts (&o, &k, &k);
+    n = net_new (&o);
+    n->lose = swap_keys;
+    n->lose_user = &sw;
+    CHECK_EQ (gq_dtls_start (n->s[0].d, n->now), GQ_OK);
+    run (n, 60000);
+    CHECK (!n->s[0].connected && !n->s[1].connected);
+    CHECK_EQ (n->accepts, 1);
+    CHECK_EQ (n->s[1].closed, 1);
+    CHECK_EQ (n->s[1].close_alert, 51);
+    net_free (n);
+  }
+
+  /* A ClientHello1 so small that the retry carrying its ClientHelloInner
+     would be the bigger of the two (no padding to a maximum name length) is
+     not answered with that retry: it goes as for a client we cannot read,
+     and ends with ech_required and the configurations, not silence.  */
+  {
+    struct ech_k tiny;
+
+    ech_k_make (&tiny, 11, "example.test", 0);
+    memset (&o, 0, sizeof o);
+    o.cookie = 1;
+    ech_opts (&o, &tiny, &tiny);
+    n = net_new (&o);
+    CHECK_EQ (gq_dtls_start (n->s[0].d, n->now), GQ_OK);
+    run (n, 60000);
+    CHECK (!n->s[0].connected);
+    CHECK_EQ (n->s[0].close_err, GQ_ERR_ECH_REJECTED);
+    CHECK_EQ (n->replies, 1);
+    CHECK_EQ (n->accepts, 1);
+    CHECK_EQ (gq_dtls_ech_retry_configs (n->s[0].d, &l, &ln), GQ_OK);
+    CHECK (ln == tiny.list_len && memcmp (l, tiny.list, ln) == 0);
+    net_free (n);
+  }
+
+  /* A client with no ECH, and a decoy, are not disturbed.  */
+  memset (&o, 0, sizeof o);
+  o.cookie = 1;
+  ech_opts (&o, NULL, &k);
+  n = net_new (&o);
+  CHECK (handshake (n, 30000));
+  expect_ok (n);
+  net_free (n);
+  memset (&o, 0, sizeof o);
+  o.cookie = 1;
+  o.ech_grease = 1;
+  ech_opts (&o, NULL, &k);
+  n = net_new (&o);
+  CHECK (handshake (n, 30000));
+  expect_ok (n);
+  CHECK_EQ (n->s[1].info.ech, GQ_ECH_REJECTED);
+  net_free (n);
+}
+
 /* record_size_limit (RFC 8449) for DTLS 1.3.  Every protected record each
    side writes keeps to what the other asked: the handshake fragments leave
    room for their 12 octet headers, an application datagram over the limit
@@ -2124,6 +2440,8 @@ main (void)
   test_alerts_by_type ();
   test_empty_send ();
   test_record_size_limit ();
+  test_ech ();
+  test_ech_listener ();
   test_certificate_compression ();
   TST_DONE ();
 }

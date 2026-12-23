@@ -362,12 +362,10 @@ gq_tls_client_new (gq_tls **out, const gq_tls_config *cfg,
       && (cfg->record_size_limit < 64 || cfg->record_size_limit > 65535
           || cfg->quic || cfg->transport_params || cfg->also_tls12))
     return GQ_ERR_INVAL;
-  /* Encrypted Client Hello is for TLS 1.3 alone, over a byte stream or QUIC
-     (not DTLS, yet), and a list has to be a list.  */
+  /* Encrypted Client Hello is for TLS 1.3 alone (over a byte stream, QUIC or
+     DTLS 1.3, not with a fallback to 1.2), and a list has to be a list.  */
   if ((cfg->ech_config_list_len != 0 && cfg->ech_config_list == NULL)
       || (cfg->ech_required && cfg->ech_config_list_len == 0)
-      || ((cfg->ech_config_list_len != 0 || cfg->ech_grease)
-          && cfg->dtls)
       || (cfg->ech_config_list_len != 0 && cfg->also_tls12))
     return GQ_ERR_INVAL;
   TRY (gq_crypto_init ());
@@ -1181,7 +1179,8 @@ static int
 ech_confirm (const gq_tls *t, gq_slice msg, size_t at, const char *label,
              uint8_t out[8])
 {
-  return gqi_ech_confirm (t->hash, t->hlen, t->random, ech_base (t), msg, at,
+  return gqi_ech_confirm (t->hash, t->dtls, t->hlen, t->random, ech_base (t),
+                          msg, at,
                           label, out);
 }
 

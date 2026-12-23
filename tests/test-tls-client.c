@@ -2123,14 +2123,15 @@ test_ech_config_rules (void)
   CHECK_EQ (gq_tls_ech_status (e->tls), GQ_ECH_GREASE);
   env_free (e);
 
-  /* ECH is for TLS 1.3 alone, and not DTLS (yet).  */
+  /* ECH is for TLS 1.3 alone: not along with a fallback to TLS 1.2.  DTLS
+     1.3 has it too.  */
   e = ech_env ("example.test", "public.test", 0, NULL, 0, 0);
   e->cfg.also_tls12 = 1;
   CHECK_EQ (gq_tls_client_new (&e->tls, &e->cfg, &e->sink), GQ_ERR_INVAL);
   env_free (e);
   e = ech_env ("example.test", "public.test", 0, NULL, 0, 0);
   e->cfg.dtls = 1;
-  CHECK_EQ (gq_tls_client_new (&e->tls, &e->cfg, &e->sink), GQ_ERR_INVAL);
+  CHECK_EQ (gq_tls_client_new (&e->tls, &e->cfg, &e->sink), GQ_OK);
   env_free (e);
 
   /* A session to resume is not offered along with ECH, and is without it.  */

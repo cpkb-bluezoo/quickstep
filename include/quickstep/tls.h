@@ -363,7 +363,8 @@ typedef struct gq_tls_config
      algorithms built in (gq_certcomp_available) and accepts a compressed
      Certificate from the server.  Set this to offer none.  */
   int no_certificate_compression;
-  /* Encrypted Client Hello (RFC 9849), TLS 1.3 over a byte stream or QUIC:
+  /* Encrypted Client Hello (RFC 9849), TLS 1.3 over a byte stream, QUIC or
+     DTLS 1.3:
      the ECHConfigList the application got from DNS (an HTTPS or SVCB record)
      or from a server's retry_configs, in the wire form of section 4: a
      16-bit length and the configurations.  It must stay valid for the life of
@@ -372,7 +373,7 @@ typedef struct gq_tls_config
      with the server_name and the ALPN protocols, is sealed to its key, inside
      an outer one for its public name.  The inner ClientHello offers TLS 1.3
      alone, and neither resumption nor 0-RTT (a ticket is not offered while
-     ECH is).  Refused together with also_tls12 and dtls.
+     ECH is).  Refused together with also_tls12.
      
      A malformed list is GQ_ERR_ENCODING from gq_tls_client_new.  One with
      nothing we can use leaves us offering no ECH, unless ech_required is set
@@ -565,7 +566,8 @@ typedef struct gq_tls_server_config
 /* What a DTLS server that answered ClientHello1 statelessly (with a
    cookie) needs to continue when ClientHello2 arrives; see dtlscookie.h.
    HRR is the exact HelloRetryRequest message that was sent.  */
-#define GQ_DTLS_HRR_MAX 320
+#define GQ_DTLS_HRR_MAX 1024
+#define GQ_ECH_ENC_MAX 65		/* The largest HPKE enc (P-256).  */
 typedef struct gq_tls_dtls_prime
 {
   uint16_t suite;			/* Selected in the HelloRetryRequest.  */
@@ -573,6 +575,18 @@ typedef struct gq_tls_dtls_prime
   uint8_t ch1_hash[GQ_MAX_HASH_LEN];	/* Hash of ClientHello1, by suite.  */
   uint8_t hrr[GQ_DTLS_HRR_MAX];		/* The message as sent (TLS form).  */
   size_t hrr_len;
+  /* Encrypted Client Hello (RFC 9849): if ClientHello1 was one the
+     listener opened (with the keys of the gq_tls_server_config it was
+     given), CH1_HASH is that of the ClientHelloInner, the HelloRetryRequest
+     carries the confirmation, and what is needed to open ClientHello2 with
+     the same HPKE context follows: the id of the configuration, the suite
+     and the encapsulated key of ClientHello1.  The engine must have the same
+     ech_keys.  */
+  int ech;
+  uint8_t ech_config_id;
+  uint16_t ech_kdf, ech_aead;
+  uint8_t ech_enc[GQ_ECH_ENC_MAX];
+  size_t ech_enc_len;
 } gq_tls_dtls_prime;
 
 

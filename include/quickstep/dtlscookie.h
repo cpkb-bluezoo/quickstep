@@ -46,7 +46,24 @@
    in ClientHello2 the cookie extension must lie within its first fragment
    (gq_dtls clients place it first).  A ClientHello that breaks either is
    dropped.  A ticket for a suite other than the one this listener picks
-   cannot resume behind the exchange; a full handshake follows.  */
+   cannot resume behind the exchange; a full handshake follows.
+
+   Encrypted Client Hello (RFC 9849): if CONFIG has ech_keys, a ClientHello1
+   that one of them opens is answered as the inner one would be, with the
+   confirmation in the retry, and the association made from ClientHello2
+   (gq_dtls_server_new with the same keys and PRIME) opens that with the same
+   HPKE context.  The listener keeps no state, so what the confirmation and
+   that context need travels in the cookie: the ClientHelloInner, which has
+   the real server name, so that part of the cookie is encrypted (not only
+   authenticated), under a key made of the cookie secret.  The retry is
+   bigger by about the size of the ClientHelloInner, and must still be
+   smaller than ClientHello1 (padding to the configuration's
+   maximum_name_length makes it so); if it is not, or the ClientHelloInner
+   is over 640 octets, the exchange is made without ECH, as for a client
+   that cannot be read, and the association serves the outer ClientHello and
+   sends the client its configurations (ech_required follows).  Cookies with
+   a ClientHelloInner are not accepted by a server that has withdrawn the
+   key: the handshake ends with decrypt_error.  */
 
 #ifndef QUICKSTEP_DTLSCOOKIE_H
 #define QUICKSTEP_DTLSCOOKIE_H
@@ -92,7 +109,7 @@ enum gq_dtls_listen_result
    CONFIG supplies the suite and group preferences the retry will
    apply, the same ones the association will use.  Returns the result, or
    a negative status for bad arguments.  */
-#define GQ_DTLS_LISTEN_REPLY_MAX 512
+#define GQ_DTLS_LISTEN_REPLY_MAX 1280
 int gq_dtls_listen (gq_dtls_cookies *ck, const gq_tls_server_config *config,
                     const uint8_t *binding, size_t binding_len,
                     const uint8_t *dgram, size_t len, uint8_t *reply,

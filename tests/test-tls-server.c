@@ -3244,9 +3244,10 @@ test_ech_server_config (void)
   p->sc.ech_retry_configs = NULL;
   p->sc.ech_retry_configs_len = 0;
 
-  /* Not over DTLS, which has no ECH yet.  */
+  /* Over DTLS too (test-dtls.c does the handshakes).  */
   p->sc.dtls = 1;
-  CHECK_EQ (gq_tls_server_new (&t, &p->sc, &p->ssink), GQ_ERR_INVAL);
+  CHECK_EQ (gq_tls_server_new (&t, &p->sc, &p->ssink), GQ_OK);
+  gq_tls_free (t);
   p->sc.dtls = 0;
 
   /* And right, it is made.  */

@@ -2,6 +2,18 @@ quickstep NEWS - history of user-visible changes.
 
 * Noteworthy changes in the next release
 
+** DTLS 1.3: Encrypted Client Hello (RFC 9849), both ends, with the same
+configuration fields as TLS (gq_dtls_client_new and gq_dtls_server_new used
+to refuse them); gq_dtls_ech_status and gq_dtls_ech_retry_configs say what became
+of it.  The stateless gq_dtls_listen takes part: a ClientHello1 that one of
+ech_keys opens is answered with the confirmation in the retry, and the
+cookie, which now may have an encrypted block, carries the ClientHelloInner
+and what the HPKE context needs to ClientHello2.  gq_tls_dtls_prime gains
+fields, GQ_DTLS_HRR_MAX is now 1024 and GQ_DTLS_LISTEN_REPLY_MAX 1280, so code
+compiled against the old headers must be rebuilt and its reply buffers should
+use the macro.  A ClientHello1 too small to be answered by the bigger retry, or
+with a ClientHelloInner over 640 octets, is answered without ECH.
+
 ** QUIC: Encrypted Client Hello (RFC 9849) in gq_conn_client_new, with
 gq_tls_config.ech_config_list, and in gq_conn_server_new and
 gq_conn_server_accept, with gq_tls_server_config.ech_keys; no new fields.  The
@@ -10,7 +22,7 @@ which configurations a server that did not take it wants used next, after the
 connection ended with CRYPTO_ERROR 0x179 (ech_required).  It holds through a
 HelloRetryRequest, a Retry packet and compatible version negotiation.  A real
 offer sends no ticket, so a client that asked for 0-RTT gets its request across
-in 1-RTT.  Not done: DTLS 1.3.
+in 1-RTT.
 
 ** TLS: Encrypted Client Hello (RFC 9849), the server side, for TLS 1.3 over a
 byte stream, in shared mode (the server opens the ClientHello and serves the
@@ -41,7 +53,7 @@ GQ_ECH_ACCEPTED, GQ_ECH_REJECTED, GQ_ECH_GREASE or GQ_ECH_NONE.  If it is
 rejected the handshake is finished for the public name's certificate and
 ended with the ech_required alert and the new GQ_ERR_ECH_REJECTED;
 gq_tls_ech_retry_configs has the server's retry configurations, if they can
-be believed.  Not done: DTLS 1.3.  gq_tls_config
+be believed.  gq_tls_config
 and gq_tls_info gain fields, so code compiled against the old headers must
 be rebuilt.
 
