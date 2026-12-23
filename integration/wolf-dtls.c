@@ -314,11 +314,6 @@ run_server (struct opts *o, WOLFSSL_CTX *ctx, int fd)
 int
 main (int argc, char **argv)
 {
-  if (gq_crypto_start (GQ_CRYPTO_DEFAULT) != GQ_OK)
-    {
-      fprintf (stderr, "cannot start the crypto library\n");
-      return 1;
-    }
   struct opts o;
   int ia;
 
