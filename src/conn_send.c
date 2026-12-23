@@ -670,7 +670,11 @@ add_app_frames (gq_conn *c, pk *p)
         memset (&f, 0, sizeof f);
         f.type = GQ_FRAME_NEW_CONNECTION_ID;
         f.u.new_connection_id.seq = c->l[i].seq;
-        f.u.new_connection_id.retire_prior_to = c->our_retire_prior;
+        /* Never above its own sequence number (RFC 9000 section 19.15): an
+           ID not yet announced when the others were retired is behind.  */
+        f.u.new_connection_id.retire_prior_to
+          = c->our_retire_prior < c->l[i].seq ? c->our_retire_prior
+                                              : c->l[i].seq;
         f.u.new_connection_id.cid_len = c->l[i].cid.len;
         memcpy (f.u.new_connection_id.cid, c->l[i].cid.data, c->l[i].cid.len);
         memcpy (f.u.new_connection_id.reset_token, c->l[i].token,

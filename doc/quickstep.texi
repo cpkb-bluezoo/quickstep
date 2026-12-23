@@ -2025,6 +2025,37 @@ handshake ID, the spares offered up front, the Retry ID, and the fresh
 one an active migration mints after retiring the old one) decodes to its
 own server id.
 
+@heading Changing the configuration
+@findex gq_conn_set_cid_gen
+@cindex QUIC-LB, rotation
+A configuration given to @code{gq_conn_config.cid_gen} is fixed for the
+connection unless the application changes it: when a balancer moves to a new
+config id, the connections that exist have to follow, as IDs of the old one
+stop being routable (section 3.1 of the draft).  The application does that
+with @code{gq_conn_set_cid_gen} on each connection (and in the
+@code{gq_conn_config} and @code{gq_admit_config} it gives for new ones):
+
+@example
+gq_conn_set_cid_gen (c, gq_quiclb_cid_gen, &new_config,
+                     GQ_CID_REPLACE_ALL);
+@end example
+
+The last argument says how many IDs to issue at once to replace the ones
+the peer holds.  @code{GQ_CID_REPLACE_ALL} is as many as are active, as the
+peer's @code{active_connection_id_limit} allows and the connection has room
+for (it keeps eight, retired ones until the peer returns them), and is what to
+ask for a keyed configuration.  For plaintext IDs, which are linkable
+whatever is done, one is enough, since the peer retires the others and the
+spares that fill its limit are minted from the new generator as it does.  0
+only switches the generator, and what was issued stays until the peer
+retires it.  The new IDs go out in @code{NEW_CONNECTION_ID} frames whose
+@code{retire_prior_to} retires every earlier one; a frame for an ID not yet
+sent when a later rotation retired the ones before it names its own
+sequence number, as RFC 9000 section 19.15 requires.  The generator must make
+IDs of @code{gq_conn_config.cid_len}, and it is an error, with nothing
+changed, if it does not or no ID can be issued.  It needs a connection whose
+handshake is confirmed, unless it only switches.
+
 @heading Admission
 A long header datagram for an unknown ID goes through
 @code{gq_quic_admit} (@ref{Address validation}): Version Negotiation,
@@ -2564,16 +2595,6 @@ chain validation, which are the hard part: the result codes of its
 verifier have to be mapped to ours.  Whether it has ML-KEM and ML-DSA in
 the final FIPS forms must be checked first, and so must its licence.
 Asynchronous crypto offload, below, would sit behind the same header.
-
-@item
-QUIC-LB configuration rotation (@ref{Endpoint}): when a server adopts a
-@code{gq_quiclb_config} with a different config id, re-issue enough
-connection IDs under the new one and set @code{retire_prior_to} so the
-old ones are retired, as Gumdrop's @code{ConnectionIdManager.rotateTo}
-does; a keyed configuration replaces as many IDs as are active, up to
-the peer's limit, while an unkeyed one issues a single replacement since
-plaintext IDs are not rotated for unlinkability.  Today a
-@code{gq_quiclb_config} is fixed for a connection's lifetime.
 
 @item
 Gaps found by comparing with Gumdrop and Hopf: the server's

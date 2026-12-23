@@ -2,6 +2,14 @@ quickstep NEWS - history of user-visible changes.
 
 * Noteworthy changes in the next release
 
+** QUIC: gq_conn_set_cid_gen changes the connection ID generator of a
+connection, which is how a server follows a change of QUIC-LB configuration:
+with GQ_CID_REPLACE_ALL (or a count) it issues replacement IDs under the new
+generator and retires every earlier one with retire_prior_to, as Gumdrop's
+rotateTo does.  The retire_prior_to of a NEW_CONNECTION_ID frame is now never
+above its own sequence number, and a failed ID generation no longer leaves a
+gap in the sequence numbers.
+
 ** QUIC: STREAMS_BLOCKED (RFC 9000 section 4.6).  When gq_conn_stream_open
 is refused with GQ_ERR_RANGE because the peer's limit is used, the connection
 now sends the frame naming that limit, once for each refusal, again if the

@@ -3511,6 +3511,119 @@ check_all_routable (const gq_quiclb_config *lb, gq_conn *c)
     CHECK (gq_quiclb_is_own (lb, cids[i].data, cids[i].len));
 }
 
+/* How many of C's connection IDs are routable under LB, and how many under
+   neither it nor OTHER.  */
+static size_t
+count_routable (const gq_quiclb_config *lb, gq_conn *c, size_t *total)
+{
+  gq_cid cids[8];
+  size_t n = gq_conn_local_cids (c, cids, 8), i, mine = 0;
+
+  for (i = 0; i < n; i++)
+    if (gq_quiclb_is_own (lb, cids[i].data, cids[i].len))
+      mine++;
+  *total = n;
+  return mine;
+}
+
+/* A server that is given a new QUIC-LB configuration moves its connections
+   to it: replacement IDs under the new config id go out with a
+   retire_prior_to above every earlier one, the client returns those, and
+   from then on no ID of the old configuration is held.  Transfers go on.  */
+static void
+test_quiclb_rotation (void)
+{
+  gq_quiclb_config a, b, wrong;
+  gq_conn_config cc, sc;
+  struct pair *p;
+  struct sbuf *s;
+  uint8_t sid[2] = { 0x11, 0x22 };
+  uint8_t key[GQ_QUICLB_KEY_LEN] = { 9, 8, 7 };
+  size_t total, before, mode;
+  static const size_t modes[] = { GQ_CID_REPLACE_ALL, 1 };
+
+  CHECK_EQ (gq_quiclb_config_init (&a, 4, sid, sizeof sid, 8, key, 1), GQ_OK);
+  CHECK_EQ (gq_quiclb_config_init (&b, 5, sid, sizeof sid, 8, key, 1), GQ_OK);
+  CHECK_EQ (gq_quiclb_config_init (&wrong, 5, sid, sizeof sid, 6, key, 1),
+            GQ_OK);
+  CHECK_EQ (gq_conn_set_cid_gen (NULL, gq_quiclb_cid_gen, &b, 1), GQ_ERR_INVAL);
+
+  for (mode = 0; mode < 2; mode++)
+    {
+      memset (&cc, 0, sizeof cc);
+      memset (&sc, 0, sizeof sc);
+      sc.cid_len = gq_quiclb_cid_len (&a);
+      sc.cid_gen = gq_quiclb_cid_gen;
+      sc.cid_gen_user = &a;
+      p = pair_new_paths (&cc, &sc, 106 + (unsigned) mode);
+      settle (p);
+      before = count_routable (&a, p->srv.c, &total);
+      CHECK (before >= 2 && before == total);
+
+      /* A generator of another length is refused, and nothing changes.  */
+      CHECK (gq_conn_set_cid_gen (p->srv.c, gq_quiclb_cid_gen, &wrong,
+                                  modes[mode]) != GQ_OK);
+      CHECK_EQ (count_routable (&a, p->srv.c, &total), before);
+      CHECK_EQ (total, before);
+
+      s = start_transfer (p, 300000);
+      run (&p->net, NULL, 20000);
+      CHECK_EQ (gq_conn_set_cid_gen (p->srv.c, gq_quiclb_cid_gen, &b,
+                                     modes[mode]), GQ_OK);
+      CHECK (run (&p->net, transfer_done, 60000000));
+      CHECK_EQ (s->n, 300000);
+      run (&p->net, NULL, 2000000);
+      CHECK_EQ (p->cli.closed + p->srv.closed, 0);
+      /* Every one held is of the new configuration, as many as before.  */
+      CHECK_EQ (count_routable (&b, p->srv.c, &total), total);
+      CHECK_EQ (count_routable (&a, p->srv.c, &total), 0);
+      CHECK_EQ (total, before);
+      pair_free (p);
+    }
+
+  /* Rotating again before the first replacement has gone out leaves that ID
+     below the new retire_prior_to: its frame must not name a higher one than
+     its own sequence number, which the client would close for.  */
+  {
+    gq_quiclb_config c3;
+
+    CHECK_EQ (gq_quiclb_config_init (&c3, 6, sid, sizeof sid, 8, key, 1),
+              GQ_OK);
+    memset (&cc, 0, sizeof cc);
+    memset (&sc, 0, sizeof sc);
+    sc.cid_len = gq_quiclb_cid_len (&a);
+    sc.cid_gen = gq_quiclb_cid_gen;
+    sc.cid_gen_user = &a;
+    p = pair_new_paths (&cc, &sc, 109);
+    settle (p);
+    before = count_routable (&a, p->srv.c, &total);
+    CHECK_EQ (gq_conn_set_cid_gen (p->srv.c, gq_quiclb_cid_gen, &b, 1), GQ_OK);
+    CHECK_EQ (gq_conn_set_cid_gen (p->srv.c, gq_quiclb_cid_gen, &c3,
+                                   GQ_CID_REPLACE_ALL), GQ_OK);
+    run (&p->net, NULL, 2000000);
+    CHECK_EQ (p->cli.closed + p->srv.closed, 0);
+    CHECK_EQ (count_routable (&c3, p->srv.c, &total), total);
+    CHECK_EQ (total, before);
+    pair_free (p);
+  }
+
+  /* Only switching leaves what was issued alone, and what comes later is of
+     the new configuration: the spare made when the client retires one.  */
+  memset (&cc, 0, sizeof cc);
+  memset (&sc, 0, sizeof sc);
+  sc.cid_len = gq_quiclb_cid_len (&a);
+  sc.cid_gen = gq_quiclb_cid_gen;
+  sc.cid_gen_user = &a;
+  p = pair_new_paths (&cc, &sc, 108);
+  settle (p);
+  before = count_routable (&a, p->srv.c, &total);
+  CHECK_EQ (gq_conn_set_cid_gen (p->srv.c, gq_quiclb_cid_gen, &b, 0), GQ_OK);
+  run (&p->net, NULL, 1000000);
+  CHECK_EQ (count_routable (&a, p->srv.c, &total), before);
+  CHECK_EQ (total, before);
+  pair_free (p);
+}
+
 static void
 test_quiclb_routing (void)
 {
@@ -4595,6 +4708,7 @@ main (void)
   test_migration_failure ();
   test_migration_limits ();
   test_quiclb_routing ();
+  test_quiclb_rotation ();
   test_quiclb_retry_routable ();
   test_version_negotiation ();
   test_downgrade ();

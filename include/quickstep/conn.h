@@ -716,6 +716,33 @@ void gq_conn_set_router (gq_conn *c, const gq_conn_router *router);
    most MAX).  */
 size_t gq_conn_local_cids (const gq_conn *c, gq_cid *out, size_t max);
 
+/* Every connection ID this connection mints from now on comes from GEN, as
+   gq_conn_config.cid_gen would (NULL for random ones), which is how a server
+   behind a load balancer follows a change of QUIC-LB configuration
+   (draft-ietf-quic-load-balancers section 3.1: IDs of the old config id stop
+   being routable when the balancer drops it).  The length of what GEN makes
+   must still be gq_conn_config.cid_len.
+
+   REPLACE is how many IDs to issue at once under GEN to replace the ones the
+   peer holds: 0 only switches (the IDs issued stay, and the new ones come
+   as they are retired or migration needs them), otherwise that many are sent
+   in NEW_CONNECTION_ID frames, at most as many as are active, as the peer's
+   active_connection_id_limit allows and as the connection has room for, and
+   retire_prior_to retires every older one, which the peer then returns with
+   RETIRE_CONNECTION_ID, after which spares are issued up to its limit.
+   GQ_CID_REPLACE_ALL is every active one.  For a keyed QUIC-LB configuration
+   that is the thing to ask; plaintext IDs (no key) are linkable whatever is
+   done, and 1 is enough.
+
+   GQ_ERR_INVAL for a connection whose handshake is not confirmed (when
+   REPLACE is not 0) or a NULL C.  If no ID could be made, with an error from
+   GEN or no room (the peer retires the old ones slowly), nothing changes and
+   that error is returned: GQ_ERR_RANGE for no room.  */
+#define GQ_CID_REPLACE_ALL ((size_t) -1)
+int gq_conn_set_cid_gen (gq_conn *c, int (*gen) (void *user, uint8_t *out,
+                                                 size_t len),
+                         void *user, size_t replace);
+
 /* ---- Streams ---- */
 
 /* Open a stream we initiate.  Returns GQ_OK and the id, or GQ_ERR_RANGE

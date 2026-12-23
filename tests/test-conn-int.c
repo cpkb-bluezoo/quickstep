@@ -2348,6 +2348,44 @@ test_streams_blocked_sent (void)
   pair_free (p);
 }
 
+static int
+failing_cid_gen (void *user, uint8_t *out, size_t len)
+{
+  (void) user;
+  (void) out;
+  (void) len;
+  return GQ_ERR_CRYPTO;
+}
+
+/* A new connection ID generator that cannot make an ID changes nothing: the
+   old one is still in use, and the failed attempts leave no gap in the
+   sequence numbers (RFC 9000 section 5.1.1 has them increase by one).  */
+static void
+test_cid_gen_failure_changes_nothing (void)
+{
+  struct pair *p = settled_pair (NULL, NULL);
+  gq_conn *s = p->srv.c;
+  uint64_t seq = s->next_lseq;
+  size_t i, used = 0, used_after = 0;
+  int (*gen) (void *, uint8_t *, size_t) = s->cfg.cid_gen;
+  void *user = s->cfg.cid_gen_user;
+
+  for (i = 0; i < 8; i++)
+    used += s->l[i].used;
+  CHECK_EQ (gq_conn_set_cid_gen (s, failing_cid_gen, NULL, GQ_CID_REPLACE_ALL),
+            GQ_ERR_CRYPTO);
+  CHECK_EQ (s->next_lseq, seq);
+  CHECK (s->cfg.cid_gen == gen && s->cfg.cid_gen_user == user);
+  CHECK_EQ (s->our_retire_prior, 0);
+  for (i = 0; i < 8; i++)
+    used_after += s->l[i].used;
+  CHECK_EQ (used_after, used);
+  /* Only switching cannot fail, and keeps what it was given.  */
+  CHECK_EQ (gq_conn_set_cid_gen (s, failing_cid_gen, NULL, 0), GQ_OK);
+  CHECK (s->cfg.cid_gen == failing_cid_gen);
+  pair_free (p);
+}
+
 static int g_path_asked, g_path_allow;
 
 static int
@@ -5926,6 +5964,7 @@ main (void)
   test_old_path_leaves_state ();
   test_blocked_hint_rides_with_data ();
   test_streams_blocked_sent ();
+  test_cid_gen_failure_changes_nothing ();
   test_path_allowed_veto ();
   test_ack_frequency_defaults ();
   test_ack_frequency_threshold ();

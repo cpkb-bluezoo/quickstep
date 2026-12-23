@@ -298,6 +298,7 @@ new_lcid (gq_conn *c, int announced, const gq_cid *fixed)
           && gq_random (l->token, sizeof l->token) != GQ_OK))
     {
       l->used = 0;
+      c->next_lseq--;		/* No gap in the sequence numbers.  */
       return GQ_ERR_CRYPTO;
     }
   if (c->cfg.reset_token)
@@ -960,6 +961,52 @@ conn_cid_peer_using (gq_conn *c, const uint8_t *cid, size_t len)
     return;
   c->our_retire_prior = seq;
   conn_issue_cids (c);
+}
+
+int
+gq_conn_set_cid_gen (gq_conn *c, int (*gen) (void *, uint8_t *, size_t),
+                     void *user, size_t replace)
+{
+  int (*old) (void *, uint8_t *, size_t);
+  void *old_user;
+  size_t want, made = 0;
+  uint64_t first;
+  int r = GQ_OK;
+
+  if (c == NULL)
+    return GQ_ERR_INVAL;
+  if (replace != 0
+      && (c->state != GQ_CONN_ESTABLISHED || !c->handshake_confirmed
+          || c->peer_cid_limit == 0))
+    return GQ_ERR_INVAL;
+  old = c->cfg.cid_gen;
+  old_user = c->cfg.cid_gen_user;
+  c->cfg.cid_gen = gen;
+  c->cfg.cid_gen_user = user;
+  if (replace == 0)
+    return GQ_OK;
+  /* As many as are held, as the peer allows, and one at the least.  */
+  want = local_cids_active (c);
+  if (replace < want)
+    want = replace;
+  if (want > c->peer_cid_limit)
+    want = c->peer_cid_limit;
+  if (want == 0)
+    want = 1;
+  first = c->next_lseq;
+  while (made < want && (r = conn_new_lcid (c, 0)) == GQ_OK)
+    made++;
+  if (made == 0)
+    {
+      c->cfg.cid_gen = old;
+      c->cfg.cid_gen_user = old_user;
+      return r;
+    }
+  /* The peer retires every one before the first new one; the spares that
+     make up its limit come as it does, from the new generator.  */
+  c->our_retire_prior = first;
+  conn_wake (c);
+  return GQ_OK;
 }
 
 /* ---- TLS sink ---- */

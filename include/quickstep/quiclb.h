@@ -39,7 +39,11 @@
    gq_quiclb_cid_gen; set cid_len (or retry_cid_len) to
    gq_quiclb_cid_len so the two agree.  A load balancer or another server
    sharing the same configuration recovers the server ID with
-   gq_quiclb_decode_server_id or checks it with gq_quiclb_is_own.  */
+   gq_quiclb_decode_server_id or checks it with gq_quiclb_is_own.
+
+   A connection that exists follows a change of configuration with
+   gq_conn_set_cid_gen (conn.h), which issues replacements under the new one
+   and retires the old.  */
 
 #ifndef QUICKSTEP_QUICLB_H
 #define QUICKSTEP_QUICLB_H
