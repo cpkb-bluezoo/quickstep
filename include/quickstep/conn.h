@@ -660,6 +660,16 @@ const uint8_t *gq_conn_original_dcid (const gq_conn *c, size_t *len);
 int gq_conn_get_peer_params (const gq_conn *c, uint8_t *out, size_t cap,
                              size_t *len);
 
+/* Encrypted Client Hello (RFC 9849) on this connection, as gq_tls_ech_status
+   and gq_tls_ech_retry_configs say of its TLS engine, which a connection that
+   was closed because ECH was not accepted (a CONNECTION_CLOSE with
+   CRYPTO_ERROR 121, ech_required) still has: the application is told here
+   what to try next.  The configurations last as long as the connection.
+   Set gq_tls_config.ech_config_list, or the server's keys, to use it.  */
+int gq_conn_ech_status (const gq_conn *c);
+int gq_conn_ech_retry_configs (const gq_conn *c, const uint8_t **list,
+                               size_t *len);
+
 /* Server: nonzero while the data being delivered arrived in a 0-RTT packet.
    Such data can be replayed by an attacker (RFC 8446 section 8): do only what
    is safe to do twice, or wait until the handshake completes.  */

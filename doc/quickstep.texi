@@ -847,9 +847,8 @@ Encrypted Client Hello (RFC 9849) seals the real ClientHello to a key the
 server publishes, and sends it inside an outer ClientHello that names only
 the server's @dfn{public name}, the name of the provider that fronts it.
 
-Both ends are done, for TLS 1.3 over a byte stream (@code{gq_tlsconn}).
-DTLS 1.3 refuses the options, and @code{gq_conn_config} does not take them
-yet, so QUIC has no ECH.  There is no DNS here: the application brings the
+Both ends are done, for TLS 1.3 over a byte stream (@code{gq_tlsconn}) and for
+QUIC (see ``ECH in QUIC'' below).  DTLS 1.3 refuses the options.  There is no DNS here: the application brings the
 @code{ECHConfigList} a client uses, from an HTTPS or SVCB record or from the
 retry configurations of an earlier connection, and publishes the one a server
 makes.
@@ -945,6 +944,37 @@ knows nothing of the extension and sends none.  @code{gq_tls_info.ech} is
 extension from the network is @code{illegal_parameter}, as the RFC asks of a
 server in shared mode.  The optional check that the outer server name is the
 config's @code{public_name} is not made, and nor is split mode.
+
+@subsection ECH in QUIC
+@cindex gq_conn_ech_status
+
+@code{gq_conn_client_new} and @code{gq_conn_server_new} (and
+@code{gq_conn_server_accept}) take the same @code{gq_tls_config} and
+@code{gq_tls_server_config}, so setting @code{ech_config_list} in the client's
+and @code{ech_keys} in the server's is all there is to do, and the TLS
+engine does the rest within QUIC's own handshake: the ClientHello is split over
+Initial packets like any other, a HelloRetryRequest, a Retry packet and
+compatible version negotiation (RFC 9368) all leave the second ClientHello
+held to the first, and the server serves the inner ClientHello.  The outer one
+carries the transport parameters too, which a server that answers it for the
+public name needs.
+
+@code{gq_conn_ech_status} says what became of it, as
+@code{gq_tls_ech_status} does of a TLS engine, and
+@code{gq_conn_ech_retry_configs} gives the configurations a server that did not
+take the offer wants the client to use, which are good only if the connection
+ended in @code{ech_required}.  That is how it ends: after the handshake for the
+public name has been authenticated, the client sends CONNECTION_CLOSE with
+CRYPTO_ERROR 0x179 (the alert 121, @code{ech_required}) and the closed event
+has that error, with the connection's ECH state still there to ask.  The
+application then connects again with the configurations it was given.
+
+A real ECH offer sends no ticket, so there is no 0-RTT with it.  A client that
+set @code{early_data} and has a ticket still gets its request across, in
+1-RTT packets once the handshake is done, and @code{gq_conn_early_data_accepted}
+answers @code{-1}.
+
+@subsection Interoperability
 
 The wire formats have been checked against RFC 9849, Hopf's implementation
 and the library's own client and server against each other, and a client
@@ -2475,7 +2505,7 @@ client and server, in a separate repository or under @file{examples/}.
 
 Decided: nothing is vendored, gnulib included, if it can be avoided;
 portability shims are written here or taken from the system.  Open:
-Encrypted Client Hello for DTLS and QUIC (@pxref{Encrypted Client Hello}).  (The timer interface was
+Encrypted Client Hello for DTLS 1.3 (@pxref{Encrypted Client Hello}).  (The timer interface was
 decided: a ``next timeout'' query, for connections and endpoints alike.)
 
 Not implemented anywhere yet: the server's
@@ -2505,8 +2535,8 @@ plaintext IDs are not rotated for unlinkability.  Today a
 
 @item
 Gaps found by comparing with Gumdrop and Hopf: Encrypted Client Hello
-(RFC 9849) for DTLS and QUIC (@code{gq_conn_config} does not take the keys; TLS
-is done, @pxref{Encrypted Client Hello}); the server's preferred_address;
+(RFC 9849) for DTLS 1.3 (TLS and QUIC are done, @pxref{Encrypted Client
+Hello}); the server's preferred_address;
 asynchronous crypto offload; and a DANE/TLSA verifier.  The library also
 never sends STREAMS_BLOCKED, which RFC 9000 section 4.6 says an endpoint
 unable to open a stream for the peer's limit should send (the state to do

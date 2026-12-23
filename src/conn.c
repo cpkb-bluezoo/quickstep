@@ -1774,6 +1774,18 @@ gq_conn_original_dcid (const gq_conn *c, size_t *len)
 }
 
 int
+gq_conn_ech_status (const gq_conn *c)
+{
+  return gq_tls_ech_status (c->tls);
+}
+
+int
+gq_conn_ech_retry_configs (const gq_conn *c, const uint8_t **list, size_t *len)
+{
+  return gq_tls_ech_retry_configs (c->tls, list, len);
+}
+
+int
 gq_conn_early_data_active (const gq_conn *c)
 {
   return c->rx_early;

@@ -31,6 +31,7 @@
 
 #include <quickstep/status.h>
 #include <quickstep/conn.h>
+#include <quickstep/tlsmsg.h>
 #include <quickstep/listen.h>
 #include <quickstep/packet.h>
 #include <quickstep/quiclb.h>
@@ -1107,6 +1108,16 @@ static size_t g_server_n_chain;
    the datagram size they always did.  Those that do, set it.  */
 static size_t g_ceiling = 1200;
 
+/* Encrypted Client Hello: the client's list, the server's keys, and the name
+   the client really wants when it is not the default.  */
+static const uint8_t *g_ech_list;
+static size_t g_ech_list_len;
+static const gq_tls_ech_key *g_ech_keys;
+static size_t g_n_ech_keys;
+static const char *g_ech_name;
+static const uint16_t *g_sgroups;	/* The server's groups.  */
+static size_t g_n_sgroups;
+
 static struct pair *
 pair_new (const gq_conn_config *ccfg, const gq_conn_config *scfg,
           unsigned loss_pct, uint32_t seed)
@@ -1148,6 +1159,14 @@ pair_new (const gq_conn_config *ccfg, const gq_conn_config *scfg,
     }
   p->scfg.ticket_keys = g_ring;
   p->ccfg.resume = g_resume;
+  p->ccfg.ech_config_list = g_ech_list;
+  p->ccfg.ech_config_list_len = g_ech_list_len;
+  p->scfg.ech_keys = g_ech_keys;
+  p->scfg.n_ech_keys = g_n_ech_keys;
+  p->scfg.groups = g_sgroups;
+  p->scfg.n_groups = g_n_sgroups;
+  if (g_ech_name)
+    p->ccfg.server_name = g_ech_name;
   p->ccfg.groups = g_cgroups;
   p->ccfg.n_groups = g_n_cgroups;
   p->ccfg.early_data = g_early_client;
@@ -1256,6 +1275,10 @@ pair_new_admit (const gq_conn_config *ccfg, unsigned loss, uint32_t seed,
     }
   p->scfg.ticket_keys = g_ring;
   p->ccfg.resume = g_resume;
+  p->ccfg.ech_config_list = g_ech_list;
+  p->ccfg.ech_config_list_len = g_ech_list_len;
+  p->scfg.ech_keys = g_ech_keys;
+  p->scfg.n_ech_keys = g_n_ech_keys;
   fill_events (&p->cev, &p->cli);
   fill_events (&p->sev, &p->srv);
   CHECK_EQ (gq_token_keys_init (&p->keys), GQ_OK);
@@ -3798,6 +3821,202 @@ test_migration_limits (void)
   pair_free (p);
 }
 
+/* ---- Encrypted Client Hello ---- */
+
+struct ech_k
+{
+  uint8_t cfg[GQ_ECH_CONFIG_MAX], sk[GQ_ECH_PRIVATE_KEY_MAX];
+  size_t cfg_len, sk_len;
+  uint8_t list[GQ_ECH_CONFIG_MAX + 8];
+  size_t list_len;
+  gq_tls_ech_key key;
+};
+
+static void
+ech_k_make (struct ech_k *k, uint8_t id, const char *public_name)
+{
+  gq_slice c;
+  gq_wbuf w;
+
+  k->cfg_len = sizeof k->cfg;
+  k->sk_len = sizeof k->sk;
+  CHECK_EQ (gq_tls_ech_keygen (id, public_name, 32, k->cfg, &k->cfg_len, k->sk,
+                               &k->sk_len), GQ_OK);
+  c = (gq_slice) { k->cfg, k->cfg_len };
+  gq_wbuf_init (&w, k->list, sizeof k->list);
+  gq_build_ech_config_list (&w, &c, 1);
+  k->list_len = w.len;
+  k->key = (gq_tls_ech_key) { k->cfg, k->cfg_len, k->sk, k->sk_len };
+}
+
+static void
+ech_set (const struct ech_k *client, const struct ech_k *server)
+{
+  g_ech_list = client ? client->list : NULL;
+  g_ech_list_len = client ? client->list_len : 0;
+  g_ech_keys = server ? &server->key : NULL;
+  g_n_ech_keys = server ? 1 : 0;
+}
+
+static void
+ech_reset (void)
+{
+  ech_set (NULL, NULL);
+  g_ech_name = NULL;
+}
+
+/* The server opens the ClientHelloOuter, over either QUIC version and over a
+   lossy path, and serves the inner one: its name is what the server sees.  */
+static void
+test_ech_accepted (uint32_t version, unsigned loss, uint32_t seed)
+{
+  struct ech_k k;
+  struct pair *p;
+  gq_conn_config cfg;
+
+  memset (&cfg, 0, sizeof cfg);
+  cfg.version = version;
+  ech_k_make (&k, 7, "public.test");
+  ech_set (&k, &k);
+  p = pair_new (&cfg, &cfg, loss, seed);
+  ech_reset ();
+  CHECK (run (&p->net, both_connected, 30000000));
+  CHECK (p->cli.connected && p->srv.connected);
+  CHECK_EQ (p->cli.info.ech, GQ_ECH_ACCEPTED);
+  CHECK_EQ (p->srv.info.ech, GQ_ECH_ACCEPTED);
+  CHECK_EQ (gq_conn_ech_status (p->cli.c), GQ_ECH_ACCEPTED);
+  CHECK_EQ (gq_conn_ech_status (p->srv.c), GQ_ECH_ACCEPTED);
+  CHECK (p->srv.info.server_name_len == 12
+         && strcmp (p->srv.info.server_name, "example.test") == 0);
+  CHECK_EQ (p->cli.info.alpn_len, 2);
+  run (&p->net, NULL, 2000000);
+  CHECK_EQ (p->cli.closed + p->srv.closed, 0);
+  pair_free (p);
+}
+
+/* What QUIC does to a first flight: the server asks for a different key
+   share, makes the client come back with a token, moves the connection to
+   another version.  The server serves the inner ClientHello at the end of
+   each, and the client's second ClientHello stays the one that goes with the
+   first (RFC 9849 section 7.1.1).  */
+static void
+test_ech_quic_paths (void)
+{
+  static const uint16_t p384[1] = { GQ_GROUP_SECP384R1 };
+  static const uint32_t v21[2] = { GQ_VERSION_2, GQ_VERSION_1 };
+  static const uint32_t v12[2] = { GQ_VERSION_1, GQ_VERSION_2 };
+  struct ech_k k;
+  struct pair *p;
+  gq_conn_config cfg, cc, sc;
+
+  ech_k_make (&k, 7, "public.test");
+
+  /* A HelloRetryRequest: the server takes only P-384.  */
+  memset (&cfg, 0, sizeof cfg);
+  ech_set (&k, &k);
+  g_sgroups = p384;
+  g_n_sgroups = 1;
+  p = pair_new (&cfg, &cfg, 0, 320);
+  g_sgroups = NULL;
+  g_n_sgroups = 0;
+  ech_reset ();
+  CHECK (run (&p->net, both_connected, 30000000));
+  CHECK_EQ (p->cli.info.ech, GQ_ECH_ACCEPTED);
+  CHECK_EQ (p->srv.info.ech, GQ_ECH_ACCEPTED);
+  CHECK_EQ (p->srv.info.group, GQ_GROUP_SECP384R1);
+  CHECK (p->srv.info.server_name_len == 12
+         && strcmp (p->srv.info.server_name, "example.test") == 0);
+  run (&p->net, NULL, 2000000);
+  CHECK_EQ (p->cli.closed + p->srv.closed, 0);
+  pair_free (p);
+
+  /* A Retry.  */
+  memset (&cfg, 0, sizeof cfg);
+  cfg.wall_seconds = sim_wall;
+  ech_set (&k, &k);
+  p = pair_new_admit (&cfg, 0, 321, 1, NULL, 0);
+  ech_reset ();
+  p->net.admit.retry_lifetime_s = 30;
+  CHECK (run (&p->net, both_connected, 30000000));
+  CHECK (p->net.replies >= 1 && p->net.accepts == 1);
+  CHECK_EQ (p->cli.info.ech, GQ_ECH_ACCEPTED);
+  CHECK_EQ (p->srv.info.ech, GQ_ECH_ACCEPTED);
+  CHECK (p->srv.info.server_name_len == 12
+         && strcmp (p->srv.info.server_name, "example.test") == 0);
+  pair_free (p);
+
+  /* Compatible version negotiation: the first flight is v1 and the
+     connection goes on in v2.  */
+  memset (&cc, 0, sizeof cc);
+  memset (&sc, 0, sizeof sc);
+  cc.version = GQ_VERSION_1;
+  memcpy (cc.versions, v21, sizeof v21);
+  cc.n_versions = 2;
+  memcpy (sc.versions, v12, sizeof v12);
+  sc.n_versions = 2;
+  ech_set (&k, &k);
+  p = pair_new (&cc, &sc, 0, 322);
+  ech_reset ();
+  CHECK (run (&p->net, both_connected, 30000000));
+  CHECK_EQ (gq_conn_version (p->cli.c), GQ_VERSION_2);
+  CHECK_EQ (gq_conn_version (p->srv.c), GQ_VERSION_2);
+  CHECK_EQ (p->cli.info.ech, GQ_ECH_ACCEPTED);
+  CHECK_EQ (p->srv.info.ech, GQ_ECH_ACCEPTED);
+  pair_free (p);
+
+  /* A client with a config the server does not hold, and a Retry in the
+     way: the server serves the outer one, and the client ends it.  */
+  {
+    struct ech_k other;
+
+    ech_k_make (&other, 9, "example.test");	/* The name of the certificate.  */
+    memset (&cfg, 0, sizeof cfg);
+    cfg.wall_seconds = sim_wall;
+    ech_set (&other, &k);
+    p = pair_new_admit (&cfg, 0, 323, 1, NULL, 0);
+    ech_reset ();
+    p->net.admit.retry_lifetime_s = 30;
+    g_ech_name = NULL;
+    run (&p->net, NULL, 5000000);
+    CHECK (!p->cli.connected);
+    CHECK_EQ (p->cli.ci.error, 0x100 + 121);
+    CHECK_EQ (gq_conn_ech_status (p->cli.c), GQ_ECH_REJECTED);
+    pair_free (p);
+  }
+}
+
+/* The server cannot open it: the client closes the connection with
+   ech_required, which the application can tell from the connection, with the
+   configurations the server wants it to use next.  */
+static void
+test_ech_rejected (void)
+{
+  struct ech_k kc, ks;
+  struct pair *p;
+  const uint8_t *l = NULL;
+  size_t n = 0;
+
+  ech_k_make (&ks, 7, "example.test");
+  ech_k_make (&kc, 7, "example.test");
+  ech_set (&kc, &ks);
+  g_ech_name = "secret.test";
+  p = pair_new (NULL, NULL, 0, 301);
+  ech_reset ();
+  CHECK (run (&p->net, NULL, 3000000) || 1);
+  CHECK (!p->cli.connected);
+  CHECK (p->cli.closed);
+  CHECK_EQ (p->cli.ci.application, 0);
+  CHECK_EQ (p->cli.ci.error, 0x100 + 121);
+  CHECK_EQ (gq_conn_ech_status (p->cli.c), GQ_ECH_REJECTED);
+  CHECK_EQ (gq_conn_ech_retry_configs (p->cli.c, &l, &n), GQ_OK);
+  CHECK (n == ks.list_len && l != NULL && memcmp (l, ks.list, n) == 0);
+  /* The server, which was only told the connection ended.  */
+  CHECK (!p->srv.connected);
+  CHECK_EQ (gq_conn_ech_status (p->srv.c), GQ_ECH_REJECTED);
+  CHECK_EQ (gq_conn_ech_retry_configs (p->srv.c, &l, &n), GQ_ERR_INVAL);
+  pair_free (p);
+}
+
 /* ---- 0-RTT ---- */
 
 struct saved
@@ -3843,6 +4062,49 @@ early_pair (const gq_conn_config *ccfg, const gq_conn_config *scfg,
   g_resume = NULL;
   g_resume_params = NULL;
   return p;
+}
+
+/* A ticket is not offered with a real ECH offer, so there is no 0-RTT
+   either: a client that asked for it and has a ticket still gets its
+   request across, in 1-RTT packets once, and is told early data was not
+   taken.  (The test passed before ECH was wired into QUIC: it holds the
+   TLS engine's rule in place for connections.)  */
+static void
+test_ech_no_early_data (void)
+{
+  gq_conn_config cc, sc;
+  struct saved sv;
+  struct ech_k k;
+  struct pair *p;
+  struct sbuf *s;
+  int made_ring = g_ring == NULL;
+
+  if (made_ring)
+    CHECK_EQ (gq_ticket_keys_new (&g_ring), GQ_OK);
+  if (g_replay == NULL)
+    CHECK_EQ (gq_replay_cache_new (&g_replay, 1000), GQ_OK);
+  g_early_server = 1;
+  memset (&cc, 0, sizeof cc);
+  memset (&sc, 0, sizeof sc);
+  cc.version = GQ_VERSION_1;
+  sc.version = GQ_VERSION_1;
+  get_session (&cc, &sc, 310, &sv);
+
+  ech_k_make (&k, 7, "public.test");
+  ech_set (&k, &k);
+  p = early_pair (&cc, &sc, 0, 311, &sv);
+  ech_reset ();
+  s = start_transfer (p, 5000);
+  CHECK (run (&p->net, transfer_done, 30000000));
+  CHECK_EQ (s->n, 5000);
+  CHECK_EQ (p->cli.info.ech, GQ_ECH_ACCEPTED);
+  CHECK_EQ (p->cli.info.resumed, 0);
+  CHECK_EQ (gq_conn_early_data_accepted (p->cli.c), -1);
+  CHECK_EQ (p->srv.early_bytes, 0);
+  CHECK_EQ (p->srv.total_in, 20);
+  CHECK_EQ (p->cli.closed + p->srv.closed, 0);
+  pair_free (p);
+  g_early_server = 0;
 }
 
 static void
@@ -4317,6 +4579,12 @@ main (void)
   test_compat ();
   test_resumption ();
   test_early_data ();
+  test_ech_accepted (GQ_VERSION_1, 0, 300);
+  test_ech_accepted (GQ_VERSION_2, 0, 302);
+  test_ech_accepted (0, 10, 303);
+  test_ech_rejected ();
+  test_ech_quic_paths ();
+  test_ech_no_early_data ();
   test_datagrams ();
   test_nat_rebinding ();
   test_active_migration ();
