@@ -512,6 +512,7 @@ test_move_and_update (void)
 int
 main (void)
 {
+  tst_start ();
   tst_count_allocs ();
   test_initial_keys ();
   test_client_initial ();

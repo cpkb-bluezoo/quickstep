@@ -29,6 +29,7 @@
 #include <quickstep/policy.h>
 #include <quickstep/crypto.h>
 
+#include "backend.h"
 #include "tls12_int.h"
 #include "tls_int.h"		/* gqi_cert_error_alert */
 
@@ -60,7 +61,7 @@ gq_tls12_server_new (gq_tls12 **out, const gq_tls_server_config *cfg,
   if (cfg->client_auth != GQ_CLIENT_AUTH_NONE && cfg->client_trust == NULL
       && sink->verify_peer == NULL)
     return GQ_ERR_INVAL;
-  TRY (gq_crypto_init ());
+  TRY (gqb_ready ());
 
   t = calloc (1, sizeof *t);
   if (t == NULL)

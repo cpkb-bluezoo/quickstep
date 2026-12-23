@@ -1450,15 +1450,57 @@ The library does no I/O and keeps no clock or key store of its own, so some
 of what makes a deployment safe is the application's.
 
 @heading Starting up
-Call @code{gq_crypto_init}, or initialise libgcrypt yourself, before any
-thread is created.  libgcrypt's own initialisation cannot be run by two
-threads at once, and the constructors of the library call
-@code{gq_crypto_init} on first use.  When the library does the
+Call @code{gq_crypto_start (GQ_CRYPTO_DEFAULT)} once, before any thread is
+created, or initialise libgcrypt yourself.  Nothing else in the library
+starts it: until one of the two has happened, every call that needs a
+cipher, a hash or random numbers returns @code{GQ_ERR_NOT_STARTED} and starts
+nothing, so that no two threads can race to initialise libgcrypt, which it
+does not allow, and the process is never in a mode nobody chose.  The
+library keeps no record of having been started: it asks libgcrypt each time,
+so it agrees with an application that initialised libgcrypt itself, and
+@code{gq_crypto_start} then only checks the profile.  Later calls of it do
+nothing and may come from any thread.  When the library does the
 initialising it asks for a 32 KiB pool of secure memory and turns off
 libgcrypt's warning about insecure memory (the library never writes to
-stderr); initialise libgcrypt first to configure its secure memory or keep
-the warning.  One connection is used by one thread
-at a time.
+stderr); initialise libgcrypt yourself to configure its secure memory or
+keep the warning.  One connection is used by one thread at a time.
+
+@heading The FIPS profile
+@cindex FIPS
+@cindex profile, cryptographic
+@code{gq_crypto_start (GQ_CRYPTO_FIPS)} puts libgcrypt into its FIPS mode
+before it starts, and the library then uses only what that mode accepts.  The
+policy (@pxref{Security policy}) loses ChaCha20-Poly1305, which libgcrypt's FIPS
+module does not have, X25519 (alone, in the X25519MLKEM768 hybrid, and for
+TLS 1.2), and Ed25519, which the TLS guidance of NIST SP 800-52 does not list
+either.  What stays is AES-GCM, the NIST curves, the ML-KEM groups, the
+SecP256r1MLKEM768 and SecP384r1MLKEM1024 hybrids, ECDSA, RSA-PSS and ML-DSA.
+These are refused in the policy, and a configuration that names one gets the
+status for an algorithm the policy does not allow, not a failure at run time.
+@code{gq_crypto_active_profile} says which profile is running.
+
+A library that is in FIPS mode however it came to be (a system setting such as
+@file{/etc/gcrypt/fips_enabled}, or an application that put it there) runs
+the FIPS profile whichever is asked for: the library does what the crypto
+library does, and the policy follows it.  Asking for the FIPS profile of a
+library that is already running in the default mode returns
+@code{GQ_ERR_UNSUPPORTED}, since libgcrypt cannot be moved into FIPS mode
+after it starts, and so does asking for it where libgcrypt has no FIPS mode
+or, with an X.509 backend, where that backend (GnuTLS) is not in FIPS mode,
+since the certificate checks are its; nothing is started then, and the
+application can still ask for the default.
+
+Two things the FIPS profile is not.  It is not a claim of compliance: it
+makes the library use libgcrypt's FIPS mode and nothing it refuses, and
+whether a product built on it may be called validated depends on the module,
+its version and what the integrator does, which this library cannot say.  And
+the nonce of an AES-GCM record, which the protocols make (the static IV
+with the record or packet number, RFC 8446 section 5.3 and RFC 9001 section
+5.3), is handed to libgcrypt as the fixed field of an IV it generates with
+nothing added, because libgcrypt's FIPS mode refuses a nonce set with
+@code{gcry_cipher_setiv} for encryption.  The bytes on the wire are the same;
+an assessment of the module's own IV handling should know that the counter is
+the protocol's.
 
 @heading Authenticating the server
 Set @code{server_name} on every client that uses a trust store.  It is the
@@ -2724,18 +2766,6 @@ chain validation, which are the hard part: the result codes of its
 verifier have to be mapped to ours.  Whether it has ML-KEM and ML-DSA in
 the final FIPS forms must be checked first, and so must its licence.
 Asynchronous crypto offload, below, would sit behind the same header.
-
-@item
-Starting the crypto library explicitly, with a profile.  Today the first
-call that needs a cipher or a hash starts libgcrypt (@code{gq_crypto_init},
-called from about twenty-five functions), which is a race between threads
-that begin at the same moment and cannot say which mode the process runs in.
-The plan is one call of the application's that starts it, says whether
-the process is to run in the library's FIPS mode (and then only with
-the algorithms the certified module allows, refusing the others in the
-policy and not at run time), and returns an error if the process was
-started differently; the other calls then fail with a status until it has
-been made.
 
 @item
 Gaps found by comparing with Gumdrop and Hopf: asynchronous crypto offload.

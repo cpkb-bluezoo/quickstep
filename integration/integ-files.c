@@ -92,6 +92,11 @@ test_system_store (void)
 int
 main (void)
 {
+  if (gq_crypto_start (GQ_CRYPTO_DEFAULT) != GQ_OK)
+    {
+      fprintf (stderr, "cannot start the crypto library\n");
+      return 1;
+    }
   test_key_file ();
   test_system_store ();
   TST_DONE ();

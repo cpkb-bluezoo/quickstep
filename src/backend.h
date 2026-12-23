@@ -51,12 +51,25 @@
 
 /* ---- Library ---- */
 
-/* Make the library ready, once; later calls do nothing.  GQ_ERR_CRYPTO if it
-   is too old or cannot start.  gq_crypto_init calls this; so does every
-   other function here that needs the library, through its caller, so that
-   a backend need not.  Not safe to run for the first time from two threads
-   at once.  */
-int gqb_init (void);
+/* Start the library, once; later calls do nothing.  With FIPS nonzero it is
+   put into its FIPS mode first, if it is not running yet, and
+   GQ_ERR_UNSUPPORTED says it is not in it, or cannot be.  GQ_ERR_CRYPTO if
+   it is too old or cannot start.  Not safe to run for the first time from
+   two threads at once.  Only gq_crypto_start calls this.  */
+int gqb_start (int fips);
+
+/* GQ_OK if the library is running, started by gqb_start or by the
+   application, else GQ_ERR_NOT_STARTED.  It starts nothing, and keeps no
+   record of its own: the library knows.  Every function that needs the
+   library asks this first, through its caller, so that a backend need not.  */
+int gqb_ready (void);
+
+/* Whether the library is running in its FIPS mode: 0 if it is not running.  */
+int gqb_fips (void);
+
+/* Whether the X.509 backend is in FIPS mode, or there is none (so none to
+   require it of).  */
+int gqb_x509_fips (void);
 
 /* Fill BUF with random bytes: for nonces, connection IDs and the like, or,
    with KEY nonzero, for keys that are kept (a token, ticket or cookie key,

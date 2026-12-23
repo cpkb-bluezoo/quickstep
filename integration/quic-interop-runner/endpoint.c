@@ -1933,7 +1933,7 @@ main (void)
   signal (SIGPIPE, SIG_IGN);
   signal (SIGTERM, on_signal);
   signal (SIGINT, on_signal);
-  if (gq_crypto_init () != GQ_OK)
+  if (gq_crypto_start (GQ_CRYPTO_DEFAULT) != GQ_OK)
     return 1;
   if (r.server)
     {

@@ -611,6 +611,7 @@ test_time (void)
 int
 main (void)
 {
+  tst_start ();
   struct tst_cert ca, leaf, expired, sha1leaf;
   gq_trust *t, *empty;
   enum gq_cert_error why;

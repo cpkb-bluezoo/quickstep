@@ -2,6 +2,28 @@ quickstep NEWS - history of user-visible changes.
 
 * Noteworthy changes in the next release
 
+** The crypto library is started by the application, and there is a FIPS
+profile.  gq_crypto_init is gone, and nothing starts libgcrypt on first use any
+more (that was a race between threads that began together): call
+gq_crypto_start (GQ_CRYPTO_DEFAULT) once, before creating threads, or
+initialise libgcrypt yourself.  Until then every call that needs a cipher, a
+hash or random numbers returns the new status GQ_ERR_NOT_STARTED and starts
+nothing; the library keeps no record of its own and asks libgcrypt each time.
+gq_crypto_start (GQ_CRYPTO_FIPS) puts libgcrypt into its FIPS mode and removes
+from the policy what that mode refuses: ChaCha20-Poly1305, X25519 (alone, in
+the hybrid, and for TLS 1.2) and Ed25519.  A library that is in FIPS mode by
+any other way runs that profile whichever is asked for.  With an X.509
+backend the profile also needs GnuTLS in FIPS mode, and is refused without
+starting anything if it is not.  gq_crypto_active_profile says what runs.
+AES-GCM encryption works in libgcrypt's FIPS mode only if the IV is generated
+by it, so the nonce the protocol makes is handed over as the fixed field of one
+(same bytes on the wire).  It is not a claim of compliance; see the manual.
+
+BREAKING CHANGE: gq_crypto_init is removed; call gq_crypto_start.  Programs
+that relied on the first call starting libgcrypt now get GQ_ERR_NOT_STARTED.
+The new status is the last of enum gq_status, and gq_tls_hooks, the engines
+and their configuration are unchanged.
+
 ** The library keeps no mutable variable of its own.  The last three are gone:
 the test switch for libgcrypt's ML-DSA (gqi_mldsa_enable; the choice is now an
 argument of internal loaders, which the tests use), the cache of the GnuTLS

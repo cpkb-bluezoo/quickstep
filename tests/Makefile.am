@@ -24,12 +24,13 @@ UNIT_TESTS = test-varint test-frame test-crypto test-policy test-trust \
   test-packet test-protect test-tparams test-kx test-mldsa test-sign \
   test-tlsmsg test-keysched test-tls-client test-record test-tlsconn test-tls-server \
   test-resume test-tickets test-early test-tls12ks test-record12 test-tls12 \
-  test-tls12conn test-dtlsrec test-dtlshs test-dtls test-dtls12rec test-dtls12 test-ranges test-stream test-tlsauto test-dtlsauto test-quiclb test-conn test-conn-int test-cc test-rate test-bbr test-qlog test-token test-endpoint test-replay test-certcomp test-hpke test-echconfig test-dane
+  test-tls12conn test-dtlsrec test-dtlshs test-dtls test-dtls12rec test-dtls12 test-ranges test-stream test-tlsauto test-dtlsauto test-quiclb test-conn test-conn-int test-cc test-rate test-bbr test-qlog test-token test-endpoint test-replay test-certcomp test-hpke test-echconfig test-dane \
+  test-crypto-start test-fips
 
 # It calls libgcrypt's KEM interface directly, so it exists only with the
 # libgcrypt backend.
 if CRYPTO_GCRYPT
-UNIT_TESTS += test-mlkem
+UNIT_TESTS += test-mlkem test-crypto-app
 endif
 
 TESTS = $(UNIT_TESTS)
@@ -64,6 +65,8 @@ test_mldsa_LDFLAGS = -static
 # vectors.
 test_mlkem_CFLAGS = $(AM_CFLAGS) $(LIBGCRYPT_CFLAGS)
 test_mlkem_LDADD = $(LDADD) $(LIBGCRYPT_LIBS)
+test_crypto_app_CFLAGS = $(AM_CFLAGS) $(LIBGCRYPT_CFLAGS)
+test_crypto_app_LDADD = $(LDADD) $(LIBGCRYPT_LIBS)
 test_endpoint_CFLAGS = $(AM_CFLAGS) $(LIBGCRYPT_CFLAGS)
 test_endpoint_LDADD = $(LDADD) $(LIBGCRYPT_LIBS)
 # These count libgcrypt's allocations (tst-alloc.h) to see how many cipher

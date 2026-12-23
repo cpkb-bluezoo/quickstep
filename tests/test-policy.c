@@ -27,6 +27,7 @@
 int
 main (void)
 {
+  tst_start ();
   size_t n, i;
   const uint16_t *l;
 

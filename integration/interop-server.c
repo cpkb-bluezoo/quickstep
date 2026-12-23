@@ -212,6 +212,11 @@ alarm_handler (int sig)
 int
 main (int argc, char **argv)
 {
+  if (gq_crypto_start (GQ_CRYPTO_DEFAULT) != GQ_OK)
+    {
+      fprintf (stderr, "cannot start the crypto library\n");
+      return 1;
+    }
   struct state st;
   gq_tls_server_config cfg;
   gq_tlsconn_events ev;

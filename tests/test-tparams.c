@@ -337,6 +337,7 @@ test_min_ack_delay (void)
 int
 main (void)
 {
+  tst_start ();
   test_min_ack_delay ();
   test_rfc_vector ();
   test_server_roundtrip ();

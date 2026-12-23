@@ -775,7 +775,7 @@ test_verify_peer (void)
 int
 main (void)
 {
-  gq_crypto_init ();
+  gq_crypto_start (GQ_CRYPTO_DEFAULT);
   fx_setup ();
   test_big_hello_fallback ();
   test_versions ();

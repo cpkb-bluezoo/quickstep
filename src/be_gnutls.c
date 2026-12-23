@@ -132,6 +132,14 @@ datum_of (const void *p, size_t n)
   return d;
 }
 
+/* FIPS mode is GnuTLS's own: it is set by the system, or by GnuTLS's
+   configuration, and this only reads it.  */
+int
+gqb_x509_fips (void)
+{
+  return gnutls_fips140_mode_enabled () != 0;
+}
+
 #if GQ_GNUTLS_MLDSA
 /* Ask GnuTLS's backend for an ML-DSA-65 key; it fails if there is none.
    The answer is not kept, which would take a variable of the process: the

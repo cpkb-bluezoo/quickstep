@@ -164,6 +164,7 @@ test_derivation (void)
 int
 main (void)
 {
+  tst_start ();
   test_prf ();
   test_suites ();
   test_derivation ();

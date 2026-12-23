@@ -39,7 +39,7 @@ int
 gq_transcript_new (gq_transcript **out, enum gq_hash alg)
 {
   gq_transcript *t;
-  int r = gq_crypto_init ();
+  int r = gqb_ready ();
 
   if (r != GQ_OK)
     return r;

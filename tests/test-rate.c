@@ -200,6 +200,7 @@ test_empty_batch (void)
 int
 main (void)
 {
+  tst_start ();
   test_steady_flow ();
   test_app_limited ();
   test_reordered_ack ();

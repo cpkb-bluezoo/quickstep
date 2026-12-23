@@ -35,6 +35,7 @@
 
 #define TRY(expr) do { int r_ = (expr); if (r_ != GQ_OK) return r_; } while (0)
 
+#include "backend.h"
 #include "tls_int.h"
 #include "certcomp.h"
 
@@ -383,7 +384,7 @@ gq_tls_client_new (gq_tls **out, const gq_tls_config *cfg,
       || (cfg->ech_required && cfg->ech_config_list_len == 0)
       || (cfg->ech_config_list_len != 0 && cfg->also_tls12))
     return GQ_ERR_INVAL;
-  TRY (gq_crypto_init ());
+  TRY (gqb_ready ());
 
   t = calloc (1, sizeof *t);
   if (t == NULL)

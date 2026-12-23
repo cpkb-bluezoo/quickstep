@@ -363,7 +363,7 @@ test_session_storage (void)
 int
 main (void)
 {
-  CHECK_EQ (gq_crypto_init (), GQ_OK);
+  CHECK_EQ (gq_crypto_start (GQ_CRYPTO_DEFAULT), GQ_OK);
   test_rfc8448_key_schedule ();
   test_server_on_rfc_client_hello ();
   test_session_storage ();

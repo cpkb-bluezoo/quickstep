@@ -58,16 +58,40 @@ gq_ct_equal (const void *a, const void *b, size_t n)
   return diff == 0;
 }
 
+#ifndef HAVE_X509
+/* No X.509 backend, so nothing there to be in FIPS mode or not.  */
 int
-gq_crypto_init (void)
+gqb_x509_fips (void)
 {
-  return gqb_init ();
+  return 1;
+}
+#endif
+
+int
+gq_crypto_start (enum gq_crypto_profile profile)
+{
+  if (profile != GQ_CRYPTO_DEFAULT && profile != GQ_CRYPTO_FIPS)
+    return GQ_ERR_INVAL;
+  /* The certificate checks are the X.509 backend's, and a FIPS profile that
+     checked them outside FIPS would only look like one.  This is asked
+     before libgcrypt is touched, so a refusal leaves the choice open.  */
+  if (profile == GQ_CRYPTO_FIPS && !gqb_x509_fips ())
+    return GQ_ERR_UNSUPPORTED;
+  return gqb_start (profile == GQ_CRYPTO_FIPS);
+}
+
+enum gq_crypto_profile
+gq_crypto_active_profile (void)
+{
+  if (gqb_ready () != GQ_OK)
+    return GQ_CRYPTO_NONE;
+  return gqb_fips () ? GQ_CRYPTO_FIPS : GQ_CRYPTO_DEFAULT;
 }
 
 int
 gq_random (void *buf, size_t len)
 {
-  int r = gq_crypto_init ();
+  int r = gqb_ready ();
 
   if (r != GQ_OK)
     return r;
@@ -77,7 +101,7 @@ gq_random (void *buf, size_t len)
 int
 gq_random_key (void *buf, size_t len)
 {
-  int r = gq_crypto_init ();
+  int r = gqb_ready ();
 
   if (r != GQ_OK)
     return r;
@@ -103,7 +127,7 @@ int
 gq_hash_compute (enum gq_hash alg, const void *data, size_t len,
                  uint8_t *out, size_t outlen)
 {
-  int r = gq_crypto_init ();
+  int r = gqb_ready ();
 
   if (r != GQ_OK)
     return r;
@@ -119,7 +143,7 @@ gq_hmac (enum gq_hash alg, const void *key, size_t keylen,
          const void *data, size_t len, uint8_t *out, size_t outlen)
 {
   struct gqb_part part;
-  int r = gq_crypto_init ();
+  int r = gqb_ready ();
 
   if (r != GQ_OK)
     return r;
@@ -139,7 +163,7 @@ gq_hmac (enum gq_hash alg, const void *key, size_t keylen,
 int
 gq_sha512 (const void *data, size_t len, uint8_t out[64])
 {
-  int r = gq_crypto_init ();
+  int r = gqb_ready ();
 
   if (r != GQ_OK)
     return r;
@@ -152,7 +176,7 @@ int
 gq_cmac_aes128 (const uint8_t key[16], const void *data, size_t len,
                 uint8_t out[16])
 {
-  int r = gq_crypto_init ();
+  int r = gqb_ready ();
 
   if (r != GQ_OK)
     return r;
@@ -196,7 +220,7 @@ gq_hkdf_expand (enum gq_hash alg, const void *prk, size_t prklen,
   size_t hl = gq_hash_size (alg);
   size_t done = 0;
   uint8_t counter = 1;
-  int r = gq_crypto_init ();
+  int r = gqb_ready ();
 
   if (r != GQ_OK)
     return r;
@@ -317,12 +341,21 @@ struct gqi_cipher
   gqb_hp *hp;
 };
 
+/* ChaCha20-Poly1305 is not in libgcrypt's FIPS module, so in that profile it
+   is refused here, as the policy refuses it, and not left to fail as a bad
+   tag.  */
+static int
+refused (enum gq_aead alg)
+{
+  return alg == GQ_AEAD_CHACHA20_POLY1305 && gqb_fips ();
+}
+
 static gqi_cipher *
 cipher_new (enum gq_aead alg, int hp, const uint8_t *key, size_t keylen)
 {
   gqi_cipher *c;
 
-  if (gq_crypto_init () != GQ_OK || key == NULL
+  if (gqb_ready () != GQ_OK || refused (alg) || key == NULL
       || gq_aead_key_size (alg) == 0 || keylen != gq_aead_key_size (alg)
       || keylen > sizeof c->key)
     return NULL;
@@ -435,11 +468,11 @@ gq_aead_seal (enum gq_aead alg, const uint8_t *key, size_t keylen,
               const void *pt, size_t ptlen, uint8_t *out, size_t outlen)
 {
   gqi_cipher *c;
-  int r = gq_crypto_init ();
+  int r = gqb_ready ();
 
   if (r != GQ_OK)
     return r;
-  if (gq_aead_key_size (alg) == 0)
+  if (gq_aead_key_size (alg) == 0 || refused (alg))
     return GQ_ERR_UNSUPPORTED;
   if (keylen != gq_aead_key_size (alg) || key == NULL || nonce == NULL
       || (aad == NULL && aadlen > 0) || (pt == NULL && ptlen > 0)
@@ -461,11 +494,11 @@ gq_aead_open (enum gq_aead alg, const uint8_t *key, size_t keylen,
 {
   gqi_cipher *c;
   size_t ptlen;
-  int r = gq_crypto_init ();
+  int r = gqb_ready ();
 
   if (r != GQ_OK)
     return r;
-  if (gq_aead_key_size (alg) == 0)
+  if (gq_aead_key_size (alg) == 0 || refused (alg))
     return GQ_ERR_UNSUPPORTED;
   if (ctlen < GQ_AEAD_TAG_LEN)
     return GQ_ERR_CRYPTO;
@@ -488,11 +521,11 @@ gq_hp_mask (enum gq_aead alg, const uint8_t *hp_key, size_t keylen,
             uint8_t mask[GQ_HP_MASK_LEN])
 {
   gqi_cipher *c;
-  int r = gq_crypto_init ();
+  int r = gqb_ready ();
 
   if (r != GQ_OK)
     return r;
-  if (gq_aead_key_size (alg) == 0)
+  if (gq_aead_key_size (alg) == 0 || refused (alg))
     return GQ_ERR_UNSUPPORTED;
   if (keylen != gq_aead_key_size (alg) || hp_key == NULL)
     return GQ_ERR_INVAL;
@@ -542,7 +575,7 @@ int
 gq_aes128_ecb_encrypt (const uint8_t key[16], const uint8_t block[16],
                        uint8_t out[16])
 {
-  int r = gq_crypto_init ();
+  int r = gqb_ready ();
 
   if (r != GQ_OK)
     return r;
@@ -555,7 +588,7 @@ int
 gq_aes128_ecb_decrypt (const uint8_t key[16], const uint8_t block[16],
                        uint8_t out[16])
 {
-  int r = gq_crypto_init ();
+  int r = gqb_ready ();
 
   if (r != GQ_OK)
     return r;

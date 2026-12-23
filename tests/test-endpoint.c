@@ -1601,7 +1601,7 @@ test_client_endpoint_asks_for_ordinary_randomness (void)
 int
 main (void)
 {
-  gq_crypto_init ();
+  gq_crypto_start (GQ_CRYPTO_DEFAULT);
   fx_setup ();
   setup_tls ();
   test_many_connections ();

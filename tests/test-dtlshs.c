@@ -397,6 +397,7 @@ test_acks (void)
 int
 main (void)
 {
+  tst_start ();
   test_parse ();
   test_reassembly ();
   test_ordering ();

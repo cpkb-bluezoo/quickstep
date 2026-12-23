@@ -639,6 +639,7 @@ test_mss_change (void)
 int
 main (void)
 {
+  tst_start ();
   test_cbrt ();
   test_mss_change ();
   test_pacer_burst ();

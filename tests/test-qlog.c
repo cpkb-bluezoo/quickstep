@@ -883,6 +883,7 @@ test_reader_is_strict (void)
 int
 main (void)
 {
+  tst_start ();
   test_reader_is_strict ();
   test_writer_basics ();
   test_writer_escapes ();

@@ -595,6 +595,7 @@ test_mldsa_libgcrypt (void)
 int
 main (void)
 {
+  tst_start ();
   static const unsigned p256[] = { GQ_SIG_ECDSA_SECP256R1_SHA256 };
   static const unsigned p384[] = { GQ_SIG_ECDSA_SECP384R1_SHA384 };
   static const unsigned ed[] = { GQ_SIG_ED25519 };

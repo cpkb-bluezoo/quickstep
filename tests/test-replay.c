@@ -144,6 +144,7 @@ test_churn_keeps_empty_slots (void)
 int
 main (void)
 {
+  tst_start ();
   test_single_use_and_expiry ();
   test_fails_closed_when_full ();
   test_churn_keeps_empty_slots ();

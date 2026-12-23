@@ -806,7 +806,8 @@ main (int argc, char **argv)
       fprintf (stderr, "usage: see the source\n");
       return 1;
     }
-  gq_crypto_init ();
+  if (gq_crypto_start (GQ_CRYPTO_DEFAULT) != GQ_OK)
+    return 1;
   a.server = !strcmp (argv[1], "server");
   if (a.server)
     port = argv[2];

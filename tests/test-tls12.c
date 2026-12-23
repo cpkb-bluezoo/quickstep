@@ -1839,7 +1839,7 @@ test_config (void)
 int
 main (void)
 {
-  gq_crypto_init ();
+  gq_crypto_start (GQ_CRYPTO_DEFAULT);
   fx_setup ();
   test_suites_and_keys ();
   test_alpn ();

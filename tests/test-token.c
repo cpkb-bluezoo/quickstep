@@ -49,6 +49,7 @@ mkcid (uint8_t len, uint8_t seed)
 int
 main (void)
 {
+  tst_start ();
   gq_token_keys k;
   uint8_t tok[GQ_TOKEN_MAX], addr[6] = { 10, 0, 0, 1, 0x11, 0x5c };
   uint8_t other[6] = { 10, 0, 0, 2, 0x11, 0x5c };
@@ -56,7 +57,7 @@ main (void)
   gq_token_info in;
   gq_cid od = mkcid (8, 1), sc = mkcid (20, 100);
 
-  gq_crypto_init ();
+  gq_crypto_start (GQ_CRYPTO_DEFAULT);
   CHECK_EQ (gq_token_keys_init (&k), GQ_OK);
 
   /* A token is good for the version it was made for and no other (RFC 9369

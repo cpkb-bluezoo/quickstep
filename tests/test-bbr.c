@@ -312,6 +312,7 @@ test_idle_restart (void)
 int
 main (void)
 {
+  tst_start ();
   test_initial ();
   test_leaves_startup ();
   test_startup_grows ();

@@ -28,7 +28,22 @@
 #include <time.h>
 #include <string.h>
 
+#include <quickstep/crypto.h>
+#include <quickstep/status.h>
+
 static int tst_failures;
+
+/* Start the crypto library the way an application does, first thing.  The
+   library starts nothing on its own.  */
+static inline void
+tst_start (void)
+{
+  if (gq_crypto_start (GQ_CRYPTO_DEFAULT) != GQ_OK)
+    {
+      fputs ("cannot start the crypto library\n", stderr);
+      exit (1);
+    }
+}
 
 #define CHECK(cond) \
   do { \

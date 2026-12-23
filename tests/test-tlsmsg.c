@@ -954,6 +954,7 @@ test_ech_extensions (void)
 int
 main (void)
 {
+  tst_start ();
   test_ech_config ();
   test_ech_extensions ();
   test_compressed_certificate ();

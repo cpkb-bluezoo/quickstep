@@ -1480,6 +1480,7 @@ test_failures (void)
 int
 main (void)
 {
+  tst_start ();
   setup_fixtures ();
   test_handshake_and_data (0, 0);
   test_handshake_and_data (1, 1);

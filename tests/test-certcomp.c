@@ -160,6 +160,7 @@ test_bomb (uint16_t alg)
 int
 main (void)
 {
+  tst_start ();
   uint16_t algs[2];
   size_t n, i, want;
   uint8_t buf[16];

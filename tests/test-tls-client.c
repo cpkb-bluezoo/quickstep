@@ -2193,6 +2193,7 @@ test_ech_config_rules (void)
 int
 main (void)
 {
+  tst_start ();
   setup_fixtures ();
 
   test_one_x25519_key ();

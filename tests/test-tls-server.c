@@ -3675,6 +3675,7 @@ test_ech_forged_inner (void)
 int
 main (void)
 {
+  tst_start ();
   setup_fixtures ();
 #ifdef __GLIBC__
   test_no_leak_per_handshake ();

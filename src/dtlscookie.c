@@ -31,6 +31,7 @@
 #include <quickstep/transcript.h>
 #include <quickstep/dtlscookie.h>
 
+#include "backend.h"
 #include "tls_int.h"		/* gqi_suite_params */
 #include "echconfig.h"
 #include "dtls_int.h"
@@ -53,7 +54,7 @@ gq_dtls_cookies_new (gq_dtls_cookies **out)
 
   if (out == NULL)
     return GQ_ERR_INVAL;
-  TRY (gq_crypto_init ());
+  TRY (gqb_ready ());
   ck = calloc (1, sizeof *ck);
   if (ck == NULL)
     return GQ_ERR_NOMEM;

@@ -317,7 +317,7 @@ test_no_entropy_poll_per_hmac (void)
 int
 main (void)
 {
-  CHECK_EQ (gq_crypto_init (), GQ_OK);
+  CHECK_EQ (gq_crypto_start (GQ_CRYPTO_DEFAULT), GQ_OK);
   test_hkdf_rfc5869 ();
   test_hp_masks ();
   test_hmac_rfc4231 ();

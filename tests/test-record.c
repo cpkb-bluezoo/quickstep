@@ -698,7 +698,7 @@ int
 main (void)
 {
   tst_count_allocs ();
-  CHECK_EQ (gq_crypto_init (), GQ_OK);
+  CHECK_EQ (gq_crypto_start (GQ_CRYPTO_DEFAULT), GQ_OK);
   test_server_role ();
   test_skip_budget ();
   test_rfc8448 ();

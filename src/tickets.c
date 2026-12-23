@@ -26,6 +26,7 @@
 #include <quickstep/status.h>
 #include <quickstep/crypto.h>
 #include <quickstep/tickets.h>
+#include "backend.h"
 
 #define TRY(expr) do { int r_ = (expr); if (r_ != GQ_OK) return r_; } while (0)
 
@@ -111,7 +112,7 @@ gq_ticket_keys_new (gq_ticket_keys **out)
 
   if (out == NULL)
     return GQ_ERR_INVAL;
-  TRY (gq_crypto_init ());
+  TRY (gqb_ready ());
   k = calloc (1, sizeof *k);
   if (k == NULL)
     return GQ_ERR_NOMEM;
@@ -139,7 +140,7 @@ gq_ticket_keys_derive (const gq_ticket_keys *parent, const char *label,
 
   if (parent == NULL || label == NULL || out == NULL)
     return GQ_ERR_INVAL;
-  TRY (gq_crypto_init ());
+  TRY (gqb_ready ());
   k = calloc (1, sizeof *k);
   if (k == NULL)
     return GQ_ERR_NOMEM;

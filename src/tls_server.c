@@ -28,6 +28,7 @@
 #include <quickstep/crypto.h>
 #include <quickstep/record.h>
 
+#include "backend.h"
 #include "tls_int.h"
 #include "certcomp.h"
 
@@ -140,7 +141,7 @@ gq_tls_server_new (gq_tls **out, const gq_tls_server_config *cfg,
       && sink->verify_peer == NULL)
     return GQ_ERR_INVAL;
   TRY (ech_check_keys (cfg));
-  TRY (gq_crypto_init ());
+  TRY (gqb_ready ());
 
   t = calloc (1, sizeof *t);
   if (t == NULL)

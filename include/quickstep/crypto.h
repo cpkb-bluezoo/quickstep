@@ -28,11 +28,9 @@
    and no MD5/SHA-1 here.
 
    All functions return a gq_status.  Output buffers are exact-size; no
-   function allocates.  Call gq_crypto_init once, before creating
-   threads.  Every constructor in the library calls it too, but libgcrypt's
-   own initialisation cannot be run by two threads at once, so a program
-   whose threads may create the first connection or listener concurrently
-   must have called it, or initialised libgcrypt itself, beforehand.  */
+   function allocates.  Call gq_crypto_start once, before creating
+   threads, or initialise libgcrypt yourself: nothing else in the library
+   starts it, so no two threads can race to.  */
 
 #ifndef QUICKSTEP_CRYPTO_H
 #define QUICKSTEP_CRYPTO_H
@@ -44,13 +42,43 @@
 extern "C" {
 #endif
 
-/* Initialize libgcrypt if the application has not already done so.
-   Idempotent, but not safe to run from two threads at once the first time.
-   When it does the initialising it turns off libgcrypt's warning about
-   insecure memory, since the library never writes to stderr; initialise
-   libgcrypt yourself first to configure its secure memory or keep the
-   warning.  Returns GQ_OK or GQ_ERR_CRYPTO (library too old).  */
-int gq_crypto_init (void);
+/* The set of algorithms the library runs.  The default is everything its
+   policy lists.  FIPS is what the crypto library's FIPS module accepts: it
+   puts libgcrypt into FIPS mode, drops ChaCha20-Poly1305, X25519 (alone or in
+   a hybrid) and Ed25519 from the policy, and, with an X.509 backend, needs
+   that backend in FIPS mode too.  A library that is in FIPS mode, however it
+   came to be (a system setting, or the application), always runs the FIPS
+   profile whichever is asked for: the library does what the crypto library
+   does.  */
+enum gq_crypto_profile
+{
+  GQ_CRYPTO_NONE = 0,		/* Not running (gq_crypto_active_profile).  */
+  GQ_CRYPTO_DEFAULT,
+  GQ_CRYPTO_FIPS
+};
+
+/* Start the crypto library under PROFILE, or find it started and check that
+   it runs it.  This is the one call that is not safe to make from two
+   threads at once, and it is made once, before any other call that needs
+   cryptography: until it, or the application's own initialisation of
+   libgcrypt, has happened, every one of them returns GQ_ERR_NOT_STARTED
+   and starts nothing.  Later calls do nothing and may come from any thread.
+
+   It turns off libgcrypt's warning about insecure memory, since the library
+   never writes to stderr, and asks for a 32 KiB secure-memory pool.  An
+   application that wants to set libgcrypt up differently initialises it
+   itself, and then needs no call to this at all; the profile is then
+   whatever libgcrypt is in.
+
+   GQ_ERR_INVAL for a PROFILE that is not DEFAULT or FIPS, GQ_ERR_CRYPTO if
+   libgcrypt is too old or fails to start, and GQ_ERR_UNSUPPORTED if FIPS was
+   asked for and cannot be had: the library is already running in another
+   mode (it cannot be changed), or has no FIPS mode, or the X.509 backend is
+   not in FIPS mode.  Nothing is started in the last case.  */
+int gq_crypto_start (enum gq_crypto_profile profile);
+
+/* The profile the library runs, GQ_CRYPTO_NONE if it is not started.  */
+enum gq_crypto_profile gq_crypto_active_profile (void);
 
 /* Fill BUF with LEN cryptographically strong random bytes.  */
 int gq_random (void *buf, size_t len);

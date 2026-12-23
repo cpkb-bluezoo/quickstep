@@ -4673,8 +4673,9 @@ test_garbage (void)
 int
 main (void)
 {
+  tst_start ();
   perturb_allocations ();
-  gq_crypto_init ();
+  gq_crypto_start (GQ_CRYPTO_DEFAULT);
   fx_setup ();
   test_handshake (0, 0, 1);		/* Both speak v2 by default.  */
   test_handshake (GQ_VERSION_1, 0, 4);

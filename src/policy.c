@@ -24,6 +24,8 @@
 
 #include <quickstep/policy.h>
 
+#include "backend.h"
+
 #define ARRAY_LEN(a) (sizeof (a) / sizeof (a)[0])
 
 static const uint16_t suites13[] = {
@@ -112,6 +114,67 @@ static const uint16_t sigs12[] = {
   GQ_SIG_RSA_PKCS1_SHA512
 };
 
+/* The same lists as the crypto library's FIPS mode leaves them: no
+   ChaCha20-Poly1305, which libgcrypt's FIPS module refuses, no X25519, alone
+   or in the hybrid, and no Ed25519, which is not in the TLS guidance of NIST
+   SP 800-52 either.  The ML-DSA schemes and the ML-KEM groups stay, as
+   libgcrypt does them in FIPS mode.  Which set a call gets is asked of the
+   crypto library each time (gqb_fips): the library keeps no flag.  */
+static const uint16_t suites13_fips[] = {
+  GQ_TLS_AES_256_GCM_SHA384,
+  GQ_TLS_AES_128_GCM_SHA256
+};
+
+static const uint16_t suites12_fips[] = {
+  GQ_TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+  GQ_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+  GQ_TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+  GQ_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+};
+
+static const uint16_t groups_fips[] = {
+  GQ_GROUP_SECP256R1_MLKEM768,
+  GQ_GROUP_SECP384R1_MLKEM1024,
+  GQ_GROUP_SECP256R1,
+  GQ_GROUP_SECP384R1
+};
+
+static const uint16_t supported_groups_fips[] = {
+  GQ_GROUP_SECP256R1_MLKEM768,
+  GQ_GROUP_SECP384R1_MLKEM1024,
+  GQ_GROUP_MLKEM768,
+  GQ_GROUP_MLKEM1024,
+  GQ_GROUP_MLKEM512,
+  GQ_GROUP_SECP256R1,
+  GQ_GROUP_SECP384R1
+};
+
+static const uint16_t sigs_fips[] = {
+  GQ_SIG_MLDSA65,
+  GQ_SIG_MLDSA87,
+  GQ_SIG_MLDSA44,
+  GQ_SIG_ECDSA_SECP256R1_SHA256,
+  GQ_SIG_ECDSA_SECP384R1_SHA384,
+  GQ_SIG_RSA_PSS_RSAE_SHA256,
+  GQ_SIG_RSA_PSS_RSAE_SHA384,
+  GQ_SIG_RSA_PSS_RSAE_SHA512
+};
+
+static const uint16_t groups12_fips[] = {
+  GQ_GROUP_SECP256R1
+};
+
+static const uint16_t sigs12_fips[] = {
+  GQ_SIG_ECDSA_SECP256R1_SHA256,
+  GQ_SIG_ECDSA_SECP384R1_SHA384,
+  GQ_SIG_RSA_PSS_RSAE_SHA256,
+  GQ_SIG_RSA_PSS_RSAE_SHA384,
+  GQ_SIG_RSA_PSS_RSAE_SHA512,
+  GQ_SIG_RSA_PKCS1_SHA256,
+  GQ_SIG_RSA_PKCS1_SHA384,
+  GQ_SIG_RSA_PKCS1_SHA512
+};
+
 static int
 is_13 (unsigned version)
 {
@@ -146,8 +209,18 @@ gq_policy_default_suites (unsigned version, size_t *n)
     }
   if (is_13 (version))
     {
+      if (gqb_fips ())
+        {
+          *n = ARRAY_LEN (suites13_fips);
+          return suites13_fips;
+        }
       *n = ARRAY_LEN (suites13);
       return suites13;
+    }
+  if (gqb_fips ())
+    {
+      *n = ARRAY_LEN (suites12_fips);
+      return suites12_fips;
     }
   *n = ARRAY_LEN (suites12);
   return suites12;
@@ -172,6 +245,11 @@ gq_policy_default_groups_for (unsigned version, size_t *n)
     }
   if (is_13 (version))
     return gq_policy_default_groups (n);
+  if (gqb_fips ())
+    {
+      *n = ARRAY_LEN (groups12_fips);
+      return groups12_fips;
+    }
   *n = ARRAY_LEN (groups12);
   return groups12;
 }
@@ -183,12 +261,19 @@ gq_policy_allows_group_for (unsigned version, unsigned group)
     return 0;
   if (is_13 (version))
     return gq_policy_allows_group (group);
+  if (gqb_fips ())
+    return in_list (groups12_fips, ARRAY_LEN (groups12_fips), group);
   return in_list (groups12, ARRAY_LEN (groups12), group);
 }
 
 const uint16_t *
 gq_policy_default_groups (size_t *n)
 {
+  if (gqb_fips ())
+    {
+      *n = ARRAY_LEN (groups_fips);
+      return groups_fips;
+    }
   *n = ARRAY_LEN (groups);
   return groups;
 }
@@ -196,6 +281,11 @@ gq_policy_default_groups (size_t *n)
 const uint16_t *
 gq_policy_supported_groups (size_t *n)
 {
+  if (gqb_fips ())
+    {
+      *n = ARRAY_LEN (supported_groups_fips);
+      return supported_groups_fips;
+    }
   *n = ARRAY_LEN (supported_groups);
   return supported_groups;
 }
@@ -203,12 +293,20 @@ gq_policy_supported_groups (size_t *n)
 int
 gq_policy_allows_group (unsigned group)
 {
-  return in_list (supported_groups, ARRAY_LEN (supported_groups), group);
+  size_t n;
+  const uint16_t *l = gq_policy_supported_groups (&n);
+
+  return in_list (l, n, group);
 }
 
 const uint16_t *
 gq_policy_default_sigschemes (size_t *n)
 {
+  if (gqb_fips ())
+    {
+      *n = ARRAY_LEN (sigs_fips);
+      return sigs_fips;
+    }
   *n = ARRAY_LEN (sigs);
   return sigs;
 }
@@ -223,6 +321,11 @@ gq_policy_default_sigschemes_for (unsigned version, size_t *n)
     }
   if (is_13 (version))
     return gq_policy_default_sigschemes (n);
+  if (gqb_fips ())
+    {
+      *n = ARRAY_LEN (sigs12_fips);
+      return sigs12_fips;
+    }
   *n = ARRAY_LEN (sigs12);
   return sigs12;
 }

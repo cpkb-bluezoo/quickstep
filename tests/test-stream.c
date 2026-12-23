@@ -631,6 +631,7 @@ test_window_tuning (void)
 int
 main (void)
 {
+  tst_start ();
   test_transfers ();
   test_many_holes ();
   test_send_states ();

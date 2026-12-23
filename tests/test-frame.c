@@ -459,6 +459,7 @@ test_ack_encode_validation (void)
 int
 main (void)
 {
+  tst_start ();
   test_chunk_splits ();
   test_errors ();
   test_boundaries ();

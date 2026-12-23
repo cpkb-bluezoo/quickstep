@@ -37,23 +37,47 @@
 
 #define GQ_MIN_GCRYPT "1.12.0"
 
+/* libgcrypt keeps what the library would otherwise have to: whether it is
+   running, and whether in FIPS mode, are asked of it each time, so that no
+   variable of ours can disagree with it, or be raced on.  */
+
 int
-gqb_init (void)
+gqb_ready (void)
 {
-  if (gcry_control (GCRYCTL_INITIALIZATION_FINISHED_P))
-    return GQ_OK;
-  if (!gcry_check_version (GQ_MIN_GCRYPT))
-    return GQ_ERR_CRYPTO;
-  /* Try for a secure-memory pool before secrets are allocated.  If the
-     platform cannot provide one (a container, an exhausted RLIMIT_MEMLOCK),
-     libgcrypt falls back to ordinary memory, and would say so on stderr,
-     which this library never writes to (status.h): the warning is turned
-     off first.  An application that needs stronger guarantees, or wants the
-     warning, initialises libgcrypt itself before the first call here.  */
-  gcry_control (GCRYCTL_DISABLE_SECMEM_WARN);
-  (void) gcry_control (GCRYCTL_INIT_SECMEM, 32768, 0);
-  gcry_control (GCRYCTL_INITIALIZATION_FINISHED, 0);
-  return GQ_OK;
+  return gcry_control (GCRYCTL_INITIALIZATION_FINISHED_P)
+    ? GQ_OK : GQ_ERR_NOT_STARTED;
+}
+
+int
+gqb_fips (void)
+{
+  return gqb_ready () == GQ_OK && gcry_fips_mode_active ();
+}
+
+int
+gqb_start (int fips)
+{
+  if (!gcry_control (GCRYCTL_INITIALIZATION_FINISHED_P))
+    {
+      /* FIPS mode can be asked for only before libgcrypt is initialised,
+         and before the version check, which starts it.  */
+      if (fips)
+        gcry_control (GCRYCTL_FORCE_FIPS_MODE, 0);
+      if (!gcry_check_version (GQ_MIN_GCRYPT))
+        return GQ_ERR_CRYPTO;
+      /* Try for a secure-memory pool before secrets are allocated.  If the
+         platform cannot provide one (a container, an exhausted
+         RLIMIT_MEMLOCK), libgcrypt falls back to ordinary memory, and would
+         say so on stderr, which this library never writes to (status.h):
+         the warning is turned off first.  An application that needs
+         stronger guarantees, or wants the warning, initialises libgcrypt
+         itself.  */
+      gcry_control (GCRYCTL_DISABLE_SECMEM_WARN);
+      (void) gcry_control (GCRYCTL_INIT_SECMEM, 32768, 0);
+      if (gcry_control (GCRYCTL_INITIALIZATION_FINISHED, 0))
+        return GQ_ERR_CRYPTO;
+    }
+  return fips && !gcry_fips_mode_active () ? GQ_ERR_UNSUPPORTED : GQ_OK;
 }
 
 int
@@ -310,12 +334,33 @@ gqb_aead_free (gqb_aead *a)
   free (a);
 }
 
+/* Give the context the nonce an encryption is to use.  The protocols make
+   it (RFC 8446 section 5.3, RFC 9001 section 5.3: the static IV with the
+   record or packet number), and libgcrypt's FIPS mode will not take such a
+   nonce with gcry_cipher_setiv for encryption ("invalid state"): it wants to
+   have made the IV itself.  The nonce is handed over to it as the fixed
+   field of an IV it generates with nothing added, which it takes and which
+   gives the same bytes; gcry_cipher_geniv then says what it will use.
+   Decryption is not restricted, and uses gcry_cipher_setiv as before.  */
+static int
+seal_nonce (gqb_aead *a, const uint8_t *nonce)
+{
+  uint8_t used[GQ_AEAD_NONCE_LEN];
+
+  if (!gcry_fips_mode_active ())
+    return gcry_cipher_setiv (a->h, nonce, GQ_AEAD_NONCE_LEN) != 0;
+  return gcry_cipher_setup_geniv (a->h, GCRY_CIPHER_GENIV_METHOD_CONCAT,
+                                  nonce, GQ_AEAD_NONCE_LEN, used, 0)
+    || gcry_cipher_geniv (a->h, used, sizeof used)
+    || memcmp (used, nonce, sizeof used) != 0;
+}
+
 int
 gqb_aead_seal (gqb_aead *a, const uint8_t *nonce, const void *aad,
                size_t aadlen, const void *pt, size_t ptlen, uint8_t *out)
 {
   if (gcry_cipher_reset (a->h)
-      || gcry_cipher_setiv (a->h, nonce, GQ_AEAD_NONCE_LEN)
+      || seal_nonce (a, nonce)
       || (aadlen > 0 && gcry_cipher_authenticate (a->h, aad, aadlen))
       || (ptlen > 0 && gcry_cipher_encrypt (a->h, out, ptlen, pt, ptlen))
       || gcry_cipher_gettag (a->h, out + ptlen, GQ_AEAD_TAG_LEN))

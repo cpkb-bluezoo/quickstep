@@ -700,7 +700,7 @@ test_record_limit (void)
 int
 main (void)
 {
-  gq_crypto_init ();
+  gq_crypto_start (GQ_CRYPTO_DEFAULT);
   fx_setup ();
   test_data (&fx_ec, s_ecdsa128, 0);
   test_data (&fx_ec, s_ecdsa128, 1);

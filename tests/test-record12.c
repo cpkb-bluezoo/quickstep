@@ -406,7 +406,7 @@ int
 main (void)
 {
   tst_count_allocs ();
-  gq_crypto_init ();
+  gq_crypto_start (GQ_CRYPTO_DEFAULT);
   test_plaintext ();
   test_roundtrip (GQ_AEAD_AES_128_GCM);
   test_roundtrip (GQ_AEAD_AES_256_GCM);

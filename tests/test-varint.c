@@ -52,6 +52,7 @@ decode_vector (const char *hex, uint64_t expect)
 int
 main (void)
 {
+  tst_start ();
   /* RFC 9000 appendix A.1.  */
   uint64_t edges[] = { 0, 63, 64, 16383, 16384, 1073741823, 1073741824,
                        GQ_VARINT_MAX };

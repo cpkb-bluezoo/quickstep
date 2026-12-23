@@ -489,9 +489,10 @@ big_ticket (int front, int lose)
 int
 main (void)
 {
+  tst_start ();
   int front, lose;
 
-  gq_crypto_init ();
+  gq_crypto_start (GQ_CRYPTO_DEFAULT);
   fx_setup ();
   for (front = 0; front <= 1; front++)
     for (lose = 0; lose <= 3; lose += 3)

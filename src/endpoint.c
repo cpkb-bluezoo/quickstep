@@ -28,6 +28,7 @@
 #include <quickstep/packet.h>
 #include <quickstep/endpoint.h>
 
+#include "backend.h"
 #include "qlog.h"
 #include "timeconv.h"
 
@@ -648,7 +649,7 @@ gq_endpoint_new (gq_endpoint **out, const gq_endpoint_config *config,
       || (config->server && events->accept == NULL))
     return GQ_ERR_INVAL;
   *out = NULL;
-  if (gq_crypto_init () != GQ_OK)
+  if (gqb_ready () != GQ_OK)
     return GQ_ERR_CRYPTO;
   ep = calloc (1, sizeof *ep);
   if (ep == NULL)

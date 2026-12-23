@@ -386,6 +386,11 @@ run_once (struct opts *o_, const gq_tls_config *cfg, const gq_tls_session *resum
 int
 main (int argc, char **argv)
 {
+  if (gq_crypto_start (GQ_CRYPTO_DEFAULT) != GQ_OK)
+    {
+      fprintf (stderr, "cannot start the crypto library\n");
+      return 1;
+    }
   struct opts o;
   gq_tls_config cfg;
   gq_trust *trust = NULL;

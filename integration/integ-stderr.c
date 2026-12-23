@@ -62,7 +62,7 @@ main (void)
       || dup2 (fileno (capture), STDERR_FILENO) < 0)
     return 99;
   /* No check may report while stderr is the capture file.  */
-  c = gq_crypto_init ();
+  c = gq_crypto_start (GQ_CRYPTO_DEFAULT);
   if (c == GQ_OK)
     c = gq_random_key (key, sizeof key);
   fflush (stderr);

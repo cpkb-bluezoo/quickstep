@@ -2414,7 +2414,7 @@ test_record_size_limit (void)
 int
 main (void)
 {
-  gq_crypto_init ();
+  gq_crypto_start (GQ_CRYPTO_DEFAULT);
   fx_setup ();
   test_cookie_handshake ();
   test_pure_groups ();

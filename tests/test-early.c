@@ -404,7 +404,7 @@ test_server_on_rfc_early_data (void)
 int
 main (void)
 {
-  CHECK_EQ (gq_crypto_init (), GQ_OK);
+  CHECK_EQ (gq_crypto_start (GQ_CRYPTO_DEFAULT), GQ_OK);
   test_replay_cache ();
   test_rfc8448_early_record ();
   test_server_on_rfc_early_data ();

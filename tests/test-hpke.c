@@ -305,7 +305,7 @@ test_refusals (void)
 int
 main (void)
 {
-  CHECK_EQ (gq_crypto_init (), GQ_OK);
+  CHECK_EQ (gq_crypto_start (GQ_CRYPTO_DEFAULT), GQ_OK);
   test_vectors ();
   test_combinations ();
   test_refusals ();

@@ -228,7 +228,7 @@ test_derived (void)
 int
 main (void)
 {
-  CHECK_EQ (gq_crypto_init (), GQ_OK);
+  CHECK_EQ (gq_crypto_start (GQ_CRYPTO_DEFAULT), GQ_OK);
   test_roundtrip_and_tamper ();
   test_rotation ();
   test_shared_keys ();

@@ -335,7 +335,7 @@ test_dtls_labels (void)
 int
 main (void)
 {
-  CHECK_EQ (gq_crypto_init (), GQ_OK);
+  CHECK_EQ (gq_crypto_start (GQ_CRYPTO_DEFAULT), GQ_OK);
   test_dtls_labels ();
   test_rfc8448_flow ();
   test_stage_discipline ();

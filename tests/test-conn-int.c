@@ -5921,7 +5921,7 @@ int
 main (void)
 {
   perturb_allocations ();
-  gq_crypto_init ();
+  gq_crypto_start (GQ_CRYPTO_DEFAULT);
   fx_setup ();
   test_ordinary_packets_are_not_mtu_probes ();
   test_retired_cid_on_all_paths ();

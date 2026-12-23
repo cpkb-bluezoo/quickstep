@@ -563,7 +563,7 @@ test_ephemeral_keys_not_strongest (void)
   unsigned long before, after;
 
   tst_catch_gcrypt_log ();
-  CHECK_EQ (gq_crypto_init (), GQ_OK);
+  CHECK_EQ (gq_crypto_start (GQ_CRYPTO_DEFAULT), GQ_OK);
   if (!tst_rnd_stat ("getlvl2=", 0, &before))
     {
       fprintf (stderr, "note: no random statistics are kept here (libgcrypt "
@@ -641,6 +641,7 @@ test_classical_of (void)
 int
 main (void)
 {
+  tst_start ();
   test_classical_of ();
   test_roundtrip ();
   test_x25519_kat ();

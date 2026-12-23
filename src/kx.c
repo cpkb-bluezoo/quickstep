@@ -179,7 +179,7 @@ gq_kx_generate (unsigned group, gq_kx_key *key)
     return GQ_ERR_INVAL;
   if (g == NULL)
     return GQ_ERR_UNSUPPORTED;
-  TRY (gq_crypto_init ());
+  TRY (gqb_ready ());
 
   {
     uint8_t ec_pub[97], pq_pub[GQB_MLKEM1024_EK];
@@ -248,7 +248,7 @@ gq_kx_respond (unsigned group, const uint8_t *client_share,
   if (cap < g->ec_pub + g->kem_ct
       || shared_cap < g->ec_out + (g->kem ? MLKEM_SS : 0))
     return GQ_ERR_BUFSIZE;
-  TRY (gq_crypto_init ());
+  TRY (gqb_ready ());
 
   split (g, client_share, g->ec_pub, g->kem_pub, &ec_peer, &pq_peer);
   if (g->curve)
@@ -310,7 +310,7 @@ gq_kx_complete (const gq_kx_key *key, const uint8_t *server_share,
     return GQ_ERR_ENCODING;
   if (shared_cap < g->ec_out + (g->kem ? MLKEM_SS : 0))
     return GQ_ERR_BUFSIZE;
-  TRY (gq_crypto_init ());
+  TRY (gqb_ready ());
 
   split (g, server_share, g->ec_pub, g->kem_ct, &ec_peer, &pq_peer);
   if (g->curve)

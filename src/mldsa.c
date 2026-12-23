@@ -95,7 +95,7 @@ gqi_mldsa_sig_len (unsigned scheme)
 int
 gqi_mldsa_usable (void)
 {
-  if (gq_crypto_init () != GQ_OK)
+  if (gqb_ready () != GQ_OK)
     return 0;
   return gqb_mldsa_usable ();
 }

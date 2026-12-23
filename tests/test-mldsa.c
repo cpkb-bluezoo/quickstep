@@ -731,7 +731,7 @@ test_cert_refusals (void)
 int
 main (void)
 {
-  CHECK_EQ (gq_crypto_init (), GQ_OK);
+  CHECK_EQ (gq_crypto_start (GQ_CRYPTO_DEFAULT), GQ_OK);
   test_sizes ();
   /* A libgcrypt without ML-DSA is a build we cannot test; it is not one the
      floor of 1.12.0 allows.  */

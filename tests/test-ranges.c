@@ -203,6 +203,7 @@ test_limits (void)
 int
 main (void)
 {
+  tst_start ();
   test_model ();
   test_limits ();
   TST_DONE ();

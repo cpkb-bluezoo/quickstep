@@ -201,6 +201,7 @@ test_plaintext_length_boundary (void)
 int
 main (void)
 {
+  tst_start ();
   test_vectors ();
   test_wrong_config_does_not_decode ();
   test_other_server_id_is_not_own ();

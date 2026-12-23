@@ -244,6 +244,7 @@ trust_of (const struct der *anchor)
 int
 main (void)
 {
+  tst_start ();
   struct tst_cert ca, mid, leaf, other, expired, wrongname, tip;
   struct der dca, dmid, dleaf, dother, dexpired, dwrong, dtip;
   const struct der *just_leaf[1], *leaf_ca[2], *tip_mid[2], *tip_mid_ca[3];
@@ -253,7 +254,7 @@ main (void)
   size_t m;
   unsigned sel, mt;
 
-  CHECK_EQ (gq_crypto_init (), GQ_OK);
+  CHECK_EQ (gq_crypto_start (GQ_CRYPTO_DEFAULT), GQ_OK);
   CHECK_EQ (tst_make_cert (&ca, TST_ECDSA256, "Test CA", NULL, NULL, -3600,
                            86400, GNUTLS_DIG_SHA256), 0);
   CHECK_EQ (tst_make_cert (&mid, TST_ECDSA256, "Mid CA", NULL, &ca, -3600,

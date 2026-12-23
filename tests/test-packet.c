@@ -367,6 +367,7 @@ test_stateless_reset (void)
 int
 main (void)
 {
+  tst_start ();
   test_pn ();
   test_long_roundtrip (GQ_VERSION_1, GQ_PKT_INITIAL, 0);
   test_long_roundtrip (GQ_VERSION_1, GQ_PKT_ZERO_RTT, 1);
