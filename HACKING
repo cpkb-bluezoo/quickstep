@@ -87,12 +87,21 @@ choose the binaries.
 
 The ML-DSA scenarios of interop.sh need an OpenSSL with ML-DSA (3.5 and
 later), and those of interop-dtls.sh a wolfSSL built with it too
-(./configure --enable-dilithium); those under an ML-DSA CA also need the
-GnuTLS of the build to have an ML-DSA backend (interop-probe asks).  What
-cannot run is reported on a SKIP line.  With GQ_EXPECT_MLDSA=1 each such
-line is also a FAIL, so that a scenario that did not run does not look like
-one that passed; the check-mldsa target of the Dockerfile does this, with an
-OpenSSL and a wolfSSL it builds, for the "ML-DSA" job of the CI workflow.
+(./configure --enable-dilithium).  Those in which quickstep validates the
+peer's ML-DSA certificate also need a GnuTLS that knows the key algorithm
+(3.8.9 and later), and those under an ML-DSA CA one with an ML-DSA backend
+(interop-probe asks for both).
+
+interop.sh's ML-KEM groups need an OpenSSL with ML-KEM (3.5 and later;
+without it the default handshakes are still run, and expected to use
+X25519), and its peers without the extended master secret one whose
+s_server and s_client have -no_ems.
+
+What cannot run is reported on a SKIP line.  With GQ_EXPECT_MLDSA=1,
+GQ_EXPECT_MLKEM=1 or GQ_EXPECT_EMS=1 each such line of its kind is also a
+FAIL, so that a scenario that did not run does not look like one that
+passed; the check-mldsa target of the Dockerfile does this for ML-DSA, with
+an OpenSSL and a wolfSSL it builds, for the "ML-DSA" job of the CI workflow.
 GQ_INTEROP_FILTER=ML-DSA runs just those scenarios.
 
 ML-DSA is libgcrypt's (src/mldsa.c), so its tests run everywhere

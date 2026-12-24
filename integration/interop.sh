@@ -42,6 +42,19 @@ trap cleanup EXIT INT TERM
 fails=0
 runs=0
 
+# skip WHAT VARIABLE REASON: say what cannot run here.  With VARIABLE set in
+# the environment (and not to 0) it is also a failure: a scenario that did not
+# run must not look like one that passed, where WHAT is meant to be there.
+skip ()
+{
+  echo "SKIP $1: $3"
+  eval "expected=\${$2:-}"
+  if [ -n "$expected" ] && [ "$expected" != 0 ]; then
+    echo "FAIL $1: expected ($2) but $3"
+    fails=$((fails + 1))
+  fi
+}
+
 # ---------------------------------------------------------------- certs
 cd "$T" || exit 77
 gen_ok=1
@@ -97,20 +110,10 @@ mkcert ()
 # the handshake is reported by our side (sig=, client_sig=) and checked in
 # every scenario, with the algorithm forced on the OpenSSL side where it
 # signs.  What cannot be tested is said, and with GQ_EXPECT_MLDSA set it
-# is a failure: a scenario that did not run must not look like one that
-# passed, where ML-DSA is meant to be there.
-mldsa_expected ()
-{
-  [ -n "$GQ_EXPECT_MLDSA" ] && [ "$GQ_EXPECT_MLDSA" != 0 ]
-}
-
+# is a failure.
 mldsa_skip ()
 {
-  echo "SKIP ML-DSA: $1"
-  if mldsa_expected; then
-    echo "FAIL ML-DSA: expected (GQ_EXPECT_MLDSA) but $1"
-    fails=$((fails + 1))
-  fi
+  skip ML-DSA GQ_EXPECT_MLDSA "$1"
 }
 
 # The SignatureScheme of ML-DSA-N, as our side prints it.
@@ -166,12 +169,39 @@ case " $mldsa_sets " in
     done ;;
 esac
 
+# Where our side has the certificate with the ML-DSA key to validate, even
+# under the classical CA, GnuTLS has to know the key algorithm.
+mldsa_leaves=1
+for N in $mldsa_sets; do
+  { [ -x "$PROBE" ] && "$PROBE" mldsa-leaf ca.pem mldsa$N.pem; } || mldsa_leaves=0
+done
+if [ $mldsa_leaves = 0 ]; then
+  mldsa_skip "the GnuTLS of this build does not accept a certificate with an ML-DSA key (3.8.9 and later do), so our side cannot validate one"
+fi
+
 # Chains under an ML-DSA CA are validated by GnuTLS, and need its ML-DSA.
 mldsa_chains=0
 if [ -x "$PROBE" ] && "$PROBE" mldsa-chain; then
   mldsa_chains=1
 elif [ -n "$mldsa_pq_sets" ]; then
   mldsa_skip "the GnuTLS of this build cannot check an ML-DSA signature, so the client cannot validate a chain under an ML-DSA CA"
+fi
+
+# ---------------------------------------------------------------- features
+# The hybrid and pure ML-KEM groups need an OpenSSL with ML-KEM, and the
+# peers that leave out the extended master secret one with -no_ems.
+mlkem=0
+if "$OPENSSL" list -kem-algorithms 2>/dev/null | grep -q X25519MLKEM768; then
+  mlkem=1
+else
+  skip ML-KEM GQ_EXPECT_MLKEM "this OpenSSL has no ML-KEM (3.5 and later do), so the hybrid and pure ML-KEM groups are not tested"
+fi
+no_ems=0
+if "$OPENSSL" s_server -help 2>&1 | grep -q -- -no_ems &&
+   "$OPENSSL" s_client -help 2>&1 | grep -q -- -no_ems; then
+  no_ems=1
+else
+  skip EMS GQ_EXPECT_EMS "this OpenSSL has no -no_ems, so peers without the extended master secret are not tested"
 fi
 
 head -c 200000 /dev/urandom | od -An -tx1 | head -c 200000 > big
@@ -286,6 +316,7 @@ mldsa_client_scenarios ()
 {
   for N in $mldsa_sets; do
     id=$(mldsa_id $N)
+    [ $mldsa_leaves = 1 ] &&
     scenario "openssl: ML-DSA-$N certificate" openssl \
       "-cert mldsa$N.pem -key mldsa$N.key -www -sigalgs mldsa$N" \
       "--expect $HTTP200" ok "sig=$id" "client_sig=0x0000" "result=ok"
@@ -322,6 +353,7 @@ mldsa_server_scenarios ()
     server_scenario "server/openssl: ML-DSA-$N certificate" openssl \
       "--cert mldsa$N.pem --key mldsa$N.key" \
       "-sigalgs mldsa$N:ecdsa_secp256r1_sha256" ok "sig=$id" "result=ok"
+    [ $mldsa_leaves = 1 ] &&
     server_scenario "server/openssl: ML-DSA-$N client certificate" openssl \
       "$SC --client-auth required --ca ca.pem" \
       "-cert climl$N.pem -key climl$N.key -client_sigalgs mldsa$N" ok \
@@ -352,29 +384,37 @@ mldsa_server_scenarios ()
 # ---------------------------------------------------------------- OpenSSL
 if "$OPENSSL" s_server -help >/dev/null 2>&1; then
   OS="-cert ec.pem -key ec.key -www"
-  scenario "openssl: default (hybrid X25519MLKEM768)" openssl "$OS" \
-    "--expect $HTTP200" ok "group=0x11ec" "hrr=0" "result=ok" "tickets="
+  if [ $mlkem = 1 ]; then
+    scenario "openssl: default (hybrid X25519MLKEM768)" openssl "$OS" \
+      "--expect $HTTP200" ok "group=0x11ec" "hrr=0" "result=ok" "tickets="
+  else
+    # Our other share of the first flight.
+    scenario "openssl: default (X25519, the server having no ML-KEM)" openssl "$OS" \
+      "--expect $HTTP200" ok "group=0x001d" "hrr=0" "result=ok" "tickets="
+  fi
   scenario "openssl: X25519 only" openssl "$OS -groups X25519" \
     "--expect $HTTP200" ok "group=0x001d" "hrr=0"
   scenario "openssl: HelloRetryRequest to secp384r1" openssl "$OS -groups secp384r1" \
     "--expect $HTTP200" ok "group=0x0018" "hrr=1"
   scenario "openssl: HelloRetryRequest to secp256r1" openssl "$OS -groups secp256r1" \
     "--expect $HTTP200" ok "group=0x0017" "hrr=1"
-  scenario "openssl: HelloRetryRequest to SecP256r1MLKEM768" openssl "$OS -groups SecP256r1MLKEM768" \
-    "--expect $HTTP200" ok "group=0x11eb" "hrr=1"
-  scenario "openssl: HelloRetryRequest to SecP384r1MLKEM1024" openssl "$OS -groups SecP384r1MLKEM1024" \
-    "--expect $HTTP200" ok "group=0x11ed" "hrr=1"
-  # The pure ML-KEM groups (draft-ietf-tls-mlkem) are used only when asked
-  # for, so the client lists them.  Alone, the client's one share is for the
-  # group; after X25519 the server asks for it.
-  for pure in MLKEM512:mlkem512:0x0200 MLKEM768:mlkem768:0x0201 \
-              MLKEM1024:mlkem1024:0x0202; do
-    pure_os=${pure%%:*}; rest=${pure#*:}; pure_gq=${rest%%:*}; pure_id=${rest#*:}
-    scenario "openssl: pure $pure_os" openssl "$OS -groups $pure_os" \
-      "--groups $pure_gq --expect $HTTP200" ok "group=$pure_id" "hrr=0" "result=ok"
-    scenario "openssl: HelloRetryRequest to pure $pure_os" openssl "$OS -groups $pure_os" \
-      "--groups x25519,$pure_gq --expect $HTTP200" ok "group=$pure_id" "hrr=1" "result=ok"
-  done
+  if [ $mlkem = 1 ]; then
+    scenario "openssl: HelloRetryRequest to SecP256r1MLKEM768" openssl "$OS -groups SecP256r1MLKEM768" \
+      "--expect $HTTP200" ok "group=0x11eb" "hrr=1"
+    scenario "openssl: HelloRetryRequest to SecP384r1MLKEM1024" openssl "$OS -groups SecP384r1MLKEM1024" \
+      "--expect $HTTP200" ok "group=0x11ed" "hrr=1"
+    # The pure ML-KEM groups (draft-ietf-tls-mlkem) are used only when asked
+    # for, so the client lists them.  Alone, the client's one share is for the
+    # group; after X25519 the server asks for it.
+    for pure in MLKEM512:mlkem512:0x0200 MLKEM768:mlkem768:0x0201 \
+                MLKEM1024:mlkem1024:0x0202; do
+      pure_os=${pure%%:*}; rest=${pure#*:}; pure_gq=${rest%%:*}; pure_id=${rest#*:}
+      scenario "openssl: pure $pure_os" openssl "$OS -groups $pure_os" \
+        "--groups $pure_gq --expect $HTTP200" ok "group=$pure_id" "hrr=0" "result=ok"
+      scenario "openssl: HelloRetryRequest to pure $pure_os" openssl "$OS -groups $pure_os" \
+        "--groups x25519,$pure_gq --expect $HTTP200" ok "group=$pure_id" "hrr=1" "result=ok"
+    done
+  fi
   scenario "openssl: RSA certificate (rsa_pss_rsae)" openssl "-cert rsa.pem -key rsa.key -www" \
     "--expect $HTTP200" ok "result=ok"
   scenario "openssl: Ed25519 certificate" openssl "-cert ed.pem -key ed.key -www" \
@@ -477,6 +517,7 @@ if "$OPENSSL" s_server -help >/dev/null 2>&1; then
   # What we refuse.
   scenario "tls12/openssl: CBC-only server is refused" openssl \
     "$R12 -cipher AES128-SHA:ECDHE-RSA-AES128-SHA" "$C12" fail "result=fail"
+  [ $no_ems = 1 ] &&
   scenario "tls12/openssl: server without extended master secret is refused" openssl \
     "$O12 -no_ems" "$C12" fail "alert=40"
   scenario "tls12/openssl: TLS 1.3-only server" openssl \
@@ -656,24 +697,31 @@ server_scenario ()
 SC="--cert ec.pem --key ec.key"
 S12="$SC --tls12"
 if "$OPENSSL" s_client -help >/dev/null 2>&1; then
-  server_scenario "server/openssl: default (hybrid X25519MLKEM768)" openssl "$SC" "" ok \
-    "group=0x11ec" "hrr=0" "sni=example.test" "result=ok"
+  if [ $mlkem = 1 ]; then
+    server_scenario "server/openssl: default (hybrid X25519MLKEM768)" openssl "$SC" "" ok \
+      "group=0x11ec" "hrr=0" "sni=example.test" "result=ok"
+  else
+    server_scenario "server/openssl: default (X25519, the client having no ML-KEM)" openssl \
+      "$SC" "" ok "group=0x001d" "hrr=0" "sni=example.test" "result=ok"
+  fi
   server_scenario "server/openssl: X25519" openssl "$SC" "-groups X25519" ok "group=0x001d"
   server_scenario "server/openssl: secp384r1" openssl "$SC" "-groups secp384r1" ok "group=0x0018"
   server_scenario "server/openssl: HelloRetryRequest (server insists on secp384r1)" openssl \
     "$SC --groups p384" "-groups X25519:secp384r1" ok "group=0x0018" "hrr=1"
   server_scenario "server/openssl: HelloRetryRequest with cookie" openssl \
     "$SC --groups p384 --hrr-cookie" "-groups X25519:secp384r1" ok "group=0x0018" "hrr=1"
-  server_scenario "server/openssl: HelloRetryRequest to SecP384r1MLKEM1024" openssl \
-    "$SC --groups p384mlkem1024" "-groups X25519:SecP384r1MLKEM1024" ok "group=0x11ed" "hrr=1"
-  for pure in MLKEM512:mlkem512:0x0200 MLKEM768:mlkem768:0x0201 \
-              MLKEM1024:mlkem1024:0x0202; do
-    pure_os=${pure%%:*}; rest=${pure#*:}; pure_gq=${rest%%:*}; pure_id=${rest#*:}
-    server_scenario "server/openssl: pure $pure_os" openssl \
-      "$SC --groups $pure_gq" "-groups $pure_os" ok "group=$pure_id" "hrr=0" "result=ok"
-    server_scenario "server/openssl: HelloRetryRequest to pure $pure_os" openssl \
-      "$SC --groups $pure_gq" "-groups X25519:$pure_os" ok "group=$pure_id" "hrr=1" "result=ok"
-  done
+  if [ $mlkem = 1 ]; then
+    server_scenario "server/openssl: HelloRetryRequest to SecP384r1MLKEM1024" openssl \
+      "$SC --groups p384mlkem1024" "-groups X25519:SecP384r1MLKEM1024" ok "group=0x11ed" "hrr=1"
+    for pure in MLKEM512:mlkem512:0x0200 MLKEM768:mlkem768:0x0201 \
+                MLKEM1024:mlkem1024:0x0202; do
+      pure_os=${pure%%:*}; rest=${pure#*:}; pure_gq=${rest%%:*}; pure_id=${rest#*:}
+      server_scenario "server/openssl: pure $pure_os" openssl \
+        "$SC --groups $pure_gq" "-groups $pure_os" ok "group=$pure_id" "hrr=0" "result=ok"
+      server_scenario "server/openssl: HelloRetryRequest to pure $pure_os" openssl \
+        "$SC --groups $pure_gq" "-groups X25519:$pure_os" ok "group=$pure_id" "hrr=1" "result=ok"
+    done
+  fi
   server_scenario "server/openssl: server prefers ChaCha20" openssl "$SC --suites chacha" "" ok "suite=0x1303"
   server_scenario "server/openssl: AES-128-GCM only" openssl "$SC --suites aes128" "" ok "suite=0x1301"
   server_scenario "server/openssl: client restricts to AES-256" openssl "$SC" \
@@ -745,6 +793,7 @@ if "$OPENSSL" s_client -help >/dev/null 2>&1; then
     "$S12 --client-auth required --ca ca.pem" "-tls1_2 -cert badcli.pem -key badcli.key" fail "alert=48"
   server_scenario "server12/openssl: TLS 1.3-only client is refused" openssl \
     "$S12" "-tls1_3" fail "alert=70"
+  [ $no_ems = 1 ] &&
   server_scenario "server12/openssl: client without extended master secret is refused" openssl \
     "$S12" "-tls1_2 -no_ems" fail "alert=40"
   server_scenario "server12/openssl: CBC-only client is refused" openssl \
