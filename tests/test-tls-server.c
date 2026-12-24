@@ -100,6 +100,21 @@ trust_of (const struct tst_cert *anchor)
   return t;
 }
 
+/* The hybrid group the defaults lead with, and the classical group a client
+   sends a share of beside it.  The FIPS profile has no X25519: there they are
+   the P-256 ones.  */
+static unsigned
+hybrid_group (void)
+{
+  return tst_fips () ? GQ_GROUP_SECP256R1_MLKEM768 : GQ_GROUP_X25519_MLKEM768;
+}
+
+static unsigned
+shared_group (void)
+{
+  return tst_fips () ? GQ_GROUP_SECP256R1 : GQ_GROUP_X25519;
+}
+
 static void
 setup_fixtures (void)
 {
@@ -116,8 +131,11 @@ setup_fixtures (void)
                            na, GNUTLS_DIG_SHA256), 0);
   CHECK_EQ (tst_make_cert (&ed_srv, TST_ED25519, "ed", "ed.test", &ca, nb, na,
                            GNUTLS_DIG_UNKNOWN), 0);
-  CHECK_EQ (tst_make_cert_eku (&cli_ok, TST_ED25519, "client", "client.test",
-                               &ca, nb, na, GNUTLS_DIG_UNKNOWN,
+  /* The FIPS profile has no Ed25519.  */
+  CHECK_EQ (tst_make_cert_eku (&cli_ok, tst_fips () ? TST_ECDSA256
+                               : TST_ED25519, "client", "client.test", &ca,
+                               nb, na, tst_fips () ? GNUTLS_DIG_SHA256
+                               : GNUTLS_DIG_UNKNOWN,
                                GNUTLS_KP_TLS_WWW_CLIENT), 0);
   CHECK_EQ (tst_make_cert_eku (&cli_bad_ca, TST_ECDSA256, "client2",
                                "client.test", &ca2, nb, na,
@@ -448,7 +466,7 @@ test_basic (size_t chunk)
   CHECK_EQ (pump (p, chunk), GQ_OK);
   check_success (p);
   /* Server preference is the policy order; the hybrid group leads.  */
-  CHECK_EQ (p->s.info.group, GQ_GROUP_X25519_MLKEM768);
+  CHECK_EQ (p->s.info.group, hybrid_group ());
   CHECK_EQ (p->s.info.cipher_suite, GQ_TLS_AES_256_GCM_SHA384);
   /* What signed the handshake is reported by both ends; no client did.  */
   CHECK_EQ (p->s.info.sig_scheme, GQ_SIG_ECDSA_SECP256R1_SHA256);
@@ -597,13 +615,20 @@ static void
 test_preferences (void)
 {
   struct pair *p = pair_new ();
-  static const uint16_t suites[] = { GQ_TLS_CHACHA20_POLY1305_SHA256,
-                                     GQ_TLS_AES_128_GCM_SHA256 };
-  static const uint16_t groups[] = { GQ_GROUP_SECP256R1, GQ_GROUP_X25519 };
+  /* The FIPS profile has neither ChaCha20 nor X25519, so there another pair
+     of each stands in.  */
+  const uint16_t suites[] = {
+    tst_fips () ? GQ_TLS_AES_128_GCM_SHA256 : GQ_TLS_CHACHA20_POLY1305_SHA256,
+    tst_fips () ? GQ_TLS_AES_256_GCM_SHA384 : GQ_TLS_AES_128_GCM_SHA256
+  };
+  const uint16_t groups[] = {
+    tst_fips () ? GQ_GROUP_SECP384R1 : GQ_GROUP_SECP256R1,
+    (uint16_t) shared_group ()
+  };
 
-  /* Server order wins: ChaCha20, and P-256 although the client also sent
-     an X25519 share (it sent hybrid and X25519 shares only, so the server
-     falls back to a retry for its preferred group).  */
+  /* Server order wins: the first suite, and of the groups the second,
+     although the server prefers the first: the client sent a share for the
+     second only (beside its hybrid one), and taking it saves a retry.  */
   p->sc.suites = suites;
   p->sc.n_suites = 2;
   p->sc.groups = groups;
@@ -612,10 +637,8 @@ test_preferences (void)
   CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
   CHECK_EQ (pump (p, 0), GQ_OK);
   check_success (p);
-  CHECK_EQ (p->s.info.cipher_suite, GQ_TLS_CHACHA20_POLY1305_SHA256);
-  /* The client had shares for hybrid and X25519; the server, preferring
-     P-256 but having an acceptable share (X25519), avoids the retry.  */
-  CHECK_EQ (p->s.info.group, GQ_GROUP_X25519);
+  CHECK_EQ (p->s.info.cipher_suite, suites[0]);
+  CHECK_EQ (p->s.info.group, groups[1]);
   CHECK_EQ (p->s.info.hello_retry, 0);
   pair_free (p);
 }
@@ -670,10 +693,10 @@ test_pure_groups (void)
         CHECK_EQ (p->s.info.hello_retry, 0);
         pair_free (p);
 
-        /* The client's first share is for X25519, which the server does
-           not offer: the server retries for the pure group.  */
+        /* The client's first share is for a classical group, which the
+           server does not offer: the server retries for the pure group.  */
         p = pair_new ();
-        retry[0] = GQ_GROUP_X25519;
+        retry[0] = (uint16_t) shared_group ();
         retry[1] = (uint16_t) g;
         p->cc.groups = retry;
         p->cc.n_groups = 2;
@@ -727,32 +750,28 @@ test_pure_groups_opt_in (void)
 static void
 test_pure_groups_order (void)
 {
-  static const uint16_t c_pure_first[] = { GQ_GROUP_MLKEM768,
-                                           GQ_GROUP_X25519_MLKEM768 };
-  static const uint16_t c_pure_x25519[] = { GQ_GROUP_MLKEM768,
-                                            GQ_GROUP_X25519 };
-  static const uint16_t s_x25519[] = { GQ_GROUP_X25519 };
-  static const uint16_t c_x25519_first[] = { GQ_GROUP_X25519,
-                                             GQ_GROUP_MLKEM768,
-                                             GQ_GROUP_X25519_MLKEM768 };
-  static const uint16_t s_hybrid_first[] = { GQ_GROUP_X25519_MLKEM768,
-                                             GQ_GROUP_MLKEM768 };
-  static const uint16_t s_pure_first[] = { GQ_GROUP_MLKEM768,
-                                           GQ_GROUP_X25519_MLKEM768 };
+  const uint16_t c = (uint16_t) shared_group ();
+  const uint16_t h = (uint16_t) hybrid_group ();
+  const uint16_t c_pure_first[] = { GQ_GROUP_MLKEM768, h };
+  const uint16_t c_pure_classical[] = { GQ_GROUP_MLKEM768, c };
+  const uint16_t s_classical[] = { c };
+  const uint16_t c_classical_first[] = { c, GQ_GROUP_MLKEM768, h };
+  const uint16_t s_hybrid_first[] = { h, GQ_GROUP_MLKEM768 };
+  const uint16_t s_pure_first[] = { GQ_GROUP_MLKEM768, h };
   struct pair *p;
 
   /* A client that lists a plain-curve group after the pure one also sends
      a share for it, so a server without the pure group needs no retry.  */
   p = pair_new ();
-  p->cc.groups = c_pure_x25519;
+  p->cc.groups = c_pure_classical;
   p->cc.n_groups = 2;
-  p->sc.groups = s_x25519;
+  p->sc.groups = s_classical;
   p->sc.n_groups = 1;
   pair_create (p);
   CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
   CHECK_EQ (pump (p, 0), GQ_OK);
   check_success (p);
-  CHECK_EQ (p->s.info.group, GQ_GROUP_X25519);
+  CHECK_EQ (p->s.info.group, c);
   CHECK_EQ (p->s.info.hello_retry, 0);
   pair_free (p);
 
@@ -771,10 +790,10 @@ test_pure_groups_order (void)
   CHECK_EQ (p->s.info.hello_retry, 0);
   pair_free (p);
 
-  /* Only an X25519 share was sent: the server's first choice decides the
+  /* Only a classical share was sent: the server's first choice decides the
      retry, whichever kind it is.  */
   p = pair_new ();
-  p->cc.groups = c_x25519_first;
+  p->cc.groups = c_classical_first;
   p->cc.n_groups = 3;
   p->sc.groups = s_hybrid_first;
   p->sc.n_groups = 2;
@@ -782,12 +801,12 @@ test_pure_groups_order (void)
   CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
   CHECK_EQ (pump (p, 0), GQ_OK);
   check_success (p);
-  CHECK_EQ (p->s.info.group, GQ_GROUP_X25519_MLKEM768);
+  CHECK_EQ (p->s.info.group, h);
   CHECK_EQ (p->s.info.hello_retry, 1);
   pair_free (p);
 
   p = pair_new ();
-  p->cc.groups = c_x25519_first;
+  p->cc.groups = c_classical_first;
   p->cc.n_groups = 3;
   p->sc.groups = s_pure_first;
   p->sc.n_groups = 2;
@@ -815,7 +834,7 @@ test_pure_groups_wrong_length (void)
         {
           unsigned g = pure_groups[i];
           uint16_t only[1] = { (uint16_t) g };
-          uint16_t after_x[2] = { GQ_GROUP_X25519, (uint16_t) g };
+          uint16_t after_x[2] = { (uint16_t) shared_group (), (uint16_t) g };
           struct bad_share b = { g, deltas[d] };
           struct pair *p = pair_new ();
 
@@ -933,14 +952,23 @@ test_sni_credentials (void)
   pair_free (p);
 
   /* The certificate type follows the client's signature algorithms: an
-     Ed25519 server certificate needs a client that lists Ed25519.  */
+     Ed25519 server certificate needs a client that lists Ed25519, which in
+     the FIPS profile none does.  */
   p = pair_new ();
   p->sc.credentials = ed_creds;
   p->cc.server_name = "ed.test";
   pair_create (p);
   CHECK_EQ (gq_tls_start (p->c.tls, CNOW (p)), GQ_OK);
-  CHECK_EQ (pump (p, 0), GQ_OK);
-  check_success (p);
+  if (tst_fips ())
+    {
+      CHECK_EQ (pump (p, 0), GQ_ERR_UNSUPPORTED);
+      CHECK_EQ (p->s.alert, GQ_ALERT_HANDSHAKE_FAILURE);
+    }
+  else
+    {
+      CHECK_EQ (pump (p, 0), GQ_OK);
+      check_success (p);
+    }
   pair_free (p);
 
   p = pair_new ();
@@ -1064,7 +1092,8 @@ test_client_auth (void)
 {
   struct pair *p;
 
-  /* Required, valid Ed25519 client certificate.  */
+  /* Required, valid client certificate (Ed25519, or ECDSA where there is
+     none).  */
   p = pair_new ();
   p->sc.client_auth = GQ_CLIENT_AUTH_REQUIRED;
   p->sc.client_trust = server_trust;
@@ -1077,8 +1106,13 @@ test_client_auth (void)
   CHECK_EQ (p->c.info.client_auth_sent, 1);
   CHECK_EQ (p->s.info.client_auth_requested, 1);
   CHECK_EQ (p->s.info.client_auth_sent, 1);	/* Verified.  */
-  CHECK_EQ (p->s.info.client_sig_scheme, GQ_SIG_ED25519);
-  CHECK_EQ (p->c.info.client_sig_scheme, GQ_SIG_ED25519);
+  {
+    const unsigned scheme = tst_fips () ? GQ_SIG_ECDSA_SECP256R1_SHA256
+      : GQ_SIG_ED25519;
+
+    CHECK_EQ (p->s.info.client_sig_scheme, scheme);
+    CHECK_EQ (p->c.info.client_sig_scheme, scheme);
+  }
   pair_free (p);
 
   /* Optional and absent: the handshake completes unauthenticated.  */
@@ -1500,9 +1534,11 @@ test_client_hello_failures (void)
   /* No suite in common.  */
   p = pair_new ();
   {
-    static const uint16_t s_only[] = { GQ_TLS_CHACHA20_POLY1305_SHA256 };
+    static uint16_t s_only[1];
     static const uint16_t c_only[] = { GQ_TLS_AES_128_GCM_SHA256 };
 
+    s_only[0] = tst_fips () ? GQ_TLS_AES_256_GCM_SHA384
+      : GQ_TLS_CHACHA20_POLY1305_SHA256;
     p->sc.suites = s_only;
     p->sc.n_suites = 1;
     p->cc.suites = c_only;
@@ -1518,8 +1554,9 @@ test_client_hello_failures (void)
   p = pair_new ();
   {
     static const uint16_t s_only[] = { GQ_GROUP_SECP384R1 };
-    static const uint16_t c_only[] = { GQ_GROUP_X25519 };
+    static uint16_t c_only[1];
 
+    c_only[0] = (uint16_t) shared_group ();
     p->sc.groups = s_only;
     p->sc.n_groups = 1;
     p->cc.groups = c_only;
@@ -2671,13 +2708,16 @@ test_resumption_policy (void)
   CHECK_EQ (p->c.info.resumed, 0);
   pair_free (p);
 
-  /* The suite of the ticket must still be allowed.  */
+  /* The suite of the ticket must still be allowed.  It is the AES-256 one,
+     so here is one with another hash.  */
   {
-    static const uint16_t chacha[] = { GQ_TLS_CHACHA20_POLY1305_SHA256 };
+    static uint16_t other[1];
 
+    other[0] = tst_fips () ? GQ_TLS_AES_128_GCM_SHA256
+      : GQ_TLS_CHACHA20_POLY1305_SHA256;
     p = pair_new ();
     p->sc.ticket_keys = keys;
-    p->sc.suites = chacha;
+    p->sc.suites = other;
     p->sc.n_suites = 1;
     p->cc.resume = &sess;
     pair_create (p);
@@ -2685,17 +2725,19 @@ test_resumption_policy (void)
     CHECK_EQ (pump (p, 0), GQ_OK);
     check_success (p);
     CHECK_EQ (p->c.info.resumed, 0);
-    CHECK_EQ (p->s.info.cipher_suite, GQ_TLS_CHACHA20_POLY1305_SHA256);
+    CHECK_EQ (p->s.info.cipher_suite, other[0]);
     pair_free (p);
   }
 
   /* A client offering a suite it does not allow does not offer the PSK.  */
   {
-    static const uint16_t chacha[] = { GQ_TLS_CHACHA20_POLY1305_SHA256 };
+    static uint16_t other[1];
 
+    other[0] = tst_fips () ? GQ_TLS_AES_128_GCM_SHA256
+      : GQ_TLS_CHACHA20_POLY1305_SHA256;
     p = pair_new ();
     p->sc.ticket_keys = keys;
-    p->cc.suites = chacha;
+    p->cc.suites = other;
     p->cc.n_suites = 1;
     p->cc.resume = &sess;
     pair_create (p);
@@ -3507,18 +3549,33 @@ ech_forge (const struct ech_key *k, enum forge variant, uint8_t *msg)
   uint8_t info[8 + GQ_ECH_CONFIG_MAX], pk[GQI_HPKE_PK_MAX], rnd[32];
   static const char sni[] = "\x00\x0f\x00\x00\x0c" "example.test";
   static const char pub[] = "\x00\x0e\x00\x00\x0b" "public.test";
-  static const uint8_t groups[] = { 0x00, 0x02, 0x00, 0x1d };
+  uint8_t groups[] = { 0x00, 0x02, 0x00, 0x1d };
   static const uint8_t sigs[] = { 0x00, 0x02, 0x04, 0x03 };
   static const uint8_t share[] = { 0x00, 0x24, 0x00, 0x1d, 0x00, 0x20, 9 };
   gq_wbuf w, o;
   gq_ech_config c;
   gqi_hpke_ctx ctx;
   size_t enc_len, plain;
-  uint8_t share_full[38];
+  uint8_t share_full[71];
+  size_t share_len = 38;
   int i;
 
+  /* One key share: for X25519, the base point; where the profile has none,
+     for P-256, a point made for the purpose.  */
   memset (share_full, 0, sizeof share_full);
   memcpy (share_full, share, sizeof share);
+  if (tst_fips ())
+    {
+      static const uint8_t p256[] = { 0x00, 0x45, 0x00, 0x17, 0x00, 0x41 };
+      gq_kx_key key;
+
+      CHECK_EQ (gq_kx_generate (GQ_GROUP_SECP256R1, &key), GQ_OK);
+      memcpy (share_full, p256, sizeof p256);
+      memcpy (share_full + sizeof p256, key.share, 65);
+      share_len = sizeof share_full;
+      gq_kx_key_wipe (&key);
+      groups[3] = GQ_GROUP_SECP256R1;
+    }
 
   /* The encoded ClientHelloInner.  */
   gq_wbuf_init (&w, enc_body, sizeof enc_body);
@@ -3554,7 +3611,7 @@ ech_forge (const struct ech_key *k, enum forge variant, uint8_t *msg)
   gq_wbuf_bytes (&w, sigs, sizeof sigs);
   gq_wbuf_close (&w);
   gq_wbuf_ext_open (&w, GQ_EXT_KEY_SHARE);
-  gq_wbuf_bytes (&w, share_full, sizeof share_full);
+  gq_wbuf_bytes (&w, share_full, share_len);
   gq_wbuf_close (&w);
   if (variant == FORGE_BAD_REF)
     {

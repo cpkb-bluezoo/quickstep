@@ -106,6 +106,15 @@ ec_curve (const EVP_PKEY *k)
   return ec ? EC_GROUP_get_curve_name (EC_KEY_get0_group (ec)) : 0;
 }
 
+/* Is K an ML-DSA key whose signatures are SIG_LEN bytes?  The size tells the
+   three parameter sets apart, and every AWS-LC can be asked it: the FIPS 4.x
+   branch has no function that names the set.  */
+static int
+is_mldsa (const EVP_PKEY *k, int sig_len)
+{
+  return EVP_PKEY_id (k) == EVP_PKEY_PQDSA && EVP_PKEY_size (k) == sig_len;
+}
+
 /* Does key K fit SCHEME?  The ECDSA schemes bind the curve (RFC 8446
    section 4.2.3), and an RSA key is at least 2048 bits.  */
 static int
@@ -129,11 +138,11 @@ key_fits (const EVP_PKEY *k, unsigned scheme)
     case GQ_SIG_ED25519:
       return id == EVP_PKEY_ED25519;
     case GQ_SIG_MLDSA44:
-      return id == EVP_PKEY_PQDSA && EVP_PKEY_pqdsa_get_type (k) == NID_MLDSA44;
+      return is_mldsa (k, GQB_MLDSA44_SIG);
     case GQ_SIG_MLDSA65:
-      return id == EVP_PKEY_PQDSA && EVP_PKEY_pqdsa_get_type (k) == NID_MLDSA65;
+      return is_mldsa (k, GQB_MLDSA65_SIG);
     case GQ_SIG_MLDSA87:
-      return id == EVP_PKEY_PQDSA && EVP_PKEY_pqdsa_get_type (k) == NID_MLDSA87;
+      return is_mldsa (k, GQB_MLDSA87_SIG);
     default:
       return 0;
     }

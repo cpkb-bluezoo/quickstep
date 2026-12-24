@@ -492,7 +492,7 @@ test_no_setup_per_record (void)
 
   for (i = 0; i < sizeof pt; i++)
     pt[i] = (uint8_t) (i * 7);
-  for (a = 0; a < 3; a++)
+  for (a = 0; a < (tst_fips () ? 2 : 3); a++)
     {
       unsigned long before = 0;
 
@@ -522,14 +522,18 @@ main (void)
   test_framing ();
   test_roundtrip (GQ_AEAD_AES_128_GCM);
   test_roundtrip (GQ_AEAD_AES_256_GCM);
-  test_roundtrip (GQ_AEAD_CHACHA20_POLY1305);
+  if (!tst_fips ())
+    test_roundtrip (GQ_AEAD_CHACHA20_POLY1305);
   test_handmade (GQ_AEAD_AES_128_GCM);
   test_handmade (GQ_AEAD_AES_256_GCM);
-  test_handmade (GQ_AEAD_CHACHA20_POLY1305);
+  if (!tst_fips ())
+    test_handmade (GQ_AEAD_CHACHA20_POLY1305);
   test_integrity_limit (GQ_AEAD_AES_128_GCM);
-  test_integrity_limit (GQ_AEAD_CHACHA20_POLY1305);
+  if (!tst_fips ())
+    test_integrity_limit (GQ_AEAD_CHACHA20_POLY1305);
   test_recv_max (GQ_AEAD_AES_128_GCM);
-  test_recv_max (GQ_AEAD_CHACHA20_POLY1305);
+  if (!tst_fips ())
+    test_recv_max (GQ_AEAD_CHACHA20_POLY1305);
   test_short ();
   test_no_setup_per_record ();
   TST_DONE ();

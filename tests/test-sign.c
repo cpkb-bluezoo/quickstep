@@ -82,6 +82,14 @@ load (enum tst_key kind, struct tst_cert *c, gq_privkey **priv,
   gnutls_free (der.data);
 }
 
+/* What a sign or a verification gives for Ed25519 with a key that is not
+   for it: the FIPS profile has no Ed25519 at all, whatever the key.  */
+static int
+ed25519_refusal (void)
+{
+  return tst_fips () ? GQ_ERR_UNSUPPORTED : GQ_ERR_CRYPTO;
+}
+
 static void
 test_key (enum tst_key kind, const unsigned *fit, size_t nfit, int native)
 {
@@ -102,6 +110,15 @@ test_key (enum tst_key kind, const unsigned *fit, size_t nfit, int native)
 
       for (i = 0; i < nfit; i++)
         fits |= fit[i] == s;
+      if (s == GQ_SIG_ED25519 && tst_fips ())
+        {
+          CHECK_EQ (gq_privkey_supports (priv, s), 0);
+          CHECK_EQ (gq_privkey_sign (priv, s, message, sizeof message, sig,
+                                     sizeof sig, &n), GQ_ERR_UNSUPPORTED);
+          CHECK_EQ (gq_pubkey_verify (pub, s, message, sizeof message, sig, 64),
+                    GQ_ERR_UNSUPPORTED);
+          continue;
+        }
       CHECK_EQ (gq_privkey_supports (priv, s), fits);
 
       if (!fits)
@@ -515,7 +532,7 @@ test_mldsa_libgcrypt (void)
               }
           CHECK_EQ (gq_privkey_sign (priv, GQ_SIG_ED25519, message,
                                      sizeof message, bad, sizeof bad, &n),
-                    GQ_ERR_CRYPTO);
+                    ed25519_refusal ());
 
           /* A buffer too small for it.  */
           CHECK_EQ (gq_privkey_sign (priv, sc, message, sizeof message, bad,
@@ -525,7 +542,7 @@ test_mldsa_libgcrypt (void)
 
       /* A classical scheme cannot be verified with this key either.  */
       CHECK_EQ (gq_pubkey_verify (pub, GQ_SIG_ED25519, message, sizeof message,
-                                  sig, 64), GQ_ERR_CRYPTO);
+                                  sig, 64), ed25519_refusal ());
       gq_pubkey_free (pub);
     }
 

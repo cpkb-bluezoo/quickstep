@@ -77,6 +77,22 @@ key_of (const struct tst_cert *c)
   return k;
 }
 
+/* The classical group the client sends a share of beside its hybrid one, and
+   one that it offers but sends no share of, for a HelloRetryRequest to ask
+   for.  The FIPS profile has no X25519: there P-256 takes its place, and
+   P-384 takes P-256's.  */
+static unsigned
+shared_group (void)
+{
+  return tst_fips () ? GQ_GROUP_SECP256R1 : GQ_GROUP_X25519;
+}
+
+static unsigned
+retry_group (void)
+{
+  return tst_fips () ? GQ_GROUP_SECP384R1 : GQ_GROUP_SECP256R1;
+}
+
 static void
 setup_fixtures (void)
 {
@@ -94,8 +110,11 @@ setup_fixtures (void)
   CHECK_EQ (tst_make_cert (&expired_leaf, TST_ECDSA256, "example.test",
                            "example.test", &ca, -7200, -3600,
                            GNUTLS_DIG_SHA256), 0);
-  CHECK_EQ (tst_make_cert (&cli, TST_ED25519, "client", "client.test", &ca,
-                           -3600, 86400, GNUTLS_DIG_UNKNOWN), 0);
+  /* The FIPS profile has no Ed25519.  */
+  CHECK_EQ (tst_make_cert (&cli, tst_fips () ? TST_ECDSA256 : TST_ED25519,
+                           "client", "client.test", &ca, -3600, 86400,
+                           tst_fips () ? GNUTLS_DIG_SHA256
+                           : GNUTLS_DIG_UNKNOWN), 0);
   leaf_len = der_of (&leaf, leaf_der, sizeof leaf_der);
   other_len = der_of (&other_leaf, other_der, sizeof other_der);
   expired_len = der_of (&expired_leaf, expired_der, sizeof expired_der);
@@ -420,7 +439,17 @@ test_basic (size_t chunk, unsigned suite, unsigned group)
   if (group)
     CHECK_EQ (e->lg.info.group, group);
   else
-    CHECK_EQ (e->lg.info.group, GQ_GROUP_X25519_MLKEM768);
+    CHECK_EQ (e->lg.info.group, tst_fips () ? GQ_GROUP_SECP256R1_MLKEM768
+              : GQ_GROUP_X25519_MLKEM768);
+  /* ChaCha20-Poly1305 is offered only where the profile has it.  */
+  {
+    gq_client_hello c;
+
+    CHECK_EQ (gq_client_hello_parse ((gq_slice) { e->ch + 4, e->chlen - 4 },
+                                     &c), GQ_OK);
+    CHECK (gq_u16_contains (c.cipher_suites, GQ_TLS_CHACHA20_POLY1305_SHA256)
+           == !tst_fips ());
+  }
 
   /* Exporter agrees with an independent derivation.  */
   {
@@ -959,7 +988,8 @@ test_server_hello_failures (void)
   expect_fail (e, GQ_ERR_PROTOCOL, r, GQ_ALERT_ILLEGAL_PARAMETER);
   env_free (e);
 
-  /* X25519 share of the wrong size.  */
+  /* A share of the wrong size, for a group the client sent one of.  */
+  ks_short[5] = (uint8_t) shared_group ();
   e = ready ();
   memcpy (exts, sv13, sizeof sv13);
   memcpy (exts + sizeof sv13, ks_short, sizeof ks_short);
@@ -1002,7 +1032,7 @@ test_pure_groups (void)
       {
         unsigned g = pure_groups[i];
         uint16_t only[1] = { (uint16_t) g };
-        uint16_t after_x[2] = { GQ_GROUP_X25519, (uint16_t) g };
+        uint16_t after_x[2] = { (uint16_t) shared_group (), (uint16_t) g };
         struct env *e = env_new ();
 
         /* The group alone: its encapsulation key is the one key share.  */
@@ -1016,8 +1046,8 @@ test_pure_groups (void)
         CHECK_EQ (e->peer.chosen_group, g);
         env_free (e);
 
-        /* The client's only share is X25519; the server asks for the pure
-           group and the client sends a fresh key for it.  */
+        /* The client's only share is the classical one; the server asks for
+           the pure group and the client sends a fresh key for it.  */
         e = env_new ();
         e->cfg.groups = after_x;
         e->cfg.n_groups = 2;
@@ -1339,7 +1369,7 @@ test_hrr_failures (void)
   /* A second HelloRetryRequest.  */
   e = env_new ();
   e->peer.force_hrr = 1;
-  e->peer.hrr_group = GQ_GROUP_SECP256R1;
+  e->peer.hrr_group = retry_group ();
   env_create (e); env_start (e); env_server (e);
   CHECK_EQ (feed_flight (e, GQ_LEVEL_INITIAL, &e->initial, 0), GQ_OK);
   n = take (e, GQ_LEVEL_INITIAL, out);
@@ -1352,7 +1382,7 @@ test_hrr_failures (void)
   /* HelloRetryRequest asking for a group we already sent a share for.  */
   e = env_new ();
   e->peer.force_hrr = 1;
-  e->peer.hrr_group = GQ_GROUP_X25519;
+  e->peer.hrr_group = shared_group ();
   env_create (e); env_start (e); env_server (e);
   r = feed_flight (e, GQ_LEVEL_INITIAL, &e->initial, 0);
   expect_fail (e, GQ_ERR_PROTOCOL, r, GQ_ALERT_ILLEGAL_PARAMETER);
@@ -1552,10 +1582,15 @@ test_one_x25519_key (void)
   env_create (e);
   env_start (e);
   CHECK_EQ (kc.calls, 1);
-  CHECK_EQ (kc.first.group, GQ_GROUP_X25519_MLKEM768);
+  CHECK_EQ (kc.first.group, tst_fips () ? GQ_GROUP_SECP256R1_MLKEM768
+            : GQ_GROUP_X25519_MLKEM768);
   /* The hybrid share ends in its X25519 key, and the plain share is that
-     key again.  */
-  CHECK_EQ (count_in (e->ch, e->chlen, kc.first.share + 1184, 32), 2);
+     key again.  The FIPS profile's hybrid is the P-256 one, which begins
+     with its classical key.  */
+  if (tst_fips ())
+    CHECK_EQ (count_in (e->ch, e->chlen, kc.first.share, 65), 2);
+  else
+    CHECK_EQ (count_in (e->ch, e->chlen, kc.first.share + 1184, 32), 2);
   gq_kx_key_wipe (&kc.first);
   env_free (e);
 }
@@ -1754,14 +1789,24 @@ test_ech_suites (void)
   gq_slice v;
   struct env *e;
 
-  /* What the config lists and we like best.  */
+  /* What the config lists and we like best.  The FIPS profile has no
+     ChaCha20-Poly1305, so there a config that lists nothing else is one we
+     cannot use.  */
   e = ech_env ("example.test", "public.test", 0, chacha, 1, 1);
   env_create (e);
   run_handshake (e, 0);
-  ech_outer (e->ch, e->chlen, &c, &ech);
-  CHECK_EQ (ech.kdf_id, 1);
-  CHECK_EQ (ech.aead_id, 3);
-  CHECK_EQ (e->lg.info.ech, GQ_ECH_ACCEPTED);
+  if (tst_fips ())
+    {
+      CHECK (!e->peer.ech_accepted);
+      CHECK_EQ (e->lg.info.ech, GQ_ECH_NONE);
+    }
+  else
+    {
+      ech_outer (e->ch, e->chlen, &c, &ech);
+      CHECK_EQ (ech.kdf_id, 1);
+      CHECK_EQ (ech.aead_id, 3);
+      CHECK_EQ (e->lg.info.ech, GQ_ECH_ACCEPTED);
+    }
   env_free (e);
 
   e = ech_env ("example.test", "public.test", 0, sha384, 3, 1);
@@ -1794,7 +1839,7 @@ test_ech_accepted (size_t chunk, int hrr, int cookie)
   if (hrr)
     {
       e->peer.force_hrr = 1;
-      e->peer.hrr_group = GQ_GROUP_SECP256R1;
+      e->peer.hrr_group = retry_group ();
       e->peer.hrr_cookie = cookie;
     }
   e->sink.verify_peer = sk_verify;
@@ -1825,7 +1870,7 @@ test_ech_retry_hello (void)
   int r;
 
   e->peer.force_hrr = 1;
-  e->peer.hrr_group = GQ_GROUP_SECP256R1;
+  e->peer.hrr_group = retry_group ();
   env_create (e);
   env_start (e);
   ech_outer (e->ch, e->chlen, &c, &ech1);
@@ -1850,7 +1895,7 @@ test_ech_retry_hello (void)
   /* The ServerHello that does not confirm what the HelloRetryRequest did.  */
   e = ech_env ("example.test", "public.test", 0, NULL, 0, 1);
   e->peer.force_hrr = 1;
-  e->peer.hrr_group = GQ_GROUP_SECP256R1;
+  e->peer.hrr_group = retry_group ();
   e->peer.ech_bad_sh = 1;
   env_create (e);
   env_start (e);
@@ -1865,7 +1910,7 @@ test_ech_retry_hello (void)
   /* An extension in the HelloRetryRequest that is not eight octets.  */
   e = ech_env ("example.test", "public.test", 0, NULL, 0, 1);
   e->peer.force_hrr = 1;
-  e->peer.hrr_group = GQ_GROUP_SECP256R1;
+  e->peer.hrr_group = retry_group ();
   e->peer.ech_hrr_len = 7;
   env_create (e);
   env_start (e);
@@ -1877,7 +1922,7 @@ test_ech_retry_hello (void)
   /* Nor longer (a confirmation is exactly eight).  */
   e = ech_env ("example.test", "public.test", 0, NULL, 0, 1);
   e->peer.force_hrr = 1;
-  e->peer.hrr_group = GQ_GROUP_SECP256R1;
+  e->peer.hrr_group = retry_group ();
   e->peer.ech_hrr_len = 9;
   env_create (e);
   env_start (e);
@@ -1976,7 +2021,7 @@ test_ech_rejected (void)
   /* The same, in a handshake that went through a HelloRetryRequest.  */
   e = ech_env ("secret.test", "example.test", 0, NULL, 0, 2);
   e->peer.force_hrr = 1;
-  e->peer.hrr_group = GQ_GROUP_SECP256R1;
+  e->peer.hrr_group = retry_group ();
   env_create (e);
   env_start (e);
   env_server (e);
@@ -2035,7 +2080,7 @@ test_ech_grease (void)
 
   e->cfg.ech_grease = 1;
   e->peer.force_hrr = 1;
-  e->peer.hrr_group = GQ_GROUP_SECP256R1;
+  e->peer.hrr_group = retry_group ();
   env_create (e);
   env_start (e);
   ech_outer (e->ch, e->chlen, &c, &ech);
@@ -2201,8 +2246,12 @@ main (void)
   test_basic (1, 0, 0);
   test_basic (7, 0, 0);
   test_basic (0, GQ_TLS_AES_256_GCM_SHA384, 0);
-  test_basic (0, GQ_TLS_CHACHA20_POLY1305_SHA256, GQ_GROUP_X25519);
-  test_hrr (0, GQ_GROUP_SECP256R1);
+  /* A suite and a group other than the first choices.  */
+  if (tst_fips ())
+    test_basic (0, GQ_TLS_AES_128_GCM_SHA256, GQ_GROUP_SECP256R1);
+  else
+    test_basic (0, GQ_TLS_CHACHA20_POLY1305_SHA256, GQ_GROUP_X25519);
+  test_hrr (0, retry_group ());
   test_hrr (1, GQ_GROUP_SECP384R1);
   test_pure_groups ();
   test_pure_groups_wrong_ciphertext ();

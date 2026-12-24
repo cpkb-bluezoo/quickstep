@@ -28,6 +28,7 @@
 #include <quickstep/transcript.h>
 
 #include "tst-util.h"
+#include "tst-retry.h"
 #include "vectors-resume.h"
 
 /* The 0-RTT trace has the ClientHello of a resumed session: check the PSK
@@ -251,12 +252,11 @@ accept_peer (void *u, const gq_slice *chain, size_t n, const char *name)
   return 0;
 }
 
-/* A server that has nothing to sign with: no certificate scheme it can use
-   (as in a build with no X.509 backend), but pre-shared keys.  A handshake
-   that needs no signature is served; one that does fails as it did, and a
-   server that could never serve anyone is still refused.  */
+/* A server with no certificate scheme it can use serves the pre-shared key
+   of the RFC's ClientHello, and refuses the handshake that needs a
+   signature.  */
 static void
-test_server_without_signature_schemes (void)
+test_psk_without_signature_schemes (void)
 {
   static const uint16_t none[] = { 0xfe00 };	/* A scheme nobody has.  */
   uint8_t ch[600];
@@ -264,10 +264,11 @@ test_server_without_signature_schemes (void)
   struct lookup lk = { 1000000 + 5000, 1000000, "server", GQ_TLS_AES_128_GCM_SHA256, 1 };
   struct log lg;
   gq_tls *t = NULL;
-  gq_tls_server_config cfg;
-  gq_tls_sink sink;
   gq_server_hello sh;
   gq_slice v;
+
+  if (tst_fips ())		/* See tst-retry.h.  */
+    return;
 
   /* The PSK is accepted and the handshake is served.  */
   CHECK_EQ (run_server_sigs (&lk, ch, n, &lg, NULL, 0, none, 1, &t), GQ_OK);
@@ -286,6 +287,20 @@ test_server_without_signature_schemes (void)
             GQ_ERR_PROTOCOL);
   CHECK_EQ (lg.alert, 112);
   lk.known = 1;
+}
+
+/* A server that has nothing to sign with: no certificate scheme it can use
+   (as in a build with no X.509 backend), but pre-shared keys.  A handshake
+   that needs no signature is served; one that does fails as it did, and a
+   server that could never serve anyone is still refused.  */
+static void
+test_server_without_signature_schemes (void)
+{
+  static const uint16_t none[] = { 0xfe00 };	/* A scheme nobody has.  */
+  struct lookup lk = { 1000000 + 5000, 1000000, "server", GQ_TLS_AES_128_GCM_SHA256, 1 };
+  gq_tls *t = NULL;
+  gq_tls_server_config cfg;
+  gq_tls_sink sink;
 
   /* With no way to resume, such a server could serve no one.  */
   t = NULL;
@@ -344,6 +359,16 @@ test_server_on_rfc_client_hello (void)
   struct types ty;
   const uint8_t *p;
   size_t l;
+
+  /* The FIPS profile cannot go on from this ClientHello (tst-retry.h); its
+     resumption is checked by test-tls-server.  */
+  if (tst_fips ())
+    {
+      CHECK_EQ (run_server (&lk, ch, n, &lg, NULL, 0, NULL), GQ_OK);
+      CHECK (tst_is_retry_for_p256 (lg.sent[GQ_LEVEL_INITIAL],
+                                    lg.sent_len[GQ_LEVEL_INITIAL]));
+      return;
+    }
 
   /* The binder verifies against the RFC's own value: the server accepts
      the PSK, answers with a ServerHello selecting it, and sends only
@@ -462,6 +487,7 @@ main (void)
   CHECK_EQ (gq_crypto_start (GQ_CRYPTO_DEFAULT), GQ_OK);
   test_rfc8448_key_schedule ();
   test_server_on_rfc_client_hello ();
+  test_psk_without_signature_schemes ();
   test_server_without_signature_schemes ();
   test_session_storage ();
   TST_DONE ();

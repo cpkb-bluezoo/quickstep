@@ -485,11 +485,12 @@ typedef struct gq_tls_ech_key
 
 /* Make an ECH key for a server: a key pair for DHKEM(X25519), and an
    ECHConfig that offers it with HKDF-SHA256 and each of AES-128-GCM,
-   AES-256-GCM and ChaCha20-Poly1305.  CONFIG_ID is what clients name it by;
-   PUBLIC_NAME is the host name the outer ClientHello shows and a client
-   checks the certificate for when ECH is not accepted (it has to be a host
-   name, RFC 9849 section 6.1.7); MAX_NAME_LENGTH is the longest server name
-   the server has, which clients pad to.  *CONFIG_LEN and *PRIVATE_KEY_LEN are
+   AES-256-GCM and ChaCha20-Poly1305 (the last not in the FIPS profile).
+   CONFIG_ID is what clients name it by; PUBLIC_NAME is the host name the
+   outer ClientHello shows and a client checks the certificate for when ECH is
+   not accepted (it has to be a host name, RFC 9849 section 6.1.7);
+   MAX_NAME_LENGTH is the longest server name the server has, which clients
+   pad to.  *CONFIG_LEN and *PRIVATE_KEY_LEN are
    the sizes of the buffers on entry and what was written on return.
    GQ_ERR_INVAL for a name that will not do, GQ_ERR_BUFSIZE for a buffer that
    is short.  To publish the config an ECHConfigList is needed, a vector of

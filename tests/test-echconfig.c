@@ -130,6 +130,7 @@ test_usable (void)
   static const uint16_t sha512[] = { 3, 1 };		/* HKDF-SHA512.  */
   static const uint16_t exportonly[] = { 1, 0xffff };
   static const uint16_t mixed[] = { 3, 1, 0x0002, 3 };
+  static const uint16_t mixed_aes[] = { 3, 1, 0x0002, 2 };
   uint8_t b[300];
   gq_ech_config c;
   gq_slice s;
@@ -164,9 +165,14 @@ test_usable (void)
   s = mk (b, sizeof b, 1, 0x20, 32, exportonly, 1, "a.example", NULL, 0);
   CHECK_EQ (gq_ech_config_parse (s, &c), GQ_OK);
   CHECK (!gqi_ech_config_usable (&c));
-  s = mk (b, sizeof b, 1, 0x20, 32, mixed, 2, "a.example", NULL, 0);
+  s = mk (b, sizeof b, 1, 0x20, 32, mixed_aes, 2, "a.example", NULL, 0);
   CHECK_EQ (gq_ech_config_parse (s, &c), GQ_OK);
   CHECK (gqi_ech_config_usable (&c));
+  /* The one of these we have is ChaCha20-Poly1305, which the FIPS profile
+     does not.  */
+  s = mk (b, sizeof b, 1, 0x20, 32, mixed, 2, "a.example", NULL, 0);
+  CHECK_EQ (gq_ech_config_parse (s, &c), GQ_OK);
+  CHECK (gqi_ech_config_usable (&c) == !tst_fips ());
 
   /* A public name that is not one, or looks like an address.  */
   s = mk (b, sizeof b, 1, 0x20, 32, good, 1, "10.0.0.1", NULL, 0);
@@ -210,7 +216,8 @@ test_choose (void)
   s = mk (b, sizeof b, 1, 0x20, 32, no128, 3, "a.example", NULL, 0);
   CHECK_EQ (gq_ech_config_parse (s, &c), GQ_OK);
   CHECK_EQ (gqi_ech_choose_suite (&c, &kdf, &aead), GQ_OK);
-  CHECK_EQ (kdf, 1); CHECK_EQ (aead, 3);		/* ChaCha20 before AES-256.  */
+  /* ChaCha20 before AES-256, where there is ChaCha20.  */
+  CHECK_EQ (kdf, 1); CHECK_EQ (aead, tst_fips () ? 2 : 3);
   s = mk (b, sizeof b, 1, 0x20, 32, only384, 3, "a.example", NULL, 0);
   CHECK_EQ (gq_ech_config_parse (s, &c), GQ_OK);
   CHECK_EQ (gqi_ech_choose_suite (&c, &kdf, &aead), GQ_OK);
@@ -243,7 +250,7 @@ test_select (void)
   static const uint16_t chacha[] = { 1, 3 };
   static const uint16_t sha512[] = { 3, 1 };
   static const uint8_t foreign[] = { 0xfe, 0x0e, 0, 2, 9, 9 };
-  uint8_t b1[300], b2[300], b3[300], b4[300], l[1500];
+  uint8_t b1[300], b2[300], b3[300], b4[300], b5[300], l[1500];
   unsigned mand[] = { 0x8000 };
   gq_slice cfgs[4], list;
   gq_ech_config c;
@@ -271,15 +278,21 @@ test_select (void)
     for (i = 0; i < 4; i++)
       more[i] = cfgs[i];
     more[4] = mk (b4, sizeof b4, 4, 0x20, 32, chacha, 1, "c.example", NULL, 0);
-    more[5] = more[4];
+    /* The FIPS profile has no ChaCha20, so it passes that one over and
+       takes the next.  */
+    more[5] = tst_fips ()
+      ? mk (b5, sizeof b5, 5, 0x20, 32, good, 1, "d.example", NULL, 0)
+      : more[4];
     list = list_of (l, sizeof l, more, 6);
     CHECK_EQ (gqi_ech_select (list, &c, &kdf, &aead), GQ_OK);
-    CHECK_EQ (c.config_id, 4);
-    CHECK_EQ (kdf, 1); CHECK_EQ (aead, 3);
-    CHECK (memcmp (c.public_name.data, "c.example", 9) == 0);
+    i = tst_fips () ? 5 : 4;
+    CHECK_EQ (c.config_id, i);
+    CHECK_EQ (kdf, 1); CHECK_EQ (aead, tst_fips () ? 1 : 3);
+    CHECK (memcmp (c.public_name.data,
+                   tst_fips () ? "d.example" : "c.example", 9) == 0);
     /* The config is the bytes as they were, which HPKE takes as its info.  */
-    CHECK_EQ (c.raw.len, more[4].len);
-    CHECK (memcmp (c.raw.data, more[4].data, c.raw.len) == 0);
+    CHECK_EQ (c.raw.len, more[i].len);
+    CHECK (memcmp (c.raw.data, more[i].data, c.raw.len) == 0);
   }
 
   /* A malformed list is not the same as one with nothing in it.  */
@@ -327,13 +340,15 @@ test_keygen (void)
   CHECK_EQ (c.public_name.len, strlen ("public.example"));
   CHECK (memcmp (c.public_name.data, "public.example", c.public_name.len) == 0);
   CHECK_EQ (c.public_key.len, 32);
-  /* Every suite the library has with SHA-256.  */
+  /* Every suite the library has with SHA-256: in the FIPS profile that is
+     no ChaCha20-Poly1305.  */
   CHECK (gq_ech_config_has_suite (&c, GQI_HPKE_KDF_SHA256,
                                   GQI_HPKE_AEAD_AES_128_GCM));
   CHECK (gq_ech_config_has_suite (&c, GQI_HPKE_KDF_SHA256,
                                   GQI_HPKE_AEAD_AES_256_GCM));
   CHECK (gq_ech_config_has_suite (&c, GQI_HPKE_KDF_SHA256,
-                                  GQI_HPKE_AEAD_CHACHA20_POLY1305));
+                                  GQI_HPKE_AEAD_CHACHA20_POLY1305)
+         == !tst_fips ());
   CHECK (gqi_ech_config_usable (&c));
   /* A client takes it.  */
   cfgs[0] = (gq_slice) { cfg, cl };

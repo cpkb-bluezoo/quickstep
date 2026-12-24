@@ -29,6 +29,7 @@
 #include <quickstep/keysched.h>
 
 #include "tst-util.h"
+#include "tst-retry.h"
 #include "vectors-resume.h"
 
 /* ---- Replay cache ---- */
@@ -326,6 +327,18 @@ test_server_on_rfc_early_data (void)
   uint8_t sec[32];
 
   CHECK_EQ (gq_replay_cache_new (&e.cache, 16), GQ_OK);
+
+  /* The FIPS profile cannot go on from this ClientHello (tst-retry.h): no
+     early data comes of it.  Its 0-RTT is checked by test-conn.  */
+  if (tst_fips ())
+    {
+      CHECK_EQ (run_server (&e, ch, n, &lg, 1024, 1, NULL), GQ_OK);
+      CHECK (tst_is_retry_for_p256 (lg.sent[GQ_LEVEL_INITIAL],
+                                    lg.sent_len[GQ_LEVEL_INITIAL]));
+      CHECK (find_secret (&lg, GQ_LEVEL_EARLY, GQ_DIR_READ) == NULL);
+      gq_replay_cache_free (e.cache);
+      return;
+    }
 
   /* Accepted: the early read key is exactly the RFC's client early
      traffic secret, EncryptedExtensions carries early_data, and the

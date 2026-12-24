@@ -303,11 +303,11 @@ the header's wording is what keeps another backend from doing the same.
 With @option{--with-crypto=awslc} nothing but AWS-LC is linked: neither
 libgcrypt nor GnuTLS.  The two options are independent, so libgcrypt with
 AWS-LC's certificates and AWS-LC with GnuTLS's work as well.  The library
-needs AWS-LC 1.50 or later (ML-KEM and ML-DSA are in it), which
-@command{configure} checks by what the headers declare, and so refuses an
-OpenSSL, whose @file{libcrypto.pc} has the same name.  Build AWS-LC from its
-source with CMake, Perl and Go, install it in a prefix of its own, and point
-@command{pkg-config} at it:
+needs AWS-LC 1.50 or later, or its FIPS 4.x branch (ML-KEM and ML-DSA are
+in both), which @command{configure} checks by what the headers declare, and
+so refuses an OpenSSL, whose @file{libcrypto.pc} has the same name.  Build
+AWS-LC from its source with CMake, Perl and Go, install it in a prefix of its
+own, and point @command{pkg-config} at it:
 
 @example
 cmake -S aws-lc -B build -DCMAKE_INSTALL_PREFIX=$HOME/awslc
@@ -325,10 +325,11 @@ and @code{GQ_ERR_NOT_STARTED} is never returned.
 
 @item
 The FIPS profile is that of the build, not of a call: a FIPS build of AWS-LC
-(@option{-DFIPS=1}, shared) runs it, whichever profile is asked for, and any
-other build refuses it with @code{GQ_ERR_UNSUPPORTED}.  Its FIPS module still
-runs ChaCha20-Poly1305, X25519 and Ed25519, so it is the library's policy
-that leaves them out (@pxref{Security policy}).
+(@option{-DFIPS=1}) runs it, whichever profile is asked for, and any other
+build refuses it with @code{GQ_ERR_UNSUPPORTED}.  Its FIPS module still runs
+ChaCha20-Poly1305, X25519 and Ed25519, so it is the library's policy that
+leaves them out (@pxref{Security policy}).  See ``FIPS builds of AWS-LC''
+below.
 
 @item
 ML-DSA signatures are hedged: AWS-LC draws the randomness itself, so a
@@ -349,6 +350,42 @@ has its common name used, as with GnuTLS.  Both are pinned by
 The tests and programs that make certificates use GnuTLS, even when the
 library does not link it, so building them still needs GnuTLS.
 @end itemize
+
+@subheading FIPS builds of AWS-LC
+@cindex FIPS
+
+A mainline release built with @option{-DFIPS=1} is in FIPS mode but has no
+certificate.  The FIPS 140-3 certificates are for the validated branches, one
+for each version of the module.  The 4.x one is the branch
+@code{fips-2025-09-12-lts}, and the file
+@file{crypto/fipsmodule/FIPS.md} there gives its certificates (#5595 for the
+shared library, #5596 for the static one) and says that they cover later
+releases on the branch, such as 4.3.0.  A certificate is for the platforms,
+and the way of building, that its security policy states, and whether a build
+falls under it is for that document to say.  To build the branch (a static
+library, which AWS-LC supports on Linux):
+
+@example
+git clone -b fips-2025-09-12-lts https://github.com/aws/aws-lc
+cmake -S aws-lc -B build -DFIPS=1 -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_INSTALL_PREFIX=$HOME/awslc-fips
+cmake --build build && cmake --install build
+PKG_CONFIG_PATH=$HOME/awslc-fips/lib/pkgconfig \
+  ./configure --with-crypto=awslc
+@end example
+
+@command{make check} runs the whole suite against a FIPS build, in the FIPS
+profile: where a test would use ChaCha20-Poly1305, X25519 or Ed25519 it
+checks that the library refuses it, or uses an approved algorithm in its
+place.  Against a build that is not a FIPS one @file{test-fips} skips the
+rest of itself, as it does with GnuTLS's certificates and a GnuTLS that is
+not in FIPS mode; set @env{GQ_EXPECT_FIPS} to make that a failure.
+
+With @option{--with-x509=gnutls} and a FIPS build of AWS-LC, asking for the
+FIPS profile is refused unless GnuTLS is in FIPS mode too.  Asking for the
+default still gets the FIPS profile, since that is what AWS-LC runs, and the
+certificate checks are then made outside FIPS mode.  Use AWS-LC's
+certificates, which are the default with it, to have both inside.
 
 @subheading Adding a backend
 
@@ -1133,7 +1170,8 @@ makes.
 Set @code{ech_config_list} and its length in @code{gq_tls_config}.  The
 first configuration in the list that the library can use is taken: HPKE
 with DHKEM(X25519) or DHKEM(P-256), a cipher suite of HKDF-SHA256 or
-HKDF-SHA384 with AES-GCM or ChaCha20-Poly1305, a @code{public_name} that is
+HKDF-SHA384 with AES-GCM or ChaCha20-Poly1305 (the latter not in the FIPS
+profile), a @code{public_name} that is
 a host name (and cannot be read as an IPv4 address, RFC 9849 section 6.1.7),
 and no mandatory extension.  A list that is not one is
 @code{GQ_ERR_ENCODING}.  A list with nothing usable offers no ECH, unless
@@ -1177,8 +1215,9 @@ they are not to be believed otherwise, and the function says
 ECHConfig for it, with the @code{config_id} clients are to name it by, the
 @code{public_name}, and the @code{maximum_name_length} clients pad to.  The
 config offers HKDF-SHA256 with each of AES-128-GCM, AES-256-GCM and
-ChaCha20-Poly1305.  The application keeps the private key, and publishes the
-config in an ECHConfigList, which a client gets from DNS.  Any other ECHConfig
+ChaCha20-Poly1305 (not the last in the FIPS profile).  The application keeps
+the private key, and publishes the config in an ECHConfigList, which a client
+gets from DNS.  Any other ECHConfig
 with a KEM and a suite the library has works too, and its private key,
 as the raw bytes HPKE has them (RFC 9180), goes with it.
 
@@ -1643,13 +1682,23 @@ since the certificate checks are its; nothing is started then, and the
 application can still ask for the default.
 
 With AWS-LC the profile is a property of how the library was built: a FIPS
-build (@option{-DFIPS=1}, a shared library) is in FIPS mode from the start
-and the library runs the FIPS profile on it; any other build returns
+build (@option{-DFIPS=1}, @pxref{Crypto backends}) is in FIPS mode from the
+start and the library runs the FIPS profile on it; any other build returns
 @code{GQ_ERR_UNSUPPORTED} for it, before anything is done.  The FIPS module of
 AWS-LC runs the algorithms listed above as non-approved services instead of
 refusing them, so it is the policy that does.  With such a build the QUIC
 interoperability smoke cases pass but for the two that ask for ChaCha20 or
 X25519.
+
+Encrypted Client Hello is not held to all of the profile.  Its HPKE cipher is
+never ChaCha20-Poly1305 there, but its key exchange is still DHKEM(X25519) for
+a configuration that names it, @code{gq_tls_ech_keygen} makes such a key and
+no other, and the decoy of @code{ech_grease} is an X25519 share.  AWS-LC
+does all of that, as a non-approved service.  libgcrypt in FIPS mode refuses
+it: @code{gq_tls_ech_keygen} fails, and a client with @code{ech_grease} or
+with such a configuration cannot start.  An application that must use approved
+algorithms only, or runs libgcrypt in FIPS mode, should leave
+@code{ech_grease} off and not use X25519 for ECH.
 
 Two things the FIPS profile is not.  It is not a claim of compliance: it
 makes the library use libgcrypt's FIPS mode and nothing it refuses, and

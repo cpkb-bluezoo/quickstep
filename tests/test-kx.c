@@ -47,6 +47,15 @@ static const size_t sizes[][3] = {
   { 800, 768, 32 }, { 1184, 1088, 32 }, { 1568, 1568, 32 }
 };
 
+/* Whether GROUP is one the profile running does not have: the FIPS profile
+   has no X25519, alone or in the hybrid.  */
+static int
+absent (unsigned group)
+{
+  return tst_fips () && (group == GQ_GROUP_X25519
+                         || group == GQ_GROUP_X25519_MLKEM768);
+}
+
 static void
 test_roundtrip (void)
 {
@@ -59,6 +68,14 @@ test_roundtrip (void)
       uint8_t server[GQ_KX_SHARE_MAX], ss[GQ_KX_SHARED_MAX], cs[GQ_KX_SHARED_MAX];
       size_t slen, sslen, cslen;
 
+      if (absent (g))
+        {
+          CHECK_EQ (gq_kx_client_share_len (g), 0);
+          CHECK_EQ (gq_kx_server_share_len (g), 0);
+          CHECK_EQ (gq_kx_shared_len (g), 0);
+          CHECK_EQ (gq_kx_generate (g, &key), GQ_ERR_UNSUPPORTED);
+          continue;
+        }
       CHECK_EQ (gq_kx_client_share_len (g), sizes[i][0]);
       CHECK_EQ (gq_kx_server_share_len (g), sizes[i][1]);
       CHECK_EQ (gq_kx_shared_len (g), sizes[i][2]);
@@ -103,6 +120,8 @@ test_x25519_kat (void)
   uint8_t peer[32], out[GQ_KX_SHARED_MAX];
   size_t n;
 
+  if (absent (GQ_GROUP_X25519))
+    return;
   memset (&key, 0, sizeof key);
   key.group = GQ_GROUP_X25519;
   tst_unhex ("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a",
@@ -134,6 +153,8 @@ check_hybrid_order (unsigned hybrid, unsigned classical, size_t ec_pub,
   const uint8_t *ec_share = pq_first ? server + pq_ct : server;
   const uint8_t *ec_part = pq_first ? ss + 32 : ss;
 
+  if (absent (hybrid))
+    return;
   CHECK_EQ (gq_kx_generate (hybrid, &key), GQ_OK);
   CHECK_EQ (gq_kx_respond (hybrid, key.share, key.share_len, server,
                            sizeof server, &slen, ss, sizeof ss, &sslen),
@@ -182,6 +203,8 @@ check_hybrid_kat (unsigned group, const char *const *scalar,
   uint8_t out[GQ_KX_SHARED_MAX];
   size_t scalar_len, dk_len, share_len, want_len, n;
 
+  if (absent (group))
+    return;
   memset (&key, 0, sizeof key);
   key.group = (uint16_t) group;
   scalar_len = tst_unhex_parts (scalar, key.secret, sizeof key.secret);
@@ -508,15 +531,18 @@ test_errors (void)
   /* Wrong share sizes.  */
   memset (share, 1, sizeof share);
   CHECK_EQ (gq_kx_respond (GQ_GROUP_X25519, share, 31, server, sizeof server,
-                           &n, ss, sizeof ss, &m), GQ_ERR_ENCODING);
+                           &n, ss, sizeof ss, &m),
+            absent (GQ_GROUP_X25519) ? GQ_ERR_UNSUPPORTED : GQ_ERR_ENCODING);
   CHECK_EQ (gq_kx_respond (GQ_GROUP_X25519_MLKEM768, share, 32, server,
                            sizeof server, &n, ss, sizeof ss, &m),
-            GQ_ERR_ENCODING);
+            absent (GQ_GROUP_X25519_MLKEM768) ? GQ_ERR_UNSUPPORTED
+            : GQ_ERR_ENCODING);
 
   /* Low-order X25519 points produce an all-zero secret: refused.  */
   memset (share, 0, 32);
   CHECK_EQ (gq_kx_respond (GQ_GROUP_X25519, share, 32, server, sizeof server,
-                           &n, ss, sizeof ss, &m), GQ_ERR_CRYPTO);
+                           &n, ss, sizeof ss, &m),
+            absent (GQ_GROUP_X25519) ? GQ_ERR_UNSUPPORTED : GQ_ERR_CRYPTO);
 
   /* Off-curve NIST points are refused.  */
   memset (share, 0, 65);
@@ -587,16 +613,16 @@ test_ephemeral_keys_not_strongest (void)
   CHECK_EQ (after, before);
 }
 
-/* The classical half of a hybrid key is a key of its own group: the plain
-   share a client sends beside the hybrid one need not be another key (the
-   hybrid draft allows the reuse).  */
+/* The X25519 hybrid gives an X25519 key.  */
 static void
-test_classical_of (void)
+test_classical_of_x25519 (void)
 {
   static gq_kx_key hy, plain, other;
   uint8_t server[GQ_KX_SHARE_MAX], ss[GQ_KX_SHARED_MAX], cs[GQ_KX_SHARED_MAX];
   size_t slen, sslen, cslen;
 
+  if (absent (GQ_GROUP_X25519_MLKEM768))
+    return;
   CHECK_EQ (gq_kx_generate (GQ_GROUP_X25519_MLKEM768, &hy), GQ_OK);
   CHECK_EQ (gq_kx_classical_of (&hy, GQ_GROUP_X25519, &plain), GQ_OK);
   CHECK_EQ (plain.group, GQ_GROUP_X25519);
@@ -617,6 +643,19 @@ test_classical_of (void)
   CHECK_EQ (gq_kx_classical_of (&hy, GQ_GROUP_X25519_MLKEM768, &other),
             GQ_ERR_UNSUPPORTED);
   gq_kx_key_wipe (&hy);
+  gq_kx_key_wipe (&plain);
+}
+
+/* The classical half of a hybrid key is a key of its own group: the plain
+   share a client sends beside the hybrid one need not be another key (the
+   hybrid draft allows the reuse).  */
+static void
+test_classical_of (void)
+{
+  static gq_kx_key hy, plain, other;
+  uint8_t server[GQ_KX_SHARE_MAX], ss[GQ_KX_SHARED_MAX], cs[GQ_KX_SHARED_MAX];
+  size_t slen, sslen, cslen;
+
   CHECK_EQ (gq_kx_generate (GQ_GROUP_SECP256R1_MLKEM768, &hy), GQ_OK);
   CHECK_EQ (gq_kx_classical_of (&hy, GQ_GROUP_SECP256R1, &plain), GQ_OK);
   CHECK_EQ (plain.share_len, 65);
@@ -642,6 +681,7 @@ int
 main (void)
 {
   tst_start ();
+  test_classical_of_x25519 ();
   test_classical_of ();
   test_roundtrip ();
   test_x25519_kat ();

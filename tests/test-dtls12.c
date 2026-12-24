@@ -676,6 +676,7 @@ static const uint16_t g_both_x[] = { GQ_GROUP_X25519, GQ_GROUP_SECP256R1 };
 static void
 test_groups (void)
 {
+  const unsigned x = tst_fips () ? GQ_GROUP_SECP256R1 : GQ_GROUP_X25519;
   struct opts o;
   struct net *n;
   gq_ticket_keys *keys;
@@ -690,14 +691,16 @@ test_groups (void)
   CHECK_EQ (n->s[1].info.group, GQ_GROUP_SECP256R1);
   net_free (n);
 
-  /* A client that only does x25519 gets it, with and without a cookie.  */
+  /* A client that only does x25519 gets it, with and without a cookie.
+     In the FIPS profile there is none: a list of x25519 alone is ignored, and
+     the defaults apply.  */
   o.cgroups = g_x25519;
   o.n_cgroups = 1;
   n = net_new (&o);
   CHECK (handshake (n, 20000));
   expect_ok (n);
-  CHECK_EQ (n->s[0].info.group, GQ_GROUP_X25519);
-  CHECK_EQ (n->s[1].info.group, GQ_GROUP_X25519);
+  CHECK_EQ (n->s[0].info.group, x);
+  CHECK_EQ (n->s[1].info.group, x);
   exchange (n, 3, 1);
   net_free (n);
   o.cookie = 1;
@@ -707,8 +710,8 @@ test_groups (void)
   run (n, 20000);
   CHECK_EQ (n->replies, 1);
   expect_ok (n);
-  CHECK_EQ (n->s[0].info.group, GQ_GROUP_X25519);
-  CHECK_EQ (n->s[1].info.group, GQ_GROUP_X25519);
+  CHECK_EQ (n->s[0].info.group, x);
+  CHECK_EQ (n->s[1].info.group, x);
   net_free (n);
 
   /* The server's preference decides.  */
@@ -718,8 +721,8 @@ test_groups (void)
   n = net_new (&o);
   CHECK (handshake (n, 20000));
   expect_ok (n);
-  CHECK_EQ (n->s[0].info.group, GQ_GROUP_X25519);
-  CHECK_EQ (n->s[1].info.group, GQ_GROUP_X25519);
+  CHECK_EQ (n->s[0].info.group, x);
+  CHECK_EQ (n->s[1].info.group, x);
   net_free (n);
 
   /* Nothing in common: handshake_failure from the server.  */
@@ -728,10 +731,18 @@ test_groups (void)
   o.sgroups = g_x25519;
   o.n_sgroups = 1;
   n = net_new (&o);
-  CHECK (!handshake (n, 30000));
-  run (n, 30000);
-  CHECK_EQ (n->s[1].closed, 1);
-  CHECK_EQ (n->s[1].close_alert, 40);
+  if (tst_fips ())		/* The server's defaults apply.  */
+    {
+      CHECK (handshake (n, 30000));
+      CHECK_EQ (n->s[1].info.group, GQ_GROUP_SECP256R1);
+    }
+  else
+    {
+      CHECK (!handshake (n, 30000));
+      run (n, 30000);
+      CHECK_EQ (n->s[1].closed, 1);
+      CHECK_EQ (n->s[1].close_alert, 40);
+    }
   net_free (n);
 
   /* Resumption needs no key exchange: no group on either end, whatever
@@ -923,6 +934,10 @@ test_handshakes (void)
       struct opts o;
       struct net *n;
 
+      /* No Ed25519 and no ChaCha20-Poly1305 in the FIPS profile.  */
+      if (tst_fips () && (cases[i].rsa == 2 || cases[i].s == ecdsachacha
+                          || cases[i].s == rsachacha))
+        continue;
       memset (&o, 0, sizeof o);
       o.csuites = cases[i].s;
       o.n_csuites = cases[i].s ? 1 : 0;

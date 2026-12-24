@@ -203,6 +203,13 @@ test_chacha_short (void)
   CHECK_EQ (hdr, 4);
   CHECK (memcmp (pkt, hdr_want, 4) == 0);
   pkt[hdr] = 0x01;		/* A single PING frame.  */
+  if (tst_fips ())
+    {
+      CHECK_EQ (gq_packet_seal (&k, full, pkt, 1, 3, 1, sizeof pkt, &out),
+                GQ_ERR_UNSUPPORTED);
+      gq_packet_keys_wipe (&k);
+      return;
+    }
   CHECK_EQ (gq_packet_seal (&k, full, pkt, 1, 3, 1, sizeof pkt, &out), GQ_OK);
   CHECK_EQ (out, want_len);
   CHECK (memcmp (pkt, want, want_len) == 0);
@@ -332,9 +339,9 @@ test_no_setup_per_packet (void)
   static const enum gq_aead algs[3] = { GQ_AEAD_AES_128_GCM,
                                         GQ_AEAD_AES_256_GCM,
                                         GQ_AEAD_CHACHA20_POLY1305 };
-  int a;
+  int a, na = tst_fips () ? 2 : 3;	/* No ChaCha20-Poly1305 in FIPS.  */
 
-  for (a = 0; a < 3; a++)
+  for (a = 0; a < na; a++)
     {
       gq_packet_keys k, k2;
       uint8_t next[48];
@@ -370,9 +377,9 @@ test_prepared_and_plain_agree (void)
   static const enum gq_aead algs[3] = { GQ_AEAD_AES_128_GCM,
                                         GQ_AEAD_AES_256_GCM,
                                         GQ_AEAD_CHACHA20_POLY1305 };
-  int a;
+  int a, na = tst_fips () ? 2 : 3;	/* No ChaCha20-Poly1305 in FIPS.  */
 
-  for (a = 0; a < 3; a++)
+  for (a = 0; a < na; a++)
     {
       gq_packet_keys plain, fast;
       size_t secret_len = gq_hash_size (gq_aead_hash (algs[a]));

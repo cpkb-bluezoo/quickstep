@@ -80,7 +80,17 @@ test_rfc8448_flow (void)
   hexbuf (T8448_CLIENT_X25519_PRIV, cpriv, 32);
   memcpy (ck.secret, cpriv, 32);
   hexbuf (T8448_SERVER_X25519_PUB, spub, 32);
-  CHECK_EQ (gq_kx_complete (&ck, spub, 32, shared, sizeof shared, &sl), GQ_OK);
+  if (tst_fips ())
+    {
+      /* The FIPS profile has no X25519; the schedule below is run from the
+         secret the trace gives.  */
+      CHECK_EQ (gq_kx_complete (&ck, spub, 32, shared, sizeof shared, &sl),
+                GQ_ERR_UNSUPPORTED);
+      sl = tst_unhex (T8448_SHARED_SECRET, shared, sizeof shared);
+    }
+  else
+    CHECK_EQ (gq_kx_complete (&ck, spub, 32, shared, sizeof shared, &sl),
+              GQ_OK);
   CHECK (tst_eq_hex (shared, sl, T8448_SHARED_SECRET));
 
   /* Transcript hashes computed from the messages match the trace.  */

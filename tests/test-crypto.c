@@ -65,9 +65,15 @@ test_hp_masks (void)
   tst_unhex ("25a282b9e82f06f21f488917a4fc8f1b73573685608597d0efcb076b0ab7a7a4",
              hp, sizeof hp);
   tst_unhex ("5e5cd55c41f69080575d7999c25a5bfb", sample, sizeof sample);
-  CHECK_EQ (gq_hp_mask (GQ_AEAD_CHACHA20_POLY1305, hp, 32, sample, mask),
-            GQ_OK);
-  CHECK (tst_eq_hex (mask, 5, "aefefe7d03"));
+  if (tst_fips ())
+    CHECK_EQ (gq_hp_mask (GQ_AEAD_CHACHA20_POLY1305, hp, 32, sample, mask),
+              GQ_ERR_UNSUPPORTED);
+  else
+    {
+      CHECK_EQ (gq_hp_mask (GQ_AEAD_CHACHA20_POLY1305, hp, 32, sample, mask),
+                GQ_OK);
+      CHECK (tst_eq_hex (mask, 5, "aefefe7d03"));
+    }
 }
 
 static void
@@ -325,7 +331,8 @@ main (void)
   test_cmac_rfc4493 ();
   test_aead (GQ_AEAD_AES_128_GCM);
   test_aead (GQ_AEAD_AES_256_GCM);
-  test_aead (GQ_AEAD_CHACHA20_POLY1305);
+  if (!tst_fips ())		/* test-fips checks that it is refused.  */
+    test_aead (GQ_AEAD_CHACHA20_POLY1305);
   test_misc ();
   test_no_entropy_poll_per_hmac ();
   TST_DONE ();

@@ -242,13 +242,14 @@ test_protected_rules (void)
   uint8_t *p;
   struct got g;
   int i;
+  /* Another cipher keyed from 32 bytes where there is no ChaCha.  */
+  enum gq_aead aead = tst_fips () ? GQ_AEAD_AES_128_GCM
+                                  : GQ_AEAD_CHACHA20_POLY1305;
 
   gq_record_init (&w);
   gq_record_init (&r);
-  CHECK_EQ (gq_record_set_keys (&w, GQ_DIR_WRITE, GQ_AEAD_CHACHA20_POLY1305,
-                                secret, 32), GQ_OK);
-  CHECK_EQ (gq_record_set_keys (&r, GQ_DIR_READ, GQ_AEAD_CHACHA20_POLY1305,
-                                secret, 32), GQ_OK);
+  CHECK_EQ (gq_record_set_keys (&w, GQ_DIR_WRITE, aead, secret, 32), GQ_OK);
+  CHECK_EQ (gq_record_set_keys (&r, GQ_DIR_READ, aead, secret, 32), GQ_OK);
   CHECK_EQ (gq_record_set_keys (&r, GQ_DIR_READ, GQ_AEAD_AES_128_GCM, secret,
                                 31), GQ_ERR_INVAL);
 
@@ -294,8 +295,7 @@ test_protected_rules (void)
   CHECK_EQ (g.lens[0], GQ_REC_MAX_PLAINTEXT);
 
   /* A new key resets the sequence number.  */
-  CHECK_EQ (gq_record_set_keys (&w, GQ_DIR_WRITE, GQ_AEAD_CHACHA20_POLY1305,
-                                secret, 32), GQ_OK);
+  CHECK_EQ (gq_record_set_keys (&w, GQ_DIR_WRITE, aead, secret, 32), GQ_OK);
   CHECK_EQ (gq_record_write_seq (&w), 0);
 
   /* Sequence limit.  */
@@ -525,11 +525,11 @@ test_no_setup_per_record (void)
                                         GQ_AEAD_CHACHA20_POLY1305 };
   static uint8_t out[GQ_REC_MAX_RECORD], pt[1000];
   static struct got g;
-  int a, i;
+  int a, i, na = tst_fips () ? 2 : 3;	/* No ChaCha20-Poly1305 in FIPS.  */
 
   for (i = 0; i < (int) sizeof pt; i++)
     pt[i] = (uint8_t) (i * 3);
-  for (a = 0; a < 3; a++)
+  for (a = 0; a < na; a++)
     {
       uint8_t secret[48];
       size_t hl = gq_hash_size (gq_aead_hash (algs[a])), n, l;

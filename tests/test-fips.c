@@ -91,13 +91,15 @@ main (void)
       CHECK_EQ (gq_crypto_active_profile (), GQ_CRYPTO_NONE);
       CHECK_EQ (gq_random (buf, sizeof buf), GQ_ERR_NOT_STARTED);
 #else
-      /* AWS-LC needs no start: it runs, in the profile of its build.  */
-      CHECK_EQ (gq_crypto_active_profile (), GQ_CRYPTO_DEFAULT);
+      /* AWS-LC needs no start: it runs, in the profile of its build, which
+         for a FIPS build is the FIPS one whatever GnuTLS does.  */
+      CHECK (gq_crypto_active_profile () != GQ_CRYPTO_NONE);
       CHECK_EQ (gq_random (buf, sizeof buf), GQ_OK);
 #endif
       CHECK_EQ (gq_crypto_start (GQ_CRYPTO_DEFAULT), GQ_OK);
       CHECK (gq_policy_allows_suite (GQ_TLS_1_3,
-                                     GQ_TLS_CHACHA20_POLY1305_SHA256));
+                                     GQ_TLS_CHACHA20_POLY1305_SHA256)
+             == !tst_fips ());
       if (tst_failures)
         return 1;
       fprintf (stderr, "test-fips: GnuTLS is not in FIPS mode\n");

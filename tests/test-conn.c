@@ -3185,17 +3185,19 @@ test_initial_rtt (void)
 /* Handshakes under the interop runner's handshake loss: 30% of datagrams,
    in runs of 3, with 15 ms each way.  Both ends assume 100 ms until they
    measure a round trip, and the client's ClientHello fits in one datagram
-   (X25519 only), as the runner's endpoint does.  Nearly all of them must be
+   (X25519 only, as the runner's endpoint does; P-256 only in the FIPS
+   profile, which has no X25519).  Nearly all of them must be
    done within 5 seconds, which is how long some servers keep a half-open
    handshake before a late retransmission starts another.  The seeds are
    fixed, so the counts are the same on every run.  */
 static void
 test_handshake_under_bursty_loss (void)
 {
-  static const uint16_t x25519_only[] = { GQ_GROUP_X25519 };
+  const uint16_t one_group[] = { tst_fips () ? GQ_GROUP_SECP256R1
+                                             : GQ_GROUP_X25519 };
   int i, done = 0, quick = 0;
 
-  g_cgroups = x25519_only;
+  g_cgroups = one_group;
   g_n_cgroups = 1;
   for (i = 0; i < 100; i++)
     {

@@ -502,6 +502,10 @@ test_suites_and_keys (void)
         struct opts o;
         struct pair *p;
 
+        /* No ChaCha20-Poly1305 and no Ed25519 in the FIPS profile.  */
+        if (tst_fips () && (t[i].id == ed || t[i].s == ecdsachacha
+                            || t[i].s == rsachacha))
+          continue;
         memset (&o, 0, sizeof o);
         o.server_id = t[i].id;
         o.csuites = t[i].s;
@@ -780,19 +784,22 @@ test_client_auth (void)
   pair_free (p);
 
   /* An Ed25519 client key, with an Ed25519 and an EC server key.  */
-  o.client_id = &fx_cli_ed;
-  p = pair_new (&o);
-  CHECK_EQ (run (p, 0), GQ_OK);
-  expect_done (p, 0);
-  CHECK_EQ (p->s->info.client_auth_sent, 1);
-  pair_free (p);
-  o.server_id = &fx_ed;
-  p = pair_new (&o);
-  CHECK_EQ (run (p, 3), GQ_OK);
-  expect_done (p, 0);
-  CHECK_EQ (p->s->info.client_auth_sent, 1);
-  pair_free (p);
-  o.server_id = NULL;
+  if (!tst_fips ())
+    {
+      o.client_id = &fx_cli_ed;
+      p = pair_new (&o);
+      CHECK_EQ (run (p, 0), GQ_OK);
+      expect_done (p, 0);
+      CHECK_EQ (p->s->info.client_auth_sent, 1);
+      pair_free (p);
+      o.server_id = &fx_ed;
+      p = pair_new (&o);
+      CHECK_EQ (run (p, 3), GQ_OK);
+      expect_done (p, 0);
+      CHECK_EQ (p->s->info.client_auth_sent, 1);
+      pair_free (p);
+      o.server_id = NULL;
+    }
   o.client_id = &fx_cli_rsa;
 
   /* RSA server certificate and RSA client together.  */
@@ -901,11 +908,14 @@ wrong_group (uint8_t *m, size_t n)
 
   (void) n;
   CHECK (o >= 0);
-  /* The client offers two groups: both become secp384r1, which the
-     engine does not do on TLS 1.2.  */
-  CHECK (m[o + 5] == 4);
+  /* The client offers two groups, or in the FIPS profile P-256 alone: all
+     become secp384r1, which the engine does not do on TLS 1.2.  */
+  CHECK (m[o + 5] == (tst_fips () ? 2 : 4));
   m[o + 6] = 0x00; m[o + 7] = 0x18;
-  m[o + 8] = 0x00; m[o + 9] = 0x18;
+  if (m[o + 5] == 4)
+    {
+      m[o + 8] = 0x00; m[o + 9] = 0x18;
+    }
 }
 static void no_sigs (uint8_t *m, size_t n) { (void) n; rename_ext (m, GQ_EXT_SIGNATURE_ALGORITHMS, 0x777a); }
 static void old_version (uint8_t *m, size_t n) { (void) n; m[4] = 3; m[5] = 2; }
@@ -1254,6 +1264,7 @@ ske_to_p384 (struct item *it)
 static void
 test_groups (void)
 {
+  const unsigned x = tst_fips () ? GQ_GROUP_SECP256R1 : GQ_GROUP_X25519;
   gq_ticket_keys *keys;
   struct opts o;
   struct pair *p;
@@ -1267,20 +1278,22 @@ test_groups (void)
   expect_done_group (p, 0, GQ_GROUP_SECP256R1);
   pair_free (p);
 
-  /* A client that only does x25519 gets it, on every suite family.  */
+  /* A client that only does x25519 gets it, on every suite family.  In the
+     FIPS profile there is no x25519 to get: a list of it alone is ignored,
+     as one of any group TLS 1.2 cannot do, and the defaults apply.  */
   for (k = 0; k < 2; k++)
     {
       o.cgroups = g_x25519;
       o.n_cgroups = 1;
       p = pair_new (&o);
       CHECK_EQ (run (p, chunks[k]), GQ_OK);
-      expect_done_group (p, 0, GQ_GROUP_X25519);
+      expect_done_group (p, 0, x);
       pair_free (p);
     }
   o.server_id = &fx_rsa;
   p = pair_new (&o);
   CHECK_EQ (run (p, 0), GQ_OK);
-  expect_done_group (p, 0, GQ_GROUP_X25519);
+  expect_done_group (p, 0, x);
   pair_free (p);
   o.server_id = NULL;
 
@@ -1291,7 +1304,7 @@ test_groups (void)
   o.n_sgroups = 2;
   p = pair_new (&o);
   CHECK_EQ (run (p, 0), GQ_OK);
-  expect_done_group (p, 0, GQ_GROUP_X25519);
+  expect_done_group (p, 0, x);
   pair_free (p);
   o.cgroups = g_both_x;
   o.sgroups = g_both;
@@ -1309,8 +1322,14 @@ test_groups (void)
   {
     long e = find_ext (p->c->q[0].d, GQ_EXT_SUPPORTED_GROUPS);
 
-    CHECK (e >= 0 && p->c->q[0].d[e + 5] == 4);
-    CHECK (p->c->q[0].d[e + 7] == 0x1d && p->c->q[0].d[e + 9] == 0x17);
+    if (tst_fips ())
+      CHECK (e >= 0 && p->c->q[0].d[e + 5] == 2
+             && p->c->q[0].d[e + 7] == 0x17);
+    else
+      {
+        CHECK (e >= 0 && p->c->q[0].d[e + 5] == 4);
+        CHECK (p->c->q[0].d[e + 7] == 0x1d && p->c->q[0].d[e + 9] == 0x17);
+      }
   }
   pair_free (p);
 
@@ -1321,8 +1340,16 @@ test_groups (void)
   o.sgroups = g_x25519;
   o.n_sgroups = 1;
   p = pair_new (&o);
-  CHECK (run (p, 0) < 0);
-  CHECK_EQ (p->s->alert, GQ_ALERT_HANDSHAKE_FAILURE);
+  if (tst_fips ())		/* The server's defaults apply.  */
+    {
+      CHECK_EQ (run (p, 0), GQ_OK);
+      expect_done_group (p, 0, GQ_GROUP_SECP256R1);
+    }
+  else
+    {
+      CHECK (run (p, 0) < 0);
+      CHECK_EQ (p->s->alert, GQ_ALERT_HANDSHAKE_FAILURE);
+    }
   pair_free (p);
 
   /* Groups TLS 1.2 cannot do are ignored; with none left, the defaults
@@ -1369,8 +1396,13 @@ test_groups (void)
   p = pair_new (&o);
   CHECK_EQ (gq_tls12_start (p->c->t, ENOW (p->c)), GQ_OK);
   no_groups (p->c->q[0].d, p->c->q[0].n);
-  CHECK (deliver (p->c, p->s, 0) < 0);
-  CHECK_EQ (p->s->alert, GQ_ALERT_HANDSHAKE_FAILURE);
+  if (tst_fips ())
+    CHECK_EQ (deliver (p->c, p->s, 0), GQ_OK);
+  else
+    {
+      CHECK (deliver (p->c, p->s, 0) < 0);
+      CHECK_EQ (p->s->alert, GQ_ALERT_HANDSHAKE_FAILURE);
+    }
   pair_free (p);
 
   /* The ticket is for a full handshake with the default groups.  */
@@ -1425,15 +1457,26 @@ test_groups (void)
   memset (&o, 0, sizeof o);
   o.cgroups = g_x25519;
   o.n_cgroups = 1;
-  CHECK_EQ (flight_case (NULL, &o), -1);
-  CHECK_EQ (flight_case (ske_to_p256, &o), GQ_ALERT_ILLEGAL_PARAMETER);
-  CHECK_EQ (flight_case (ske_to_p384, &o), GQ_ALERT_ILLEGAL_PARAMETER);
+  if (!tst_fips ())
+    {
+      CHECK_EQ (flight_case (NULL, &o), -1);
+      CHECK_EQ (flight_case (ske_to_p256, &o), GQ_ALERT_ILLEGAL_PARAMETER);
+      CHECK_EQ (flight_case (ske_to_p384, &o), GQ_ALERT_ILLEGAL_PARAMETER);
+    }
   o.cgroups = g_p256;
   CHECK_EQ (flight_case (ske_to_x25519, &o), GQ_ALERT_ILLEGAL_PARAMETER);
-  /* A group that was offered still has its signature checked.  */
+  if (tst_fips ())
+    {
+      CHECK_EQ (flight_case (NULL, &o), -1);
+      CHECK_EQ (flight_case (ske_to_p384, &o), GQ_ALERT_ILLEGAL_PARAMETER);
+      CHECK_EQ (flight_case (ske_to_p256, &o), GQ_ALERT_DECRYPT_ERROR);
+    }
+  /* A group that was offered still has its signature checked, and one the
+     profile does not have was never offered.  */
   o.cgroups = g_both;
   o.n_cgroups = 2;
-  CHECK_EQ (flight_case (ske_to_x25519, &o), GQ_ALERT_DECRYPT_ERROR);
+  CHECK_EQ (flight_case (ske_to_x25519, &o),
+            tst_fips () ? GQ_ALERT_ILLEGAL_PARAMETER : GQ_ALERT_DECRYPT_ERROR);
 }
 
 /* Replace the server's Certificate and signature by an Ed25519 one (RFC
@@ -1495,7 +1538,7 @@ adopted_case (void (*mut) (struct item *it))
   cp.n_suites = 1;
   cp.sigalgs = sigs;
   cp.n_sigalgs = 2;
-  cp.groups = g_x25519;
+  cp.groups = tst_fips () ? g_p256 : g_x25519;
   cp.n_groups = 1;
   g_client_random = rnd;
   gq_wbuf_init (&w, buf, sizeof buf);
@@ -1508,7 +1551,7 @@ adopted_case (void (*mut) (struct item *it))
   memcpy (p->c->q[0].d, buf, w.len);
   p->c->q[0].n = w.len;
   CHECK_EQ (deliver (p->c, p->s, 0), GQ_OK);
-  CHECK_EQ (ske_group (&p->s->q[0]), GQ_GROUP_X25519);
+  CHECK_EQ (ske_group (&p->s->q[0]), cp.groups[0]);
   if (mut)
     mut (&p->s->q[0]);
   r = deliver (p->s, p->c, 0);
@@ -1523,8 +1566,13 @@ test_adopted_groups (void)
   CHECK_EQ (adopted_case (NULL), -1);
   /* Groups that a combined client could take from a server (secp256r1 and
      secp384r1), but not ones its hello did not list.  */
-  CHECK_EQ (adopted_case (ske_to_p256), GQ_ALERT_ILLEGAL_PARAMETER);
+  CHECK_EQ (adopted_case (tst_fips () ? ske_to_x25519 : ske_to_p256),
+            GQ_ALERT_ILLEGAL_PARAMETER);
   CHECK_EQ (adopted_case (ske_to_p384), GQ_ALERT_ILLEGAL_PARAMETER);
+
+  /* The rest is Ed25519, which the FIPS profile does not have.  */
+  if (tst_fips ())
+    return;
 
   /* A TLS 1.2 server with an Ed25519 certificate signs with it when the
      hello listed the scheme (RFC 8422 section 5.1.3): the combined hello
