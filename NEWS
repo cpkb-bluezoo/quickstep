@@ -2,6 +2,12 @@ quickstep NEWS - history of user-visible changes.
 
 * Noteworthy changes in the next release
 
+** In the FIPS profile ECH no longer uses ChaCha20-Poly1305.  A client that
+picked it from an ECHConfig could not start the handshake, and
+gq_tls_ech_keygen offered it.  It is now passed over like any suite the
+library does not have.  The X25519 key exchange of ECH is unchanged, see the
+manual.
+
 ** A server with no signature scheme can still resume.  gq_tls_server_new
 refused a configuration whose list of signature schemes came out empty, as it
 does in a build with no X.509 backend (--with-x509=no), even for a server that
@@ -19,16 +25,18 @@ ML-KEM, ML-DSA, certificates, keys and chain validation, and is checked by the
 same suite less the two tests that are libgcrypt's own.  Nothing needs
 starting with it, so gq_crypto_start only checks the profile and
 GQ_ERR_NOT_STARTED is never returned; the FIPS profile is that of the build (a
-FIPS build of AWS-LC runs it, any other refuses it with GQ_ERR_UNSUPPORTED);
-and ML-DSA signatures are hedged, so a signature with randomness given by the
-caller is refused with GQ_ERR_UNSUPPORTED, which only the standard's
-known-answer tests ask for.  A host given as an address is now matched with a
-certificate's iPAddress names by both X.509 backends (the test of it is new).
-The licence of AWS-LC (Apache-2.0) is compatible with the GPL version 3 or
-later and not with version 2.  Needs AWS-LC 1.50 or later, built from its
-source and found through pkg-config.  Tests and programs that make
-certificates still use GnuTLS.  quickstep.pc names libcrypto, which OpenSSL's
-pkg-config file also has.
+FIPS build of AWS-LC runs it, any other refuses it with GQ_ERR_UNSUPPORTED,
+and make check is meant to pass on both); and ML-DSA signatures are hedged, so
+a signature with randomness given by the caller is refused with
+GQ_ERR_UNSUPPORTED, which only the standard's known-answer tests ask for.  A
+host given as an address is now matched with a certificate's iPAddress names
+by both X.509 backends (the test of it is new).  The licence of AWS-LC
+(Apache-2.0) is compatible with the GPL version 3 or later and not with
+version 2.  Needs AWS-LC 1.50 or later, or its FIPS 4.x branch
+(fips-2025-09-12-lts, which has a FIPS 140-3 certificate as mainline does
+not), built from its source and found through pkg-config.  Tests and programs
+that make certificates still use GnuTLS.  quickstep.pc names libcrypto, which
+OpenSSL's pkg-config file also has.
 
 ** A private key can sign elsewhere.  gq_privkey_external makes a key that
 holds nothing but the signature schemes it can make, for a key in a hardware

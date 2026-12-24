@@ -39,6 +39,14 @@
 
 /* ---- The RFC's vectors ---- */
 
+/* Whether the profile running has no suite with AEAD: the FIPS one has no
+   ChaCha20-Poly1305.  */
+static int
+no_aead (unsigned aead)
+{
+  return tst_fips () && aead == GQI_HPKE_AEAD_CHACHA20_POLY1305;
+}
+
 static void
 test_vectors (void)
 {
@@ -52,6 +60,17 @@ test_vectors (void)
       uint8_t buf[256];
 
       fprintf (stderr, "%s\n", x->name);
+      if (no_aead (x->aead))
+        {
+          CHECK (!gqi_hpke_suite_ok (x->kem, x->kdf, x->aead));
+          CHECK_EQ (gqi_hpke_setup_r (x->kem, x->kdf, x->aead,
+                                      (const uint8_t *) x->enc, x->pk_len,
+                                      (const uint8_t *) x->skR, x->sk_len,
+                                      (const uint8_t *) x->pkR, x->pk_len,
+                                      (const uint8_t *) x->info, x->info_len,
+                                      &r), GQ_ERR_UNSUPPORTED);
+          continue;
+        }
       CHECK (gqi_hpke_suite_ok (x->kem, x->kdf, x->aead));
       CHECK_EQ (gqi_hpke_pk_len (x->kem), x->pk_len);
       CHECK_EQ (gqi_hpke_sk_len (x->kem), x->sk_len);
@@ -140,7 +159,7 @@ test_combinations (void)
 
   for (a = 0; a < 2; a++)
     for (b = 0; b < 2; b++)
-      for (c = 0; c < 3; c++)
+      for (c = 0; c < (no_aead (aeads[2]) ? 2 : 3); c++)
         {
           uint8_t pk[GQI_HPKE_PK_MAX], sk[GQI_HPKE_SK_MAX], enc[GQI_HPKE_PK_MAX];
           gqi_hpke_ctx s, r;
@@ -216,6 +235,8 @@ test_refusals (void)
   CHECK (!gqi_hpke_suite_ok (GQI_HPKE_KEM_X25519, GQI_HPKE_KDF_SHA256,
                              0xffff));				/* Export-only.  */
   CHECK (!gqi_hpke_suite_ok (0, 0, 0));
+  CHECK (gqi_hpke_suite_ok (GQI_HPKE_KEM_P256, GQI_HPKE_KDF_SHA256,
+                            GQI_HPKE_AEAD_CHACHA20_POLY1305) == !tst_fips ());
   CHECK_EQ (gqi_hpke_pk_len (0x0011), 0);
   CHECK_EQ (gqi_hpke_sk_len (0), 0);
   CHECK_EQ (gqi_hpke_keypair (0x0011, pk, sk), GQ_ERR_UNSUPPORTED);

@@ -83,7 +83,10 @@ gqi_hpke_suite_ok (unsigned kem, unsigned kdf, unsigned aead)
   enum gq_hash h;
   enum gq_aead a;
 
-  return curve_of (kem, &c) && hash_of (kdf, &h) && aead_of (aead, &a);
+  /* Refused here, so that a suite the FIPS profile has no cipher for is
+     passed over, not chosen and then left to fail.  */
+  return curve_of (kem, &c) && hash_of (kdf, &h) && aead_of (aead, &a)
+    && !(a == GQ_AEAD_CHACHA20_POLY1305 && gqb_fips ());
 }
 
 size_t

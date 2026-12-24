@@ -407,8 +407,11 @@ static void
 test_big_hello_fallback (void)
 {
   static gq_tls_session sess;
-  static const uint16_t groups[] = { GQ_GROUP_SECP384R1_MLKEM1024,
-                                     GQ_GROUP_X25519 };
+  /* A hybrid and a curve TLS 1.2 has, which in the FIPS profile is P-256
+     alone.  */
+  const uint16_t groups[] = { GQ_GROUP_SECP384R1_MLKEM1024,
+                              tst_fips () ? GQ_GROUP_SECP256R1
+                                          : GQ_GROUP_X25519 };
   static char names[12][41];
   static gq_slice alpn[12];
   gq_tls_config cfg = client_cfg ();

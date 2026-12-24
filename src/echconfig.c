@@ -541,12 +541,13 @@ gq_tls_ech_keygen (uint8_t config_id, const char *public_name,
                    size_t *config_len, uint8_t *private_key,
                    size_t *private_key_len)
 {
-  /* HKDF-SHA256 with each AEAD there is.  */
-  static const uint16_t suites[] = {
-    GQI_HPKE_KDF_SHA256, GQI_HPKE_AEAD_AES_128_GCM,
-    GQI_HPKE_KDF_SHA256, GQI_HPKE_AEAD_CHACHA20_POLY1305,
-    GQI_HPKE_KDF_SHA256, GQI_HPKE_AEAD_AES_256_GCM
+  /* HKDF-SHA256 with each of these that the profile running has.  */
+  static const uint16_t aeads[] = {
+    GQI_HPKE_AEAD_AES_128_GCM, GQI_HPKE_AEAD_CHACHA20_POLY1305,
+    GQI_HPKE_AEAD_AES_256_GCM
   };
+  uint16_t suites[2 * sizeof aeads / sizeof aeads[0]];
+  size_t i, n_suites = 0;
   uint8_t pk[GQI_HPKE_PK_MAX], sk[GQI_HPKE_SK_MAX], buf[GQ_ECH_CONFIG_MAX];
   size_t n, sklen = gqi_hpke_sk_len (GQI_HPKE_KEM_X25519);
   gq_wbuf w;
@@ -564,10 +565,17 @@ gq_tls_ech_keygen (uint8_t config_id, const char *public_name,
   r = gqi_hpke_keypair (GQI_HPKE_KEM_X25519, pk, sk);
   if (r != GQ_OK)
     return r;
+  for (i = 0; i < sizeof aeads / sizeof aeads[0]; i++)
+    if (gqi_hpke_suite_ok (GQI_HPKE_KEM_X25519, GQI_HPKE_KDF_SHA256, aeads[i]))
+      {
+        suites[2 * n_suites] = GQI_HPKE_KDF_SHA256;
+        suites[2 * n_suites + 1] = aeads[i];
+        n_suites++;
+      }
   gq_wbuf_init (&w, buf, sizeof buf);
   gq_build_ech_config (&w, config_id, GQI_HPKE_KEM_X25519,
                        (gq_slice) { pk, gqi_hpke_pk_len (GQI_HPKE_KEM_X25519) },
-                       suites, sizeof suites / (2 * sizeof suites[0]),
+                       suites, n_suites,
                        max_name_length,
                        (gq_slice) { (const uint8_t *) public_name, n }, NULL, 0);
   r = gq_wbuf_status (&w);

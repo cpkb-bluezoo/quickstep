@@ -45,6 +45,17 @@ tst_start (void)
     }
 }
 
+/* Whether the profile running is the FIPS one, which a FIPS build of AWS-LC,
+   or a libgcrypt in FIPS mode, runs whichever profile is asked for.  It has
+   no ChaCha20-Poly1305, no X25519 (alone or in the hybrid) and no Ed25519:
+   a test uses something else there, or checks that they are refused.  Call
+   it after tst_start.  */
+static inline int
+tst_fips (void)
+{
+  return gq_crypto_active_profile () == GQ_CRYPTO_FIPS;
+}
+
 #define CHECK(cond) \
   do { \
     if (!(cond)) \

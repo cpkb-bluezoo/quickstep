@@ -86,11 +86,11 @@ AC_DEFUN([GQ_FIND_AWSLC],
         [], [AC_MSG_ERROR([AWS-LC not found (its libcrypto.pc must be on PKG_CONFIG_PATH)])])
       gq_save_CPPFLAGS=$CPPFLAGS
       CPPFLAGS="$CPPFLAGS $AWSLC_CFLAGS"
-      AC_CHECK_DECLS([FIPS_module_name, NID_MLKEM768, NID_MLDSA65,
+      AC_CHECK_DECLS([AWSLC_API_VERSION, NID_MLKEM768, NID_MLDSA65,
                       EVP_PKEY_CTX_kem_set_params,
                       EVP_PKEY_CTX_pqdsa_set_params,
                       X509_STORE_CTX_set_time_posix],
-        [], [AC_MSG_ERROR([the libcrypto found is not a recent AWS-LC (version 1.50 or later, with ML-KEM and ML-DSA)])],
+        [], [AC_MSG_ERROR([the libcrypto found is not a recent AWS-LC (1.50 or later, or FIPS 4.0 or later, with ML-KEM and ML-DSA)])],
         [[#include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/nid.h>

@@ -256,6 +256,8 @@ test_wire_nonce (void)
                           rec + 21, 9, rec + 21, 9 + 16), GQ_OK);
   CHECK_EQ (open_one (rec, 13 + 8 + 9 + 16, back, &len), GQ_OK);
   CHECK (len == 9 && memcmp (back, pt, 9) == 0);
+  if (tst_fips ())
+    return;			/* The FIPS profile has no ChaCha.  */
   /* And ChaCha20-Poly1305: IV xor (epoch || seq).  */
   keys (GQ_AEAD_CHACHA20_POLY1305);
   memcpy (nonce, tx.iv, 12);
@@ -306,7 +308,7 @@ test_no_setup_per_record (void)
 
   for (i = 0; i < sizeof pt; i++)
     pt[i] = (uint8_t) (i * 7);
-  for (a = 0; a < 3; a++)
+  for (a = 0; a < (tst_fips () ? 2 : 3); a++)
     {
       unsigned long before = 0;
 
@@ -334,7 +336,8 @@ main (void)
   test_framing ();
   test_roundtrip (GQ_AEAD_AES_128_GCM);
   test_roundtrip (GQ_AEAD_AES_256_GCM);
-  test_roundtrip (GQ_AEAD_CHACHA20_POLY1305);
+  if (!tst_fips ())
+    test_roundtrip (GQ_AEAD_CHACHA20_POLY1305);
   test_wire_nonce ();
   test_misc ();
   test_no_setup_per_record ();

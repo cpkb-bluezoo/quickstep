@@ -354,8 +354,10 @@ saw (const struct end *e, unsigned type)
 static void
 test_key_object (void)
 {
-  static const unsigned two[] = { GQ_SIG_ECDSA_SECP256R1_SHA256,
-                                  GQ_SIG_ED25519 };
+  /* The second is one the profile has: Ed25519 is not in the FIPS one.  */
+  const unsigned two[] = { GQ_SIG_ECDSA_SECP256R1_SHA256,
+                           tst_fips () ? GQ_SIG_RSA_PSS_RSAE_SHA256
+                                       : GQ_SIG_ED25519 };
   static const unsigned bad[] = { 0x7777 };
   static const unsigned mixed[] = { GQ_SIG_ED25519, 0x7777 };
   gq_privkey *k = NULL;
@@ -366,11 +368,11 @@ test_key_object (void)
   CHECK_EQ (gq_privkey_is_external (k), 1);
   CHECK_EQ (gq_privkey_is_external (ec_key), 0);
   CHECK_EQ (gq_privkey_is_external (NULL), 0);
-  CHECK_EQ (gq_privkey_supports (k, GQ_SIG_ED25519), 1);
+  CHECK_EQ (gq_privkey_supports (k, two[1]), 1);
   CHECK_EQ (gq_privkey_supports (k, GQ_SIG_ECDSA_SECP256R1_SHA256), 1);
   CHECK_EQ (gq_privkey_supports (k, GQ_SIG_ECDSA_SECP384R1_SHA384), 0);
   /* It cannot sign here: the engines ask elsewhere.  */
-  CHECK_EQ (gq_privkey_sign (k, GQ_SIG_ED25519, "x", 1, sig, sizeof sig, &n),
+  CHECK_EQ (gq_privkey_sign (k, two[1], "x", 1, sig, sizeof sig, &n),
             GQ_ERR_INVAL);
   gq_privkey_free (k);
   /* No schemes, none that policy allows, or a list that is not there.  */
@@ -379,6 +381,8 @@ test_key_object (void)
   CHECK_EQ (gq_privkey_external (NULL, two, 2), GQ_ERR_INVAL);
   CHECK_EQ (gq_privkey_external (&k, bad, 1), GQ_ERR_UNSUPPORTED);
   CHECK_EQ (gq_privkey_external (&k, mixed, 2), GQ_ERR_UNSUPPORTED);
+  if (tst_fips ())
+    CHECK_EQ (gq_privkey_external (&k, mixed, 1), GQ_ERR_UNSUPPORTED);
 }
 
 /* The server stops before CertificateVerify, and goes on when answered.  */
@@ -443,17 +447,19 @@ test_immediate (void)
 }
 
 /* The scheme asked for is one the key has: Ed25519 when that is all it
-   lists.  */
+   lists (ECDSA in the FIPS profile, which has no Ed25519).  */
 static void
 test_scheme (void)
 {
-  static const unsigned s[] = { GQ_SIG_ED25519 };
-  struct pair *p = pair_new (ed_chain, ed_key, s, 1, SIGN_NOW);
+  const unsigned s[] = { tst_fips () ? GQ_SIG_ECDSA_SECP256R1_SHA256
+                                     : GQ_SIG_ED25519 };
+  struct pair *p = tst_fips () ? pair_new (ec_chain, ec_key, s, 1, SIGN_NOW)
+                               : pair_new (ed_chain, ed_key, s, 1, SIGN_NOW);
 
   pair_create (p);
   CHECK_EQ (gq_tls_start (p->c.tls, tst_now_ns ()), GQ_OK);
   CHECK_EQ (pump (p), GQ_OK);
-  CHECK_EQ (p->s.sign_scheme, GQ_SIG_ED25519);
+  CHECK_EQ (p->s.sign_scheme, s[0]);
   CHECK (p->s.complete && p->c.complete);
   pair_free (p);
 }
@@ -761,16 +767,19 @@ test_client_deferred (void)
 static void
 test_client_immediate (void)
 {
-  static const unsigned s[] = { GQ_SIG_ED25519 };
-  struct pair *p = cpair_new (ced_chain, ced_key, s, 1, SIGN_NOW);
+  const unsigned s[] = { tst_fips () ? GQ_SIG_ECDSA_SECP256R1_SHA256
+                                     : GQ_SIG_ED25519 };
+  struct pair *p = tst_fips ()
+    ? cpair_new (cec_chain, cec_key, s, 1, SIGN_NOW)
+    : cpair_new (ced_chain, ced_key, s, 1, SIGN_NOW);
 
   pair_create (p);
   CHECK_EQ (gq_tls_start (p->c.tls, tst_now_ns ()), GQ_OK);
   CHECK_EQ (pump (p), GQ_OK);
   CHECK_EQ (p->c.n_sign, 1);
-  CHECK_EQ (p->c.sign_scheme, GQ_SIG_ED25519);
+  CHECK_EQ (p->c.sign_scheme, s[0]);
   CHECK (p->c.complete && p->s.complete);
-  CHECK_EQ (p->c.info.client_sig_scheme, GQ_SIG_ED25519);
+  CHECK_EQ (p->c.info.client_sig_scheme, s[0]);
   pair_free (p);
 }
 

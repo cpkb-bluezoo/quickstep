@@ -69,7 +69,8 @@ typedef struct gqi_hpke_ctx
   uint64_t seq;
 } gqi_hpke_ctx;
 
-/* Is this a combination that is supported?  */
+/* Is this a combination that is supported, by the library and by the profile
+   running (the FIPS one has no ChaCha20-Poly1305)?  */
 int gqi_hpke_suite_ok (unsigned kem, unsigned kdf, unsigned aead);
 
 /* The size of an encoded public key (and of the encapsulated key) of KEM,

@@ -30,6 +30,9 @@ main (void)
   tst_start ();
   size_t n, i;
   const uint16_t *l;
+  /* The FIPS profile has no X25519, Ed25519 or ChaCha20-Poly1305, so what
+     is said of those is turned about there.  */
+  int fips = tst_fips ();
 
   CHECK (gq_policy_allows_version (GQ_TLS_1_3));
   CHECK (gq_policy_allows_version (GQ_DTLS_1_2));
@@ -49,7 +52,8 @@ main (void)
   CHECK (!gq_policy_allows_suite (GQ_TLS_1_2, 0x009c));	/* Static RSA GCM.  */
   CHECK (!gq_policy_allows_suite (GQ_TLS_1_2, 0x0005));	/* RC4.  */
 
-  CHECK (gq_policy_allows_group (GQ_GROUP_X25519_MLKEM768));
+  CHECK (gq_policy_allows_group (GQ_GROUP_X25519_MLKEM768) == !fips);
+  CHECK (gq_policy_allows_group (GQ_GROUP_SECP256R1_MLKEM768));
   CHECK (!gq_policy_allows_group (0x0100));		/* ffdhe2048.  */
 
   /* The pure ML-KEM groups are permitted for the 1.3 protocols, not 1.2.  */
@@ -71,28 +75,30 @@ main (void)
   CHECK (gq_policy_allows_sigscheme (GQ_TLS_1_2, GQ_SIG_RSA_PKCS1_SHA256));
   CHECK (gq_policy_allows_sigscheme (GQ_DTLS_1_2, GQ_SIG_RSA_PKCS1_SHA384));
   CHECK (gq_policy_allows_sigscheme (GQ_TLS_1_2, GQ_SIG_ECDSA_SECP256R1_SHA256));
-  CHECK (gq_policy_allows_sigscheme (GQ_TLS_1_2, GQ_SIG_ED25519));	/* RFC 8422.  */
+  CHECK (gq_policy_allows_sigscheme (GQ_TLS_1_2, GQ_SIG_ED25519) == !fips);	/* RFC 8422.  */
   CHECK (!gq_policy_allows_sigscheme (GQ_TLS_1_2, 0x0201));	/* RSA SHA-1.  */
   CHECK (!gq_policy_allows_sigscheme (GQ_TLS_1_2, 0x0203));	/* ECDSA SHA-1.  */
   CHECK (gq_policy_allows_group_for (GQ_TLS_1_2, GQ_GROUP_SECP256R1));
-  CHECK (gq_policy_allows_group_for (GQ_TLS_1_2, GQ_GROUP_X25519));
+  CHECK (gq_policy_allows_group_for (GQ_TLS_1_2, GQ_GROUP_X25519) == !fips);
   CHECK (!gq_policy_allows_group_for (GQ_TLS_1_2, GQ_GROUP_SECP384R1));
   CHECK (!gq_policy_allows_group_for (GQ_DTLS_1_2, GQ_GROUP_X25519_MLKEM768));
-  CHECK (gq_policy_allows_group_for (GQ_TLS_1_3, GQ_GROUP_X25519));
+  CHECK (gq_policy_allows_group_for (GQ_TLS_1_3, GQ_GROUP_X25519) == !fips);
   CHECK (!gq_policy_allows_group_for (0x0301, GQ_GROUP_SECP256R1));
 
   /* DTLS 1.2 has the TLS 1.2 profile.  */
   CHECK (gq_policy_allows_group_for (GQ_DTLS_1_2, GQ_GROUP_SECP256R1));
-  CHECK (gq_policy_allows_group_for (GQ_DTLS_1_2, GQ_GROUP_X25519));
+  CHECK (gq_policy_allows_group_for (GQ_DTLS_1_2, GQ_GROUP_X25519) == !fips);
   CHECK (gq_policy_allows_sigscheme (GQ_DTLS_1_2, GQ_SIG_RSA_PKCS1_SHA256));
-  CHECK (gq_policy_allows_sigscheme (GQ_DTLS_1_2, GQ_SIG_ED25519));
+  CHECK (gq_policy_allows_sigscheme (GQ_DTLS_1_2, GQ_SIG_ED25519) == !fips);
   CHECK (gq_policy_allows_suite (GQ_DTLS_1_2,
-                                 GQ_TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305));
+                                 GQ_TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305)
+         == !fips);
   CHECK (!gq_policy_allows_suite (GQ_DTLS_1_2, GQ_TLS_AES_128_GCM_SHA256));
 
   /* Every default is itself permitted, and PQ hybrids lead.  */
   l = gq_policy_default_groups (&n);
-  CHECK (n > 0 && l[0] == GQ_GROUP_X25519_MLKEM768);
+  CHECK (n > 0 && l[0] == (fips ? GQ_GROUP_SECP256R1_MLKEM768
+                         : GQ_GROUP_X25519_MLKEM768));
   for (i = 0; i < n; i++)
     CHECK (gq_policy_allows_group (l[i]));
 
@@ -117,13 +123,21 @@ main (void)
       GQ_GROUP_MLKEM512, GQ_GROUP_X25519, GQ_GROUP_SECP256R1,
       GQ_GROUP_SECP384R1
     };
+    static const uint16_t want_fips[] = {
+      GQ_GROUP_SECP256R1_MLKEM768, GQ_GROUP_SECP384R1_MLKEM1024,
+      GQ_GROUP_MLKEM768, GQ_GROUP_MLKEM1024, GQ_GROUP_MLKEM512,
+      GQ_GROUP_SECP256R1, GQ_GROUP_SECP384R1
+    };
+    const uint16_t *w = fips ? want_fips : want;
+    size_t nw = fips ? sizeof want_fips / sizeof want_fips[0]
+                     : sizeof want / sizeof want[0];
     size_t nd, j = 0;
     const uint16_t *d = gq_policy_default_groups (&nd);
 
     l = gq_policy_supported_groups (&n);
-    CHECK_EQ (n, sizeof want / sizeof want[0]);
-    for (i = 0; i < n && i < sizeof want / sizeof want[0]; i++)
-      CHECK_EQ (l[i], want[i]);
+    CHECK_EQ (n, nw);
+    for (i = 0; i < n && i < nw; i++)
+      CHECK_EQ (l[i], w[i]);
     for (i = 0; i < n; i++)
       CHECK (gq_policy_allows_group (l[i]));
     for (i = 0; i < n && j < nd; i++)
@@ -143,7 +157,10 @@ main (void)
   for (i = 0; i < n; i++)
     CHECK (gq_policy_allows_sigscheme (GQ_TLS_1_2, l[i]));
   l = gq_policy_default_groups_for (GQ_TLS_1_2, &n);
-  CHECK (n == 2 && l[0] == GQ_GROUP_SECP256R1 && l[1] == GQ_GROUP_X25519);
+  if (fips)
+    CHECK (n == 1 && l[0] == GQ_GROUP_SECP256R1);
+  else
+    CHECK (n == 2 && l[0] == GQ_GROUP_SECP256R1 && l[1] == GQ_GROUP_X25519);
   l = gq_policy_default_suites (0x0301, &n);
   CHECK (l == NULL && n == 0);
 

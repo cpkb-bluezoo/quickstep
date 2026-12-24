@@ -108,9 +108,12 @@ Building
 --------
 
 Requires libgcrypt >= 1.12 and, by default, GnuTLS >= 3.8.  Alternatively
-./configure --with-crypto=awslc uses AWS-LC (1.50 or later, built from its
-source and found through pkg-config) for both, with neither of those linked;
-see the manual, "Crypto backends".
+./configure --with-crypto=awslc uses AWS-LC (1.50 or later, or its FIPS 4.x
+branch, built from its source and found through pkg-config) for both, with
+neither of those linked; see the manual, "Crypto backends".  A FIPS build of
+AWS-LC (-DFIPS=1) puts the library in its FIPS profile; only AWS-LC's
+validated branches, such as fips-2025-09-12-lts, have a FIPS 140-3
+certificate, and the manual says what that does and does not give.
 
   ./autogen.sh        # only when building from a repository checkout
   ./configure
@@ -120,9 +123,9 @@ see the manual, "Crypto backends".
 Use --with-x509=no to build without certificate validation.
 --with-compression=auto|zlib|brotli|zlib,brotli|no chooses which certificate
 compression algorithms (RFC 8879) are built in, from the system's zlib and
-Brotli; the default is every one that is found.  --with-crypto=gcrypt, the only crypto backend so far and the
-default, picks the library behind src/backend.h; see "Crypto backends" in
-the manual.  The build is expected to be free of compiler warnings.
+Brotli; the default is every one that is found.  --with-crypto=gcrypt|awslc
+picks the library behind src/backend.h (gcrypt is the default).  The build is
+expected to be free of compiler warnings.
 
 Reporting bugs
 --------------

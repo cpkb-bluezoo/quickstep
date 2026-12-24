@@ -323,13 +323,18 @@ test_limits (void)
                                  1, out, sizeof out, &n), GQ_ERR_RANGE);
   gq_record12_wipe (&w);
   gq_record12_init (&w);
-  keys (&w, &r, GQ_AEAD_CHACHA20_POLY1305);
-  w.write.seq = GQ_REC12_SEQ_LIMIT + 5;
-  CHECK_EQ (gq_record12_protect (&w, GQ_CT_APPLICATION_DATA, (const uint8_t *) "x",
-                                 1, out, sizeof out, &n), GQ_OK);
-  w.write.seq = UINT64_MAX;
-  CHECK_EQ (gq_record12_protect (&w, GQ_CT_APPLICATION_DATA, (const uint8_t *) "x",
-                                 1, out, sizeof out, &n), GQ_ERR_RANGE);
+  if (!tst_fips ())
+    {
+      keys (&w, &r, GQ_AEAD_CHACHA20_POLY1305);
+      w.write.seq = GQ_REC12_SEQ_LIMIT + 5;
+      CHECK_EQ (gq_record12_protect (&w, GQ_CT_APPLICATION_DATA,
+                                     (const uint8_t *) "x", 1, out,
+                                     sizeof out, &n), GQ_OK);
+      w.write.seq = UINT64_MAX;
+      CHECK_EQ (gq_record12_protect (&w, GQ_CT_APPLICATION_DATA,
+                                     (const uint8_t *) "x", 1, out,
+                                     sizeof out, &n), GQ_ERR_RANGE);
+    }
 
   /* Bad key parameters.  */
   {
@@ -360,7 +365,7 @@ test_no_setup_per_record (void)
 
   for (i = 0; i < (int) sizeof pt; i++)
     pt[i] = (uint8_t) (i * 3);
-  for (a = 0; a < 3; a++)
+  for (a = 0; a < (tst_fips () ? 2 : 3); a++)
     {
       gq_record12 w, r;
       unsigned long before = 0;
@@ -410,7 +415,8 @@ main (void)
   test_plaintext ();
   test_roundtrip (GQ_AEAD_AES_128_GCM);
   test_roundtrip (GQ_AEAD_AES_256_GCM);
-  test_roundtrip (GQ_AEAD_CHACHA20_POLY1305);
+  if (!tst_fips ())
+    test_roundtrip (GQ_AEAD_CHACHA20_POLY1305);
   test_chunking ();
   test_headers ();
   test_limits ();

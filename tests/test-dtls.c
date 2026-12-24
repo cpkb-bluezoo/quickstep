@@ -543,7 +543,10 @@ exchange (struct net *n, int count, int lossless)
 static const uint16_t aes128[] = { GQ_TLS_AES_128_GCM_SHA256 };
 static const uint16_t aes256[] = { GQ_TLS_AES_256_GCM_SHA384 };
 static const uint16_t chacha[] = { GQ_TLS_CHACHA20_POLY1305_SHA256 };
-static const uint16_t x25519[] = { GQ_GROUP_X25519 };
+/* One curve, with a key share small enough for a first hello of one
+   datagram: X25519, or P-256 in the FIPS profile, which has no X25519 (main
+   sets it).  */
+static uint16_t one_curve[] = { GQ_GROUP_X25519 };
 static const uint16_t p256[] = { GQ_GROUP_SECP256R1 };
 static const uint16_t p384[] = { GQ_GROUP_SECP384R1 };
 
@@ -559,10 +562,10 @@ test_handshakes (void)
     int rsa;
   } cases[] = {
     { NULL, 0, NULL, 0, 0 },			/* Defaults: hybrid group.  */
-    { aes128, 1, x25519, 1, 0 },
+    { aes128, 1, one_curve, 1, 0 },
     { aes256, 1, p256, 1, 0 },
     { chacha, 1, p384, 1, 0 },
-    { NULL, 0, x25519, 1, 1 },			/* RSA certificate.  */
+    { NULL, 0, one_curve, 1, 1 },			/* RSA certificate.  */
     { aes256, 1, NULL, 0, 1 }
   };
   size_t i;
@@ -572,6 +575,8 @@ test_handshakes (void)
       struct opts o;
       struct net *n;
 
+      if (tst_fips () && cases[i].s == chacha)
+        continue;		/* No ChaCha20-Poly1305 in FIPS.  */
       memset (&o, 0, sizeof o);
       o.csuites = cases[i].s;
       o.n_csuites = cases[i].ns;
@@ -614,7 +619,7 @@ test_single_loss (void)
   int total, i;
 
   memset (&o, 0, sizeof o);
-  o.cgroups = x25519;
+  o.cgroups = one_curve;
   o.n_cgroups = 1;
   ref = net_new (&o);
   CHECK (handshake (ref, 20000));
@@ -799,7 +804,7 @@ test_resumption (void)
   CHECK_EQ (gq_ticket_keys_new (&keys), GQ_OK);
   memset (&o, 0, sizeof o);
   o.keys = keys;
-  o.cgroups = x25519;
+  o.cgroups = one_curve;
   o.n_cgroups = 1;
   n = net_new (&o);
   CHECK (handshake (n, 20000));
@@ -903,7 +908,7 @@ test_key_update (void)
   int i;
 
   memset (&o, 0, sizeof o);
-  o.cgroups = x25519;
+  o.cgroups = one_curve;
   o.n_cgroups = 1;
   n = net_new (&o);
   CHECK (handshake (n, 20000));
@@ -956,7 +961,7 @@ test_many_key_updates (void)
   for (sender = 0; sender < 2; sender++)
     {
       memset (&o, 0, sizeof o);
-      o.cgroups = x25519;
+      o.cgroups = one_curve;
       o.n_cgroups = 1;
       n = net_new (&o);
       CHECK (handshake (n, 20000));
@@ -1043,7 +1048,7 @@ test_cookie_handshake (void)
 {
   static const struct { const uint16_t *g; size_t ng; } cases[] = {
     { NULL, 0 },			/* Hybrid group first: the retry asks.  */
-    { x25519, 1 },			/* Cookie-only retry.  */
+    { one_curve, 1 },			/* Cookie-only retry.  */
     { p256, 1 }
   };
   size_t i;
@@ -1068,7 +1073,8 @@ test_cookie_handshake (void)
       expect_ok (n);
       CHECK_EQ (n->s[0].info.hello_retry, 1);
       if (i == 0)
-        CHECK_EQ (n->s[0].info.group, GQ_GROUP_X25519_MLKEM768);
+        CHECK_EQ (n->s[0].info.group, tst_fips () ? GQ_GROUP_SECP256R1_MLKEM768
+                                      : GQ_GROUP_X25519_MLKEM768);
       exchange (n, 5, 1);
       net_free (n);
     }
@@ -1094,7 +1100,7 @@ test_pure_groups (void)
       {
         struct opts o;
         struct net *n;
-        uint16_t both[2] = { GQ_GROUP_X25519, pure[i] };
+        uint16_t both[2] = { one_curve[0], pure[i] };
 
         memset (&o, 0, sizeof o);
         o.cookie = cookie;
@@ -1308,7 +1314,7 @@ test_listener (void)
 
   memset (&o, 0, sizeof o);
   o.no_server = 1;
-  o.cgroups = x25519;
+  o.cgroups = one_curve;
   o.n_cgroups = 1;
   n = net_new (&o);
   memset (&sc, 0, sizeof sc);
@@ -1729,7 +1735,7 @@ test_spoofed_cleartext_ack (void)
   uint64_t before;
 
   memset (&o, 0, sizeof o);
-  o.cgroups = x25519;
+  o.cgroups = one_curve;
   o.n_cgroups = 1;
   n = net_new (&o);
   CHECK_EQ (gq_dtls_start (n->s[0].d, tst_ms_to_ns (n->now)), GQ_OK);
@@ -1912,7 +1918,7 @@ test_cookie_age (void)
 
   memset (&o, 0, sizeof o);
   o.no_server = 1;
-  o.cgroups = x25519;
+  o.cgroups = one_curve;
   o.n_cgroups = 1;
   n = net_new (&o);
   memset (&sc, 0, sizeof sc);
@@ -2663,6 +2669,8 @@ int
 main (void)
 {
   gq_crypto_start (GQ_CRYPTO_DEFAULT);
+  if (tst_fips ())
+    one_curve[0] = GQ_GROUP_SECP256R1;
   fx_setup ();
   test_cookie_handshake ();
   test_pure_groups ();

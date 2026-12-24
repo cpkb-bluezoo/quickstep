@@ -683,7 +683,9 @@ test_record_limit (void)
   CHECK (l->se.closed == 1 && l->se.close_error == 0);
   link_free (l);
 
-  /* ChaCha20-Poly1305 is not limited that way.  */
+  /* ChaCha20-Poly1305 is not limited that way.  The FIPS profile has none.  */
+  if (tst_fips ())
+    return;
   l = link_new (&fx_ec, s_ecdsachacha, NULL, NULL, NULL, GQ_CLIENT_AUTH_NONE);
   l->cev.rekey_records = 20;
   gq_tls12conn_free (l->c);
@@ -704,7 +706,8 @@ main (void)
   fx_setup ();
   test_data (&fx_ec, s_ecdsa128, 0);
   test_data (&fx_ec, s_ecdsa128, 1);
-  test_data (&fx_ec, s_ecdsachacha, 13);
+  /* In small pieces, with ChaCha20-Poly1305 where the profile has it.  */
+  test_data (&fx_ec, tst_fips () ? s_ecdsa128 : s_ecdsachacha, 13);
   test_data (&fx_rsa, s_rsa256, 0);
   test_data (&fx_ec, NULL, 5000);
   test_transport_eof ();
