@@ -1,6 +1,29 @@
 quickstep NEWS - history of user-visible changes.
 
-* Noteworthy changes in the next release
+* Noteworthy changes in release 0.0.5 (2026-12-25)
+
+** Upgrading from 0.0.4.  The library is now sans-I/O: it starts no thread,
+reads no clock, no file and no mutable variable of its own, and the framework
+that drives it supplies the time, the keys and the crypto start.  That
+changed the interface, so every program has to be rebuilt, and most have to
+adapt.  What to look for, each described in full below:
+ - the time: every call that takes input takes it as NOW_NS, nanoseconds since
+   the Unix epoch on a clock that does not go backwards (the TLS and DTLS
+   engines, QUIC, the cookie listeners, gq_quic_admit), and wall_seconds,
+   wall_user and the now_ms hook are gone;
+ - gq_crypto_init is gone: call gq_crypto_start once, before creating threads;
+ - gq_privkey_from_pem_file and gq_trust_add_pem_file are gone: read the file
+   and call gq_privkey_from_pem or gq_trust_add_pem;
+ - gq_token_make and gq_token_check take the QUIC version;
+ - configure: --with-gnutls and --without-gnutls are gone, see --with-crypto
+   and --with-x509;
+ - several structures gained members, so code compiled against the old
+   headers must be rebuilt.
+New in this release: BBRv3 congestion control, an AWS-LC crypto backend and a
+FIPS profile, Encrypted Client Hello (TLS 1.3, DTLS 1.3 and QUIC), DANE,
+certificate compression, record_size_limit, external private keys (signing
+elsewhere), adaptive Retry, ACK_FREQUENCY and the other QUIC features of the
+Gumdrop and Hopf stacks.
 
 ** In the FIPS profile ECH no longer uses ChaCha20-Poly1305.  A client that
 picked it from an ECHConfig could not start the handshake, and
